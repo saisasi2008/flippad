@@ -866,8 +866,8 @@ class WifiUdpTransport(
                     // Completely idle: suspend with 0 CPU & 0 idle Wi-Fi packets until next touch
                     gamepadWake.receive()
                 } else if (!gamepadDirty.get()) {
-                    // Active hold or release burst: pace at 60Hz (16ms) or wake instantly on new input
-                    withTimeoutOrNull(16L) { gamepadWake.receive() }
+                    // Active hold or release burst: pace at 125Hz (8ms) or wake instantly on new input
+                    withTimeoutOrNull(8L) { gamepadWake.receive() }
                 }
                 if (!isActive || !wantConnected || socket !== sock || sock.isClosed) break
 

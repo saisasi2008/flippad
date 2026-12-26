@@ -87,6 +87,7 @@ fun FlipPadRoot(
     val tiltSteeringActive by viewModel.tiltSteeringActive.collectAsStateWithLifecycle()
     val sensorHealth by viewModel.sensorHealth.collectAsStateWithLifecycle()
     val steeringAngle by viewModel.steeringAngle.collectAsStateWithLifecycle()
+    val steeringAngleDeg by viewModel.steeringAngleDeg.collectAsStateWithLifecycle()
     val landscapeLocked by viewModel.landscapeLocked.collectAsStateWithLifecycle()
     val bondedHosts by viewModel.bondedHosts.collectAsStateWithLifecycle()
     val btHasPermission by viewModel.btHasPermission.collectAsStateWithLifecycle()
@@ -271,6 +272,8 @@ fun FlipPadRoot(
                             sensorKind = viewModel.motionEngine.sensorKind,
                             btGamepadUnsupported = btGamepadUnsupported,
                             steeringAngle = steeringAngle,
+                            steeringAngleDeg = steeringAngleDeg,
+                            switchSwapFaceButtons = settings.switchSwapFaceButtons,
                             pointerSensitivity = settings.pointerSensitivity,
                             scrollSensitivity = settings.scrollSensitivity,
                             hapticsEnabled = settings.hapticsEnabled,

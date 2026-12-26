@@ -80,6 +80,7 @@ class FlipPadViewModel(
     val btRegistered: StateFlow<Boolean> = bluetooth.isRegistered
     val btDiagnostics: StateFlow<HidDiagnostics> = bluetooth.diagnostics
     val steeringAngle: StateFlow<Float> = motionEngine.steeringAngle
+    val steeringAngleDeg: StateFlow<Float> = motionEngine.steeringAngleDeg
     val sensorHealth: StateFlow<MotionEngine.SensorHealth> = motionEngine.sensorHealth
 
     private val _selectedTab = MutableStateFlow(FlipPadTab.PAD)
@@ -143,6 +144,9 @@ class FlipPadViewModel(
     @Volatile
     private var paddleButtonsMask: Int = 0
 
+    private val heldControlButtons = LinkedHashMap<GamepadControlId, Int>()
+    private val controlBtnLock = Any()
+
     @Volatile
     private var appInForeground: Boolean = true
 
@@ -188,6 +192,26 @@ class FlipPadViewModel(
             }
         }
 
+        // Zero-latency direct tilt-steering callback on FlipPad-Sensors (bypasses Main UI thread & Compose VSync!)
+        motionEngine.setSteeringListener { steer, _ ->
+            if (!_tiltSteeringActive.value ||
+                !appInForeground ||
+                status.value.state != LinkState.CONNECTED ||
+                settings.value.oledDimMode ||
+                _gamepadEditMode.value ||
+                _selectedTab.value != FlipPadTab.GAME ||
+                settings.value.gamepadLayoutPreset != GamepadLayoutPreset.RACING
+            ) {
+                return@setSteeringListener
+            }
+            val next = latestGamepadState.copy(
+                lx = steer.coerceIn(-1f, 1f),
+                buttons = faceButtonsMask or paddleButtonsMask,
+            )
+            latestGamepadState = next
+            hub.sendGamepad(next)
+        }
+
         motionEngine.setCalibrationListener { event ->
             when (event) {
                 MotionEngine.CalibrationEvent.DONE -> showMessage("Gyro calibrated")
@@ -223,6 +247,9 @@ class FlipPadViewModel(
             invertY = cur.gyroInvertY,
             tiltMaxAngleDeg = cur.tiltMaxAngleDeg,
             tiltDeadzoneDeg = cur.tiltDeadzoneDeg,
+            antiDeadzone = cur.tiltAntiDeadzone,
+            exponent = cur.tiltExponent,
+            gyroAccel = cur.gyroAccel,
         )
     }
 
@@ -255,6 +282,7 @@ class FlipPadViewModel(
         }
         if (prevTab == FlipPadTab.GAME && tab != FlipPadTab.GAME) {
             releaseAllRemapKeys()
+            synchronized(controlBtnLock) { heldControlButtons.clear() }
             if (faceButtonsMask != 0 || paddleButtonsMask != 0 || latestGamepadState != GamepadState.NEUTRAL) {
                 faceButtonsMask = 0
                 paddleButtonsMask = 0
@@ -470,6 +498,7 @@ class FlipPadViewModel(
                 mouseButtons = 0
                 hub.sendMouse(MouseState())
             }
+            synchronized(controlBtnLock) { heldControlButtons.clear() }
             if (faceButtonsMask != 0 || paddleButtonsMask != 0 || latestGamepadState != GamepadState.NEUTRAL) {
                 faceButtonsMask = 0
                 paddleButtonsMask = 0
@@ -655,6 +684,7 @@ class FlipPadViewModel(
 
     fun sendGamepad(state: GamepadState) {
         if (state == GamepadState.NEUTRAL) {
+            synchronized(controlBtnLock) { heldControlButtons.clear() }
             faceButtonsMask = 0
             paddleButtonsMask = 0
             latestGamepadState = GamepadState.NEUTRAL
@@ -663,6 +693,23 @@ class FlipPadViewModel(
         }
         faceButtonsMask = state.buttons
         val merged = state.copy(buttons = faceButtonsMask or paddleButtonsMask)
+        latestGamepadState = merged
+        hub.sendGamepad(merged)
+    }
+
+    private fun updateHeldControlButton(id: GamepadControlId, mask: Int, pressed: Boolean) {
+        val nextMask = synchronized(controlBtnLock) {
+            if (pressed) {
+                heldControlButtons[id] = mask
+            } else {
+                heldControlButtons.remove(id)
+            }
+            var combined = 0
+            for (m in heldControlButtons.values) combined = combined or m
+            combined
+        }
+        paddleButtonsMask = nextMask
+        val merged = latestGamepadState.copy(buttons = faceButtonsMask or paddleButtonsMask)
         latestGamepadState = merged
         hub.sendGamepad(merged)
     }
@@ -676,17 +723,11 @@ class FlipPadViewModel(
         when (remap.kind) {
             ControlRemapKind.DEFAULT -> {
                 val mask = defaultButtonMask(cfg.id) ?: return
-                paddleButtonsMask = if (pressed) paddleButtonsMask or mask else paddleButtonsMask and mask.inv()
-                val merged = latestGamepadState.copy(buttons = faceButtonsMask or paddleButtonsMask)
-                latestGamepadState = merged
-                hub.sendGamepad(merged)
+                updateHeldControlButton(cfg.id, mask, pressed)
             }
             ControlRemapKind.GAMEPAD_BTN -> {
                 val mask = parseGamepadButtonName(remap.value) ?: return
-                paddleButtonsMask = if (pressed) paddleButtonsMask or mask else paddleButtonsMask and mask.inv()
-                val merged = latestGamepadState.copy(buttons = faceButtonsMask or paddleButtonsMask)
-                latestGamepadState = merged
-                hub.sendGamepad(merged)
+                updateHeldControlButton(cfg.id, mask, pressed)
             }
             ControlRemapKind.MOUSE_BTN -> {
                 val mask = when (remap.value.trim().uppercase()) {
@@ -756,19 +797,19 @@ class FlipPadViewModel(
     }
 
     private fun parseGamepadButtonName(name: String): Int? = when (name.trim().uppercase()) {
-        "A" -> GamepadButtons.A
-        "B" -> GamepadButtons.B
-        "X" -> GamepadButtons.X
-        "Y" -> GamepadButtons.Y
-        "LB", "L1" -> GamepadButtons.LB
-        "RB", "R1" -> GamepadButtons.RB
-        "LT", "L2" -> GamepadButtons.LT_BTN
-        "RT", "R2" -> GamepadButtons.RT_BTN
-        "BACK", "VIEW" -> GamepadButtons.BACK
-        "START", "MENU" -> GamepadButtons.START
+        "A", "CROSS", "×" -> GamepadButtons.A
+        "B", "CIRCLE", "○" -> GamepadButtons.B
+        "X", "SQUARE", "□" -> GamepadButtons.X
+        "Y", "TRIANGLE", "△" -> GamepadButtons.Y
+        "LB", "L1", "L" -> GamepadButtons.LB
+        "RB", "R1", "R" -> GamepadButtons.RB
+        "LT", "L2", "ZL" -> GamepadButtons.LT_BTN
+        "RT", "R2", "ZR" -> GamepadButtons.RT_BTN
+        "BACK", "VIEW", "CREATE", "SHARE", "SELECT", "-", "MINUS" -> GamepadButtons.BACK
+        "START", "MENU", "OPTIONS", "+", "PLUS" -> GamepadButtons.START
         "LS", "L3" -> GamepadButtons.LS
         "RS", "R3" -> GamepadButtons.RS
-        "HOME", "STEAM" -> GamepadButtons.HOME
+        "HOME", "STEAM", "XBOX", "PS", "GUIDE" -> GamepadButtons.HOME
         else -> null
     }
 

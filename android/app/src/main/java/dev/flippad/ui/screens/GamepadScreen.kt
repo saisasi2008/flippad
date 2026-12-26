@@ -56,8 +56,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -116,7 +114,7 @@ private data class FaceButtonSpec(
     val accent: Color,
 )
 
-private fun faceSpecs(style: GamepadGlyphStyle): List<FaceButtonSpec> = when (style) {
+private fun faceSpecs(style: GamepadGlyphStyle, switchSwapLogical: Boolean = false): List<FaceButtonSpec> = when (style) {
     GamepadGlyphStyle.XBOX -> listOf(
         FaceButtonSpec(GamepadButtons.Y, "Y", FaceGlyphKind.TEXT, FlipPadColors.StatusYellow),
         FaceButtonSpec(GamepadButtons.X, "X", FaceGlyphKind.TEXT, FlipPadColors.StatusCyan),
@@ -129,12 +127,39 @@ private fun faceSpecs(style: GamepadGlyphStyle): List<FaceButtonSpec> = when (st
         FaceButtonSpec(GamepadButtons.B, "○", FaceGlyphKind.PS_CIRCLE, FlipPadColors.StatusRed),
         FaceButtonSpec(GamepadButtons.A, "×", FaceGlyphKind.PS_CROSS, FlipPadColors.StatusCyan),
     )
-    GamepadGlyphStyle.SWITCH -> listOf(
-        FaceButtonSpec(GamepadButtons.Y, "X", FaceGlyphKind.TEXT, FlipPadColors.FlipperAmber),
-        FaceButtonSpec(GamepadButtons.X, "Y", FaceGlyphKind.TEXT, FlipPadColors.FlipperAmber),
-        FaceButtonSpec(GamepadButtons.B, "A", FaceGlyphKind.TEXT, FlipPadColors.FlipperOrange),
-        FaceButtonSpec(GamepadButtons.A, "B", FaceGlyphKind.TEXT, FlipPadColors.FlipperOrange),
-    )
+    GamepadGlyphStyle.SWITCH -> if (switchSwapLogical) {
+        listOf(
+            FaceButtonSpec(GamepadButtons.X, "X", FaceGlyphKind.TEXT, FlipPadColors.FlipperAmber),
+            FaceButtonSpec(GamepadButtons.Y, "Y", FaceGlyphKind.TEXT, FlipPadColors.FlipperAmber),
+            FaceButtonSpec(GamepadButtons.A, "A", FaceGlyphKind.TEXT, FlipPadColors.FlipperOrange),
+            FaceButtonSpec(GamepadButtons.B, "B", FaceGlyphKind.TEXT, FlipPadColors.FlipperOrange),
+        )
+    } else {
+        listOf(
+            FaceButtonSpec(GamepadButtons.Y, "X", FaceGlyphKind.TEXT, FlipPadColors.FlipperAmber),
+            FaceButtonSpec(GamepadButtons.X, "Y", FaceGlyphKind.TEXT, FlipPadColors.FlipperAmber),
+            FaceButtonSpec(GamepadButtons.B, "A", FaceGlyphKind.TEXT, FlipPadColors.FlipperOrange),
+            FaceButtonSpec(GamepadButtons.A, "B", FaceGlyphKind.TEXT, FlipPadColors.FlipperOrange),
+        )
+    }
+}
+
+private data class GlyphLabels(
+    val l1: String,
+    val r1: String,
+    val l2: String,
+    val r2: String,
+    val back: String,
+    val start: String,
+    val ls: String,
+    val rs: String,
+    val home: String,
+)
+
+private fun glyphLabelsFor(style: GamepadGlyphStyle): GlyphLabels = when (style) {
+    GamepadGlyphStyle.XBOX -> GlyphLabels("LB", "RB", "LT", "RT", "VIEW", "MENU", "LS", "RS", "XBOX")
+    GamepadGlyphStyle.PLAYSTATION -> GlyphLabels("L1", "R1", "L2", "R2", "CREATE", "OPTS", "L3", "R3", "PS")
+    GamepadGlyphStyle.SWITCH -> GlyphLabels("L", "R", "ZL", "ZR", "−", "+", "L3", "R3", "HOME")
 }
 
 private fun presetShortLabel(preset: GamepadLayoutPreset, isLandscape: Boolean): String = when (preset) {
@@ -203,6 +228,15 @@ private val quickRemapOptions: List<Pair<String, ControlRemap>> = listOf(
     "BTN B" to ControlRemap(ControlRemapKind.GAMEPAD_BTN, "B"),
     "BTN X" to ControlRemap(ControlRemapKind.GAMEPAD_BTN, "X"),
     "BTN Y" to ControlRemap(ControlRemapKind.GAMEPAD_BTN, "Y"),
+    "LB/L1" to ControlRemap(ControlRemapKind.GAMEPAD_BTN, "LB"),
+    "RB/R1" to ControlRemap(ControlRemapKind.GAMEPAD_BTN, "RB"),
+    "LT/L2" to ControlRemap(ControlRemapKind.GAMEPAD_BTN, "LT"),
+    "RT/R2" to ControlRemap(ControlRemapKind.GAMEPAD_BTN, "RT"),
+    "LS/L3" to ControlRemap(ControlRemapKind.GAMEPAD_BTN, "LS"),
+    "RS/R3" to ControlRemap(ControlRemapKind.GAMEPAD_BTN, "RS"),
+    "VIEW" to ControlRemap(ControlRemapKind.GAMEPAD_BTN, "BACK"),
+    "MENU" to ControlRemap(ControlRemapKind.GAMEPAD_BTN, "START"),
+    "HOME" to ControlRemap(ControlRemapKind.GAMEPAD_BTN, "HOME"),
 )
 
 @Composable
@@ -239,6 +273,8 @@ fun GamepadScreen(
     onSaveCustomLayout: (String) -> Unit,
     onResetLayout: () -> Unit,
     modifier: Modifier = Modifier,
+    steeringAngleDeg: Float = 0f,
+    switchSwapFaceButtons: Boolean = false,
     sensorHealth: MotionEngine.SensorHealth = MotionEngine.SensorHealth.OK,
     sensorKind: MotionEngine.SensorKind = MotionEngine.SensorKind.GYROSCOPE,
     btGamepadUnsupported: Boolean = false,
@@ -302,16 +338,13 @@ fun GamepadScreen(
         push()
     }
 
-    // Stream live tilt-steering updates in RACING mode (gated on !editMode, always passing 0f!).
+    // Sync gamepad state when leaving tilt-steering mode; live 250Hz steering streams directly from
+    // MotionEngine.setSteeringListener off the Main UI thread (bypassing Compose VSync!).
     LaunchedEffect(gyroEnabled, layoutPreset, editMode) {
         if (editMode) return@LaunchedEffect
         if (!gyroEnabled || layoutPreset != GamepadLayoutPreset.RACING) {
             push()
-            return@LaunchedEffect
         }
-        snapshotFlow { latestSteering.coerceIn(-1f, 1f) }
-            .distinctUntilChanged { a, b -> MotionMath.isSteeringEquivalent(a, b, 0.008f) }
-            .collect { push() }
     }
 
     // Release all sticks/triggers/buttons when entering Edit Mode, pausing app, or leaving GAME tab.
@@ -336,7 +369,8 @@ fun GamepadScreen(
         }
     }
 
-    val faces = remember(glyphStyle) { faceSpecs(glyphStyle) }
+    val faces = remember(glyphStyle, switchSwapFaceButtons) { faceSpecs(glyphStyle, switchSwapFaceButtons) }
+    val glyphLabels = remember(glyphStyle) { glyphLabelsFor(glyphStyle) }
     val selectedCfg = activeLayout.controls.firstOrNull { it.id == selectedControlId }
 
     Column(
@@ -499,7 +533,7 @@ fun GamepadScreen(
                 TactileButton(
                     label = when (glyphStyle) {
                         GamepadGlyphStyle.XBOX -> "XBOX"
-                        GamepadGlyphStyle.PLAYSTATION -> "PS"
+                        GamepadGlyphStyle.PLAYSTATION -> "PS5"
                         GamepadGlyphStyle.SWITCH -> "NSW"
                     },
                     subLabel = if (isLandscape) null else "GLYPH",
@@ -623,7 +657,11 @@ fun GamepadScreen(
         }
 
         if (layoutPreset == GamepadLayoutPreset.RACING && gyroEnabled && !editMode) {
-            SteeringGaugeBar(angle = steeringAngle, modifier = Modifier.fillMaxWidth())
+            SteeringGaugeBar(
+                angle = steeringAngle,
+                angleDeg = steeringAngleDeg,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
 
         // Freeform Normalized Canvas (supports Portrait & Landscape independently!)
@@ -721,6 +759,7 @@ fun GamepadScreen(
                     RenderGamepadControl(
                         cfg = cfg,
                         faces = faces,
+                        glyphLabels = glyphLabels,
                         isLandscape = isLandscape,
                         layoutPreset = layoutPreset,
                         gyroEnabled = gyroEnabled,
@@ -735,12 +774,12 @@ fun GamepadScreen(
                         onControlPress = onControlPress,
                         onTriggerLeft = {
                             live.lt = it
-                            live.buttons = if (it > 0.5f) live.buttons or GamepadButtons.LT_BTN else live.buttons and GamepadButtons.LT_BTN.inv()
+                            live.buttons = if (it > 0.20f) live.buttons or GamepadButtons.LT_BTN else live.buttons and GamepadButtons.LT_BTN.inv()
                             push()
                         },
                         onTriggerRight = {
                             live.rt = it
-                            live.buttons = if (it > 0.5f) live.buttons or GamepadButtons.RT_BTN else live.buttons and GamepadButtons.RT_BTN.inv()
+                            live.buttons = if (it > 0.20f) live.buttons or GamepadButtons.RT_BTN else live.buttons and GamepadButtons.RT_BTN.inv()
                             push()
                         },
                         onTrackpadMouseDelta = onTrackpadMouseDelta,
@@ -925,6 +964,7 @@ private fun snap(value: Float, grid: Float): Float {
 private fun RenderGamepadControl(
     cfg: GamepadControlConfig,
     faces: List<FaceButtonSpec>,
+    glyphLabels: GlyphLabels,
     isLandscape: Boolean,
     layoutPreset: GamepadLayoutPreset,
     gyroEnabled: Boolean,
@@ -953,7 +993,7 @@ private fun RenderGamepadControl(
             val tiltOwnsLeftStick = gyroEnabled && layoutPreset == GamepadLayoutPreset.RACING
             Box(modifier = Modifier.size(scaledW, scaledH)) {
                 AnalogStickPad(
-                    label = if (tiltOwnsLeftStick) "TILT" else "LS",
+                    label = if (tiltOwnsLeftStick) "TILT" else glyphLabels.ls,
                     externalX = if (tiltOwnsLeftStick) steeringAngle else 0f,
                     size = scaledW,
                     accent = if (tiltOwnsLeftStick) FlipPadColors.StatusCyan else FlipPadColors.FlipperOrange,
@@ -961,6 +1001,8 @@ private fun RenderGamepadControl(
                     responseExponent = 1.0f,
                     innerDeadzone = 0.08f,
                     onMove = { x, y -> if (!tiltOwnsLeftStick) onStickLeft(x, y) },
+                    stickClickLabel = if (tiltOwnsLeftStick) null else glyphLabels.ls,
+                    onStickClick = if (tiltOwnsLeftStick) null else { down -> onButton(GamepadButtons.LS, down) },
                 )
                 if (tiltOwnsLeftStick) {
                     // Block manual dragging while tilt steering owns lx
@@ -979,13 +1021,15 @@ private fun RenderGamepadControl(
             }
         }
         GamepadControlId.RIGHT_STICK -> AnalogStickPad(
-            label = "RS",
+            label = glyphLabels.rs,
             size = scaledW,
             accent = FlipPadColors.StatusCyan,
             hapticsEnabled = hapticsEnabled,
             responseExponent = 1.65f,
             innerDeadzone = 0.08f,
             onMove = onStickRight,
+            stickClickLabel = glyphLabels.rs,
+            onStickClick = { down -> onButton(GamepadButtons.RS, down) },
         )
         GamepadControlId.DPAD -> DPadControl(
             size = scaledW,
@@ -1025,27 +1069,27 @@ private fun RenderGamepadControl(
             onBtn = onButton,
         )
         GamepadControlId.L2 -> AnalogTriggerPad(
-            label = if (layoutPreset == GamepadLayoutPreset.RACING) "BRK L2" else if (layoutPreset == GamepadLayoutPreset.FPS) "ADS L2" else badge ?: "L2",
+            label = if (layoutPreset == GamepadLayoutPreset.RACING) "BRK ${glyphLabels.l2}" else if (layoutPreset == GamepadLayoutPreset.FPS) "ADS ${glyphLabels.l2}" else badge ?: glyphLabels.l2,
             accent = FlipPadColors.FlipperAmber,
             hapticsEnabled = hapticsEnabled,
             onValueChange = onTriggerLeft,
             modifier = Modifier.size(scaledW, scaledH),
         )
         GamepadControlId.R2 -> AnalogTriggerPad(
-            label = if (layoutPreset == GamepadLayoutPreset.RACING) "GAS R2" else if (layoutPreset == GamepadLayoutPreset.FPS) "FIRE R2" else badge ?: "R2",
+            label = if (layoutPreset == GamepadLayoutPreset.RACING) "GAS ${glyphLabels.r2}" else if (layoutPreset == GamepadLayoutPreset.FPS) "FIRE ${glyphLabels.r2}" else badge ?: glyphLabels.r2,
             accent = FlipPadColors.FlipperOrange,
             hapticsEnabled = hapticsEnabled,
             onValueChange = onTriggerRight,
             modifier = Modifier.size(scaledW, scaledH),
         )
         GamepadControlId.L1 -> HoldTouchButton(
-            label = badge ?: "L1",
+            label = badge ?: glyphLabels.l1,
             hapticsEnabled = hapticsEnabled,
             onPressChange = { onControlPress(cfg, it) },
             modifier = Modifier.size(scaledW, scaledH),
         )
         GamepadControlId.R1 -> HoldTouchButton(
-            label = badge ?: "R1",
+            label = badge ?: glyphLabels.r1,
             hapticsEnabled = hapticsEnabled,
             onPressChange = { onControlPress(cfg, it) },
             modifier = Modifier.size(scaledW, scaledH),
@@ -1071,13 +1115,13 @@ private fun RenderGamepadControl(
             modifier = Modifier.size(scaledW, scaledH),
         )
         GamepadControlId.BACK -> HoldTouchButton(
-            label = badge ?: "VIEW",
+            label = badge ?: glyphLabels.back,
             hapticsEnabled = hapticsEnabled,
             onPressChange = { onControlPress(cfg, it) },
             modifier = Modifier.size(scaledW, scaledH),
         )
         GamepadControlId.START -> HoldTouchButton(
-            label = badge ?: "MENU",
+            label = badge ?: glyphLabels.start,
             hapticsEnabled = hapticsEnabled,
             onPressChange = { onControlPress(cfg, it) },
             modifier = Modifier.size(scaledW, scaledH),
@@ -1263,6 +1307,12 @@ private fun ControlInspectorBar(
     }
 }
 
+/**
+ * Compound multi-touch ABXY / PlayStation / Switch diamond cluster:
+ * - Single pointer surface with per-PointerId union map (supports multi-finger claw grip)
+ * - Enter/Exit Schmitt-trigger hysteresis (`1.15 * r` / `1.38 * r`) for smooth thumb-roll (A->B)
+ * - Adjacent midpoint chord zones (`0.50 * r` / `0.65 * r`) for 1-thumb dual presses (e.g. jump+dash)
+ */
 @Composable
 private fun AbxyDiamond(
     specs: List<FaceButtonSpec>,
@@ -1270,61 +1320,167 @@ private fun AbxyDiamond(
     hapticsEnabled: Boolean,
     onBtn: (Int, Boolean) -> Unit,
 ) {
-    val top = specs[0]
-    val left = specs[1]
-    val right = specs[2]
-    val bottom = specs[3]
-    val gap = buttonSize * 0.05f
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(gap),
+    val view = androidx.compose.ui.platform.LocalView.current
+    val latestSpecs by rememberUpdatedState(specs)
+    val latestOnBtn by rememberUpdatedState(onBtn)
+    val latestHaptics by rememberUpdatedState(hapticsEnabled)
+    var activeMask by remember { mutableIntStateOf(0) }
+    val clusterSize = buttonSize * 3.05f
+
+    Box(
+        modifier = Modifier
+            .size(clusterSize)
+            .pointerInput(specs) {
+                val pointerMasks = LinkedHashMap<Long, Int>()
+                fun emitUnion() {
+                    var next = 0
+                    for (m in pointerMasks.values) next = next or m
+                    val prev = activeMask
+                    if (next != prev) {
+                        val newlyPressed = next and prev.inv()
+                        if (newlyPressed != 0 && latestHaptics) {
+                            view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                        }
+                        activeMask = next
+                        for (spec in latestSpecs) {
+                            val wasDown = (prev and spec.mask) != 0
+                            val isDown = (next and spec.mask) != 0
+                            if (wasDown != isDown) { latestOnBtn(spec.mask, isDown) }
+                        }
+                    }
+                }
+                fun hitTest(pos: Offset, prevMask: Int): Int {
+                    val w = size.width.toFloat()
+                    val h = size.height.toFloat()
+                    val cx = w * 0.5f
+                    val cy = h * 0.5f
+                    val rBtn = (minOf(w, h) / 3.05f) * 0.5f
+                    val spread = rBtn * 1.92f
+                    val centers = arrayOf(
+                        Offset(cx, cy - spread), // 0: Top (Y/Triangle)
+                        Offset(cx - spread, cy), // 1: Left (X/Square)
+                        Offset(cx + spread, cy), // 2: Right (B/Circle)
+                        Offset(cx, cy + spread), // 3: Bottom (A/Cross)
+                    )
+                    val rEnter = rBtn * 1.15f
+                    val rExit = rBtn * 1.38f
+                    var mask = 0
+                    for (i in 0 until 4) {
+                        val spec = latestSpecs[i]
+                        val wasDown = (prevMask and spec.mask) != 0
+                        val d = kotlin.math.hypot(pos.x - centers[i].x, pos.y - centers[i].y)
+                        if (d <= (if (wasDown) rExit else rEnter)) mask = mask or spec.mask
+                    }
+                    // Adjacent midpoint chord zones (allows 1-thumb A+X, A+B, Y+X, Y+B)
+                    val pairs = arrayOf(0 to 1, 0 to 2, 3 to 1, 3 to 2)
+                    val rChordEnter = rBtn * 0.50f
+                    val rChordExit = rBtn * 0.65f
+                    for ((i, j) in pairs) {
+                        val mPair = latestSpecs[i].mask or latestSpecs[j].mask
+                        val wasChord = (prevMask and mPair) == mPair
+                        val mx = (centers[i].x + centers[j].x) * 0.5f
+                        val my = (centers[i].y + centers[j].y) * 0.5f
+                        val d = kotlin.math.hypot(pos.x - mx, pos.y - my)
+                        if (d <= (if (wasChord) rChordExit else rChordEnter)) mask = mask or mPair
+                    }
+                    return mask
+                }
+                awaitPointerEventScope {
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            var changed = false
+                            for (change in event.changes) {
+                                val pid = change.id.value
+                                if (change.pressed) {
+                                    val prev = pointerMasks[pid] ?: 0
+                                    val next = hitTest(change.position, prev)
+                                    if (next != 0 || prev != 0) {
+                                        pointerMasks[pid] = next
+                                        change.consume()
+                                        changed = true
+                                    }
+                                } else if (pointerMasks.remove(pid) != null) {
+                                    change.consume()
+                                    changed = true
+                                }
+                            }
+                            if (changed) emitUnion()
+                        }
+                    } finally {
+                        pointerMasks.clear()
+                        emitUnion()
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
     ) {
-        HoldTouchButton(
-            label = top.label,
-            glyphKind = top.glyph,
-            accent = top.accent,
-            circular = true,
-            hapticsEnabled = hapticsEnabled,
-            onPressChange = { onBtn(top.mask, it) },
-            modifier = Modifier.size(buttonSize),
+        val positions = listOf(
+            Alignment.TopCenter to specs[0],
+            Alignment.CenterStart to specs[1],
+            Alignment.CenterEnd to specs[2],
+            Alignment.BottomCenter to specs[3],
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(buttonSize * 0.72f)) {
-            HoldTouchButton(
-                label = left.label,
-                glyphKind = left.glyph,
-                accent = left.accent,
-                circular = true,
-                hapticsEnabled = hapticsEnabled,
-                onPressChange = { onBtn(left.mask, it) },
-                modifier = Modifier.size(buttonSize),
-            )
-            HoldTouchButton(
-                label = right.label,
-                glyphKind = right.glyph,
-                accent = right.accent,
-                circular = true,
-                hapticsEnabled = hapticsEnabled,
-                onPressChange = { onBtn(right.mask, it) },
-                modifier = Modifier.size(buttonSize),
-            )
+        positions.forEach { (align, spec) ->
+            val pressed = (activeMask and spec.mask) != 0
+            val fg = if (pressed) spec.accent else FlipPadColors.TextPrimary
+            Box(
+                modifier = Modifier
+                    .align(align)
+                    .size(buttonSize)
+                    .clip(RoundedCornerShape(50))
+                    .background(if (pressed) FlipPadColors.KeycapPressed else FlipPadColors.KeycapElevated)
+                    .border(if (pressed) 1.5.dp else 1.dp, if (pressed) spec.accent else FlipPadColors.BorderStrong, RoundedCornerShape(50)),
+                contentAlignment = Alignment.Center,
+            ) {
+                when (spec.glyph) {
+                    FaceGlyphKind.TEXT -> Text(
+                        text = spec.label,
+                        color = fg,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Black,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    FaceGlyphKind.PS_CROSS -> Canvas(Modifier.size(16.dp)) {
+                        val sw = 2.4.dp.toPx()
+                        drawLine(fg, Offset(2f, 2f), Offset(size.width - 2f, size.height - 2f), sw, androidx.compose.ui.graphics.StrokeCap.Round)
+                        drawLine(fg, Offset(size.width - 2f, 2f), Offset(2f, size.height - 2f), sw, androidx.compose.ui.graphics.StrokeCap.Round)
+                    }
+                    FaceGlyphKind.PS_CIRCLE -> Canvas(Modifier.size(16.dp)) {
+                        drawCircle(fg, size.minDimension * 0.42f, style = Stroke(2.4.dp.toPx()))
+                    }
+                    FaceGlyphKind.PS_SQUARE -> Canvas(Modifier.size(15.dp)) {
+                        drawRect(fg, Offset(2f, 2f), Size(size.width - 4f, size.height - 4f), style = Stroke(2.4.dp.toPx()))
+                    }
+                    FaceGlyphKind.PS_TRIANGLE -> Canvas(Modifier.size(16.dp)) {
+                        val p = androidx.compose.ui.graphics.Path().apply {
+                            moveTo(size.width / 2f, 1.5f)
+                            lineTo(size.width - 1.5f, size.height - 2f)
+                            lineTo(1.5f, size.height - 2f)
+                            close()
+                        }
+                        drawPath(p, fg, style = Stroke(2.2.dp.toPx()))
+                    }
+                }
+            }
         }
-        HoldTouchButton(
-            label = bottom.label,
-            glyphKind = bottom.glyph,
-            accent = bottom.accent,
-            circular = true,
-            hapticsEnabled = hapticsEnabled,
-            onPressChange = { onBtn(bottom.mask, it) },
-            modifier = Modifier.size(buttonSize),
-        )
     }
 }
 
 @Composable
 private fun SteeringGaugeBar(
     angle: Float,
+    angleDeg: Float = 0f,
     modifier: Modifier = Modifier,
 ) {
+    val clamped = angle.coerceIn(-1f, 1f)
+    val barColor = when {
+        abs(clamped) >= 0.92f -> FlipPadColors.FlipperOrange
+        abs(clamped) >= 0.55f -> FlipPadColors.FlipperAmber
+        else -> FlipPadColors.StatusCyan
+    }
     Box(
         modifier = modifier
             .height(20.dp)
@@ -1335,18 +1491,17 @@ private fun SteeringGaugeBar(
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val mid = size.width / 2f
-            val clamped = angle.coerceIn(-1f, 1f)
             drawLine(FlipPadColors.BorderStrong, Offset(mid, 2f), Offset(mid, size.height - 2f), 2f)
             val barW = abs(clamped) * mid
             val left = if (clamped >= 0f) mid else mid - barW
             drawRect(
-                color = FlipPadColors.StatusCyan.copy(alpha = 0.65f),
+                color = barColor.copy(alpha = 0.68f),
                 topLeft = Offset(left, 4f),
                 size = Size(barW, size.height - 8f),
             )
         }
         Text(
-            text = "STEER ${String.format("%+d%%", (angle.coerceIn(-1f, 1f) * 100).roundToInt())}",
+            text = "STEER ${String.format("%+d° • %+d%%", angleDeg.roundToInt(), (clamped * 100).roundToInt())}",
             color = FlipPadColors.TextPrimary,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,

@@ -958,6 +958,13 @@ fun LinkScreen(
                         range = 0.0f..10.0f,
                         onValueChange = { v -> onUpdateSettings { it.copy(gyroDeadzone = v) } },
                     )
+                    LabeledSlider(
+                        label = "Gyro Acceleration",
+                        valueText = if (settings.gyroAccel <= 1.05f) "OFF (1.0x)" else "${String.format("%.2f", settings.gyroAccel)}x",
+                        value = settings.gyroAccel,
+                        range = 1.0f..2.5f,
+                        onValueChange = { v -> onUpdateSettings { it.copy(gyroAccel = v) } },
+                    )
                     SettingSwitchRow(
                         label = "Invert Gyro X",
                         checked = settings.gyroInvertX,
@@ -996,7 +1003,7 @@ fun LinkScreen(
                         label = "Tilt Max Angle",
                         valueText = "${settings.tiltMaxAngleDeg.toInt()}°",
                         value = settings.tiltMaxAngleDeg,
-                        range = 20f..65f,
+                        range = 20f..90f,
                         onValueChange = { v -> onUpdateSettings { it.copy(tiltMaxAngleDeg = v) } },
                     )
                     LabeledSlider(
@@ -1006,7 +1013,26 @@ fun LinkScreen(
                         range = 0f..10f,
                         onValueChange = { v -> onUpdateSettings { it.copy(tiltDeadzoneDeg = v) } },
                     )
+                    LabeledSlider(
+                        label = "Game Deadzone Comp.",
+                        valueText = "${(settings.tiltAntiDeadzone * 100).toInt()}%",
+                        value = settings.tiltAntiDeadzone,
+                        range = 0f..0.40f,
+                        onValueChange = { v -> onUpdateSettings { it.copy(tiltAntiDeadzone = v) } },
+                    )
+                    LabeledSlider(
+                        label = "Tilt Curve",
+                        valueText = String.format("%.2f", settings.tiltExponent),
+                        value = settings.tiltExponent,
+                        range = 0.7f..2.5f,
+                        onValueChange = { v -> onUpdateSettings { it.copy(tiltExponent = v) } },
+                    )
                 }
+                SettingSwitchRow(
+                    label = "Switch Swap A↔B / X↔Y",
+                    checked = settings.switchSwapFaceButtons,
+                    onCheckedChange = { c -> onUpdateSettings { it.copy(switchSwapFaceButtons = c) } },
+                )
             }
             LabeledSlider(
                 label = "Chord Timing",

@@ -50,10 +50,14 @@ data class FlipPadSettings(
     val scrollSensitivity: Float = 1.0f,
     val gyroSensitivity: Float = 1.2f,
     val gyroDeadzone: Float = 1.5f,
+    val gyroAccel: Float = 1.0f,
     val gyroInvertX: Boolean = false,
     val gyroInvertY: Boolean = false,
     val tiltMaxAngleDeg: Float = 38f,
-    val tiltDeadzoneDeg: Float = 2.5f,
+    val tiltDeadzoneDeg: Float = 1.5f,
+    val tiltAntiDeadzone: Float = 0.22f,
+    val tiltExponent: Float = 1.15f,
+    val switchSwapFaceButtons: Boolean = false,
     val chordIntervalMs: Long = ChordScheduler.DEFAULT_INTERVAL_MS,
     val hapticsEnabled: Boolean = true,
     val soundProfile: SwitchSoundProfile = SwitchSoundProfile.TACTILE_BROWN,
@@ -439,8 +443,11 @@ class FlipPadPrefs(context: Context) {
         scrollSensitivity = s.scrollSensitivity.takeIf { it.isFinite() }?.coerceIn(0.2f, 5.0f) ?: 1.0f,
         gyroSensitivity = s.gyroSensitivity.takeIf { it.isFinite() }?.coerceIn(0.2f, 5.0f) ?: 1.2f,
         gyroDeadzone = s.gyroDeadzone.takeIf { it.isFinite() }?.coerceIn(0.0f, 10.0f) ?: 1.5f,
-        tiltMaxAngleDeg = s.tiltMaxAngleDeg.takeIf { it.isFinite() }?.coerceIn(15.0f, 80.0f) ?: 38f,
-        tiltDeadzoneDeg = s.tiltDeadzoneDeg.takeIf { it.isFinite() }?.coerceIn(0.0f, 15.0f) ?: 2.5f,
+        gyroAccel = s.gyroAccel.takeIf { it.isFinite() }?.coerceIn(1.0f, 3.0f) ?: 1.0f,
+        tiltMaxAngleDeg = s.tiltMaxAngleDeg.takeIf { it.isFinite() }?.coerceIn(15.0f, 90.0f) ?: 38f,
+        tiltDeadzoneDeg = s.tiltDeadzoneDeg.takeIf { it.isFinite() }?.coerceIn(0.0f, 15.0f) ?: 1.5f,
+        tiltAntiDeadzone = s.tiltAntiDeadzone.takeIf { it.isFinite() }?.coerceIn(0.0f, 0.45f) ?: 0.22f,
+        tiltExponent = s.tiltExponent.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.15f,
         chordIntervalMs = ChordScheduler.clampInterval(s.chordIntervalMs),
         wifiPort = s.wifiPort.coerceIn(1, 65535),
         usbPort = s.usbPort.coerceIn(1, 65535),
@@ -456,10 +463,14 @@ class FlipPadPrefs(context: Context) {
         obj.put("scrollSensitivity", s.scrollSensitivity.toDouble())
         obj.put("gyroSensitivity", s.gyroSensitivity.toDouble())
         obj.put("gyroDeadzoneDegPerSec", s.gyroDeadzone.toDouble())
+        obj.put("gyroAccel", s.gyroAccel.toDouble())
         obj.put("gyroInvertX", s.gyroInvertX)
         obj.put("gyroInvertY", s.gyroInvertY)
         obj.put("tiltMaxAngleDeg", s.tiltMaxAngleDeg.toDouble())
         obj.put("tiltDeadzoneDeg", s.tiltDeadzoneDeg.toDouble())
+        obj.put("tiltAntiDeadzone", s.tiltAntiDeadzone.toDouble())
+        obj.put("tiltExponent", s.tiltExponent.toDouble())
+        obj.put("switchSwapFaceButtons", s.switchSwapFaceButtons)
         obj.put("chordIntervalMs", s.chordIntervalMs)
         obj.put("hapticsEnabled", s.hapticsEnabled)
         obj.put("soundProfile", s.soundProfile.name)
@@ -503,10 +514,14 @@ class FlipPadPrefs(context: Context) {
                 scrollSensitivity = obj.optDouble("scrollSensitivity", defaults.scrollSensitivity.toDouble()).toFloat(),
                 gyroSensitivity = obj.optDouble("gyroSensitivity", defaults.gyroSensitivity.toDouble()).toFloat(),
                 gyroDeadzone = obj.optDouble("gyroDeadzoneDegPerSec", defaults.gyroDeadzone.toDouble()).toFloat(),
+                gyroAccel = obj.optDouble("gyroAccel", defaults.gyroAccel.toDouble()).toFloat(),
                 gyroInvertX = obj.optBoolean("gyroInvertX", defaults.gyroInvertX),
                 gyroInvertY = obj.optBoolean("gyroInvertY", defaults.gyroInvertY),
                 tiltMaxAngleDeg = obj.optDouble("tiltMaxAngleDeg", defaults.tiltMaxAngleDeg.toDouble()).toFloat(),
                 tiltDeadzoneDeg = obj.optDouble("tiltDeadzoneDeg", defaults.tiltDeadzoneDeg.toDouble()).toFloat(),
+                tiltAntiDeadzone = obj.optDouble("tiltAntiDeadzone", defaults.tiltAntiDeadzone.toDouble()).toFloat(),
+                tiltExponent = obj.optDouble("tiltExponent", defaults.tiltExponent.toDouble()).toFloat(),
+                switchSwapFaceButtons = obj.optBoolean("switchSwapFaceButtons", defaults.switchSwapFaceButtons),
                 chordIntervalMs = obj.optLong("chordIntervalMs", defaults.chordIntervalMs),
                 hapticsEnabled = obj.optBoolean("hapticsEnabled", defaults.hapticsEnabled),
                 soundProfile = enumOrDefault(obj.optString("soundProfile"), defaults.soundProfile),

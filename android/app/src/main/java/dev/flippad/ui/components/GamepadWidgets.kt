@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.sp
 import dev.flippad.data.TrackpadMode
 import dev.flippad.domain.MouseButtons
 import dev.flippad.domain.PointerMath
+import dev.flippad.sensors.MotionMath
 import dev.flippad.ui.theme.FlipPadColors
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -101,6 +102,8 @@ fun AnalogStickPad(
     innerDeadzone: Float = 0.08f,
     onMove: (x: Float, y: Float) -> Unit,
     onPressChange: (pressed: Boolean) -> Unit = {},
+    stickClickLabel: String? = null,
+    onStickClick: ((Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val view: View = LocalView.current
@@ -108,9 +111,11 @@ fun AnalogStickPad(
     val thumbXState = remember { mutableFloatStateOf(0f) }
     val thumbYState = remember { mutableFloatStateOf(0f) }
     val draggingState = remember { mutableStateOf(false) }
+    var clickHeld by remember { mutableStateOf(false) }
 
     val latestOnMove by rememberUpdatedState(onMove)
     val latestOnPress by rememberUpdatedState(onPressChange)
+    val latestOnStickClick by rememberUpdatedState(onStickClick)
     val latestHaptics by rememberUpdatedState(hapticsEnabled)
     val latestExponent by rememberUpdatedState(responseExponent)
     val latestDeadzone by rememberUpdatedState(innerDeadzone)
@@ -266,6 +271,59 @@ fun AnalogStickPad(
                     alpha = if (!dragging && abs(dx) < 0.05f && abs(dy) < 0.05f) 1f else 0f
                 },
         )
+        if (stickClickLabel != null && onStickClick != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(if (clickHeld) FlipPadColors.KeycapPressed else FlipPadColors.KeycapElevated)
+                    .border(
+                        width = 1.dp,
+                        color = if (clickHeld) accent else FlipPadColors.BorderStrong,
+                        shape = RoundedCornerShape(4.dp),
+                    )
+                    .pointerInput(stickClickLabel) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val pid = down.id
+                            down.consume()
+                            clickHeld = true
+                            view.flippadTick(latestHaptics)
+                            latestOnStickClick?.invoke(true)
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    if (isPointerCanceled(event, pid)) {
+                                        event.changes.forEach { it.consume() }
+                                        break
+                                    }
+                                    val change = event.changes.firstOrNull { it.id == pid } ?: break
+                                    if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                        change.consume()
+                                        break
+                                    }
+                                    change.consume()
+                                }
+                            } finally {
+                                clickHeld = false
+                                latestOnStickClick?.invoke(false)
+                            }
+                        }
+                    }
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = stickClickLabel,
+                    color = if (clickHeld) accent else FlipPadColors.TextPrimary,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Black,
+                    fontSize = 8.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
     }
 }
 
@@ -298,25 +356,10 @@ fun DPadControl(
                     fun compute(pos: Offset) {
                         val cx = this.size.width / 2f
                         val cy = this.size.height / 2f
-                        val nx = (pos.x - cx) / (this.size.width / 2f)
-                        val ny = (pos.y - cy) / (this.size.height / 2f)
-                        // Hysteresis prevents boundary flicker on capacitive digitizers
-                        val engage = 0.24f
-                        val release = 0.16f
-                        val dx = when {
-                            curDx < 0 -> if (nx < -release) -1 else if (nx > engage) 1 else 0
-                            curDx > 0 -> if (nx > release) 1 else if (nx < -engage) -1 else 0
-                            nx < -engage -> -1
-                            nx > engage -> 1
-                            else -> 0
-                        }
-                        val dy = when {
-                            curDy < 0 -> if (ny < -release) -1 else if (ny > engage) 1 else 0
-                            curDy > 0 -> if (ny > release) 1 else if (ny < -engage) -1 else 0
-                            ny < -engage -> -1
-                            ny > engage -> 1
-                            else -> 0
-                        }
+                        val nx = (pos.x - cx) / (this.size.width / 2f).coerceAtLeast(1f)
+                        val ny = (pos.y - cy) / (this.size.height / 2f).coerceAtLeast(1f)
+                        val wasActive = curDx != 0 || curDy != 0
+                        val (dx, dy) = MotionMath.dpadSector8Way(nx, ny, wasActive = wasActive)
                         if (dx != curDx || dy != curDy) {
                             curDx = dx
                             curDy = dy
@@ -518,8 +561,19 @@ fun AnalogTriggerPad(
                     down.consume()
                     view.flippadTick(latestHaptics)
 
+                    var movedAnalog = false
+                    val startPos = down.position
                     fun emit(pos: Offset) {
-                        val v = (0.35f + (pos.x / size.width.coerceAtLeast(1)) * 0.65f).coerceIn(0f, 1f)
+                        if (!movedAnalog && hypot(pos.x - startPos.x, pos.y - startPos.y) > 10f) {
+                            movedAnalog = true
+                        }
+                        val v = if (!movedAnalog) {
+                            // Instant full-pressure tap so digital triggers (ADS/Fire/Gas) never misfire
+                            1.0f
+                        } else {
+                            // Smooth 15%..100% analog modulation when sliding horizontally
+                            (0.15f + (pos.x / size.width.coerceAtLeast(1)) * 0.85f).coerceIn(0.15f, 1f)
+                        }
                         value = v
                         latestOnChange(v)
                     }

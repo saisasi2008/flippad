@@ -220,14 +220,48 @@ object MotionMath {
     }
 
     /**
-     * Step-free rescaled deadzone + mild power curve for smooth smartphone tilt steering.
+     * Jibb Smart's capped linear velocity acceleration ramp (GyroWiki / JoyShockMapper):
+     * stays 1:1 below [slowThresholdDegPerSec], ramps linearly up to [maxMultiplier] at
+     * [fastThresholdDegPerSec], and caps cleanly so flicks remain repeatable.
+     */
+    fun applyGyroAcceleration(
+        vx: Float,
+        vy: Float,
+        maxMultiplier: Float = 1.0f,
+        slowThresholdDegPerSec: Float = 15f,
+        fastThresholdDegPerSec: Float = 90f,
+    ): Pair<Float, Float> {
+        if (!vx.isFinite() || !vy.isFinite()) return 0f to 0f
+        val mult = maxMultiplier.takeIf { it.isFinite() }?.coerceIn(1.0f, 3.0f) ?: 1.0f
+        if (mult <= 1.001f) return vx to vy
+        val speed = hypot(vx, vy)
+        if (speed <= slowThresholdDegPerSec) return vx to vy
+        val span = (fastThresholdDegPerSec - slowThresholdDegPerSec).coerceAtLeast(1f)
+        val t = ((speed - slowThresholdDegPerSec) / span).coerceIn(0f, 1f)
+        val scale = 1f + (mult - 1f) * t
+        return (vx * scale) to (vy * scale)
+    }
+
+    /**
+     * Step-free rescaled deadzone + response curve + game anti-deadzone compensation for
+     * smartphone tilt steering.
+     *
+     * Pipeline order (critical):
+     * 1. Inner deadzone & normalize to `u ∈ [0, 1]`.
+     * 2. Apply response curve `u^exponent` BEFORE anti-deadzone (never after, or `a^γ`
+     *    re-introduces the deadzone!).
+     * 3. Lift non-zero output into `[antiDeadzone, 1.0]` with an optional smooth cubic ramp
+     *    over [blendWidth] so small 2–4° tilts overcome XInput's ~24% inner deadzone cleanly.
+     *
      * Filter the raw angle with [OneEuroFilter] BEFORE calling this function.
      */
     fun applySteeringCurve(
         angleDeg: Float,
         maxAngleDeg: Float = 38f,
-        deadzoneDeg: Float = 2.5f,
-        exponent: Float = 1.35f,
+        deadzoneDeg: Float = 1.5f,
+        exponent: Float = 1.15f,
+        antiDeadzone: Float = 0.0f,
+        blendWidth: Float = 0.03f,
     ): Float {
         if (!angleDeg.isFinite()) return 0f
         val maxA = maxAngleDeg.coerceAtLeast(5f)
@@ -236,8 +270,93 @@ object MotionMath {
         val mag = abs(v)
         if (mag <= dz) return 0f
         val u = ((mag - dz) / (1f - dz)).coerceIn(0f, 1f)
-        val curved = u.toDouble().pow(exponent.coerceIn(0.5f, 3.0f).toDouble()).toFloat()
-        return (sign(v) * curved).coerceIn(-1f, 1f)
+        val exp = exponent.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.15f
+        val curved = u.toDouble().pow(exp.toDouble()).toFloat()
+        val anti = antiDeadzone.takeIf { it.isFinite() }?.coerceIn(0f, 0.45f) ?: 0f
+        val shaped = if (anti > 0f) {
+            val lifted = anti + (1f - anti) * curved
+            val bw = blendWidth.takeIf { it.isFinite() }?.coerceIn(0f, 0.15f) ?: 0f
+            if (bw > 1e-4f && u < bw) {
+                val t = (u / bw).coerceIn(0f, 1f)
+                val w = t * t * (3f - 2f * t)
+                w * lifted
+            } else {
+                lifted
+            }
+        } else {
+            curved
+        }
+        return (sign(v) * shaped).coerceIn(-1f, 1f)
+    }
+
+    /**
+     * Converts angular velocity (`deg/s`) to radial Right-Stick deflection `[-1, 1]` for
+     * games that reject simultaneous mouse+gamepad input.
+     */
+    fun gyroRateToRightStick(
+        yawDegPerSec: Float,
+        pitchDegPerSec: Float,
+        maxTurnRateDegPerSec: Float = 90f,
+        antiDeadzone: Float = 0.24f,
+        curveGamma: Float = 1.0f,
+        maxOutput: Float = 0.98f,
+    ): Pair<Float, Float> {
+        if (!yawDegPerSec.isFinite() || !pitchDegPerSec.isFinite()) return 0f to 0f
+        val mag = hypot(yawDegPerSec, pitchDegPerSec)
+        if (mag <= 1e-4f) return 0f to 0f
+        val maxRate = maxTurnRateDegPerSec.coerceAtLeast(15f)
+        val u = (mag / maxRate).coerceIn(0f, 1f)
+        val gamma = curveGamma.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.0f
+        val curved = if (abs(gamma - 1f) < 1e-3f) u else u.toDouble().pow(1.0 / gamma.toDouble()).toFloat()
+        val anti = antiDeadzone.takeIf { it.isFinite() }?.coerceIn(0f, 0.45f) ?: 0f
+        val cap = maxOutput.coerceIn(0.5f, 1f)
+        val outMag = (anti + curved * (cap - anti)).coerceIn(0f, cap)
+        return ((yawDegPerSec / mag) * outMag) to ((pitchDegPerSec / mag) * outMag)
+    }
+
+    /**
+     * Tournament-standard SOCD (Simultaneous Opposing Cardinal Directions) cleaner:
+     * Left+Right -> Neutral (0), Up+Down -> Neutral (0).
+     */
+    fun cleanSocd(left: Boolean, right: Boolean, up: Boolean, down: Boolean): Pair<Int, Int> {
+        val dx = when {
+            left && right -> 0
+            left -> -1
+            right -> 1
+            else -> 0
+        }
+        val dy = when {
+            up && down -> 0
+            up -> -1
+            down -> 1
+            else -> 0
+        }
+        return dx to dy
+    }
+
+    /**
+     * True 8-way trig-free angular-sector D-Pad classifier (`tan(22.5°) = 0.41421356`)
+     * with circular center deadzone hysteresis (`dzEnter` / `dzExit`).
+     */
+    fun dpadSector8Way(
+        nx: Float,
+        ny: Float,
+        wasActive: Boolean,
+        dzEnter: Float = 0.22f,
+        dzExit: Float = 0.16f,
+    ): Pair<Int, Int> {
+        if (!nx.isFinite() || !ny.isFinite()) return 0 to 0
+        val r = hypot(nx, ny)
+        val dz = if (wasActive) dzExit else dzEnter
+        if (r < dz) return 0 to 0
+        val ax = abs(nx)
+        val ay = abs(ny)
+        val k = 0.41421356f // tan(22.5°) -> equal 45° cardinal & diagonal sectors
+        return when {
+            ax * k >= ay -> (if (nx > 0f) 1 else -1) to 0
+            ay * k >= ax -> 0 to (if (ny > 0f) 1 else -1)
+            else -> (if (nx > 0f) 1 else -1) to (if (ny > 0f) 1 else -1)
+        }
     }
 
     /**

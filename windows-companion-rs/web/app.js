@@ -540,7 +540,7 @@
           clearAlert();
           setStatus('ok', 'WEB');
           $('authBanner')?.classList.add('hidden');
-          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.4'})`;
+          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.5'})`;
           if ($('pairStatus')) $('pairStatus').textContent = status;
           logDiag('WS', status);
           send({ t: 'telemetry' });
@@ -658,7 +658,7 @@
       const info = await res.json();
       activeHostInfo = info;
       if ($('infoHost')) $('infoHost').textContent = info.hostName || '-';
-      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.4'}`;
+      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.5'}`;
       if ($('infoLan')) $('infoLan').textContent = (info.lanIps && info.lanIps.length) ? info.lanIps.join(', ') : '-';
       if ($('infoTs')) $('infoTs').textContent = info.tailscaleIp || 'Not detected';
       if ($('infoGamepad')) $('infoGamepad').textContent = info.vigem ? `ViGEmBus (${info.gamepadMode})` : `Keyboard (${info.gamepadMode})`;
@@ -1260,9 +1260,40 @@
 
   let tiltActive = false;
   let tiltZero = 0, tiltHasZero = false;
+  let tiltRefQuat = null;
+  let tiltLastUnwrapped = 0, tiltHasUnwrapped = false;
   let tiltLastNorm = 0;
   let tiltValidCount = 0;
   let tiltWatchdog = null;
+
+  function createOneEuroFilter(minCutoff = 1.2, beta = 0.03, dCutoff = 1.0) {
+    let xPrev = 0, dxPrev = 0, lastTs = 0, init = false;
+    const alpha = (fc, dt) => {
+      const tau = 1 / (2 * Math.PI * Math.max(1e-3, fc));
+      return 1 / (1 + tau / dt);
+    };
+    return {
+      reset(v = 0) { xPrev = v; dxPrev = 0; lastTs = 0; init = false; },
+      filter(val, tsMs) {
+        if (!Number.isFinite(val)) return xPrev;
+        if (!init) { xPrev = val; dxPrev = 0; lastTs = tsMs; init = true; return val; }
+        if (tsMs <= lastTs) return xPrev;
+        const dt = Math.min(0.2, (tsMs - lastTs) / 1000);
+        if (dt <= 0) return xPrev;
+        lastTs = tsMs;
+        const dx = (val - xPrev) / dt;
+        const aD = alpha(dCutoff, dt);
+        const edx = aD * dx + (1 - aD) * dxPrev;
+        dxPrev = edx;
+        const fc = Math.max(1e-3, minCutoff + beta * Math.abs(edx));
+        const a = alpha(fc, dt);
+        xPrev = a * val + (1 - a) * xPrev;
+        return xPrev;
+      },
+    };
+  }
+
+  const tiltFilter = createOneEuroFilter(1.2, 0.03, 1.0);
 
   function screenAngle() {
     if (screen.orientation && Number.isFinite(screen.orientation.angle)) {
@@ -1280,21 +1311,70 @@
     return d;
   }
 
+  // W3C Z-X'-Y'' Euler (deg) -> unit quaternion [w, x, y, z] + screen orientation correction
+  function eulerToScreenQuat(alphaDeg, betaDeg, gammaDeg, screenDeg) {
+    const D2R = Math.PI / 180;
+    const x = (Number.isFinite(betaDeg) ? betaDeg : 0) * D2R * 0.5;
+    const y = (Number.isFinite(gammaDeg) ? gammaDeg : 0) * D2R * 0.5;
+    const z = (Number.isFinite(alphaDeg) ? alphaDeg : 0) * D2R * 0.5;
+    const cX = Math.cos(x), sX = Math.sin(x);
+    const cY = Math.cos(y), sY = Math.sin(y);
+    const cZ = Math.cos(z), sZ = Math.sin(z);
+    const qw = cX * cY * cZ - sX * sY * sZ;
+    const qx = sX * cY * cZ - cX * sY * sZ;
+    const qy = cX * sY * cZ + sX * cY * sZ;
+    const qz = cX * cY * sZ + sX * sY * cZ;
+    // Post-multiply by Z(-screenDeg) so screen-normal Z aligns across portrait/landscape
+    const halfS = -screenDeg * D2R * 0.5;
+    const cs = Math.cos(halfS), ss = Math.sin(halfS);
+    return [
+      qw * cs - qz * ss,
+      qx * cs + qy * ss,
+      qy * cs - qx * ss,
+      qz * cs + qw * ss,
+    ];
+  }
+
+  // Gimbal-lock-free Swing-Twist angle (deg) around screen-normal Z relative to qRef
+  function extractZTwistDeg(qRef, qCurr) {
+    const rw = qRef[0], rx = -qRef[1], ry = -qRef[2], rz = -qRef[3];
+    const cw = qCurr[0], cx = qCurr[1], cy = qCurr[2], cz = qCurr[3];
+    let w = rw * cw - rx * cx - ry * cy - rz * cz;
+    let z = rw * cz + rx * cy - ry * cx + rz * cw;
+    if (w < 0) { w = -w; z = -z; }
+    const norm = Math.hypot(w, z);
+    if (norm < 1e-6) return 0;
+    return -2 * Math.atan2(z / norm, w / norm) * (180 / Math.PI);
+  }
+
+  // Step-free deadzone + curve + game anti-deadzone compensation (matches MotionFilter.kt)
+  function applySteeringCurveWeb(angleDeg, maxAngleDeg = 38, deadzoneDeg = 1.5, exponent = 1.15, antiDeadzone = 0.22, blendWidth = 0.03) {
+    if (!Number.isFinite(angleDeg)) return 0;
+    const v = Math.max(-1, Math.min(1, angleDeg / maxAngleDeg));
+    const mag = Math.abs(v);
+    const dz = deadzoneDeg / maxAngleDeg;
+    if (mag <= dz) return 0;
+    const u = Math.max(0, Math.min(1, (mag - dz) / (1 - dz)));
+    const curved = Math.pow(u, exponent);
+    let shaped = curved;
+    if (antiDeadzone > 0) {
+      const lifted = antiDeadzone + (1 - antiDeadzone) * curved;
+      if (blendWidth > 1e-4 && u < blendWidth) {
+        const t = u / blendWidth;
+        shaped = (t * t * (3 - 2 * t)) * lifted;
+      } else {
+        shaped = lifted;
+      }
+    }
+    return +(Math.sign(v) * Math.max(0, Math.min(1, shaped))).toFixed(3);
+  }
+
   function mapAirRates(beta, gamma, angle) {
     // Returns [yawScreenRight, pitchScreenDown] in deg/s
     if (angle === 90) return [beta, -gamma];
     if (angle === 270) return [-beta, gamma];
     if (angle === 180) return [-gamma, -beta];
     return [gamma, beta];
-  }
-
-  function tiltAxisAngle(ev, angle) {
-    const beta = ev.beta;
-    const gamma = ev.gamma;
-    if (angle === 90) return Number.isFinite(beta) ? beta : null;
-    if (angle === 270) return Number.isFinite(beta) ? -beta : null;
-    if (angle === 180) return Number.isFinite(gamma) ? -gamma : null;
-    return Number.isFinite(gamma) ? gamma : null;
   }
 
   function stopGyroAir(silent) {
@@ -1321,6 +1401,10 @@
     tiltActive = false;
     tiltHasZero = false;
     tiltZero = 0;
+    tiltRefQuat = null;
+    tiltLastUnwrapped = 0;
+    tiltHasUnwrapped = false;
+    tiltFilter.reset(0);
     tiltValidCount = 0;
     window.removeEventListener('deviceorientation', onOrientEvent);
     if ($('gameGyroBtn')) $('gameGyroBtn').setAttribute('aria-pressed', 'false');
@@ -1371,10 +1455,15 @@
 
     let rateX = rx - gyroBiasX;
     let rateY = ry - gyroBiasY;
-    const deadzone = 1.6;
-    if (Math.abs(rateX) < deadzone) rateX = 0;
-    if (Math.abs(rateY) < deadzone) rateY = 0;
-    if (!rateX && !rateY) return;
+    // Jibb Smart tightening threshold (smoothly scales tremor without hard dead stop)
+    const tighten = 1.6;
+    const mag = Math.hypot(rateX, rateY);
+    if (mag < 1e-4) return;
+    if (mag < tighten) {
+      const s = mag / tighten;
+      rateX *= s;
+      rateY *= s;
+    }
 
     const scale = 6.2 * settings.sens * dtSec;
     gyroAccX += rateX * scale;
@@ -1390,22 +1479,36 @@
 
   function onOrientEvent(ev) {
     if (!tiltActive) return;
+    if (!Number.isFinite(ev.beta) || !Number.isFinite(ev.gamma)) return;
     const angle = screenAngle();
-    const raw = tiltAxisAngle(ev, angle);
-    if (raw === null || !Number.isFinite(raw)) return;
+    const qCurr = eulerToScreenQuat(ev.alpha ?? 0, ev.beta, ev.gamma, angle);
 
     tiltValidCount += 1;
     if (tiltWatchdog) { clearTimeout(tiltWatchdog); tiltWatchdog = null; }
 
-    if (!tiltHasZero) {
-      tiltZero = raw;
+    const now = performance.now();
+    if (!tiltHasZero || !tiltRefQuat) {
+      tiltRefQuat = qCurr;
       tiltHasZero = true;
+      tiltLastUnwrapped = 0;
+      tiltHasUnwrapped = true;
+      tiltFilter.reset(0);
       tiltLastNorm = 0;
+      if ($('tiltAngleText')) $('tiltAngleText').textContent = 'STEER 0° • 0%';
+      return;
     }
-    const deg = Math.max(-40, Math.min(40, wrapDeg180(raw - tiltZero)));
-    const norm = Math.abs(deg) < 2.5 ? 0 : +Math.max(-1, Math.min(1, deg / 36)).toFixed(3);
-    if ($('tiltAngleText')) $('tiltAngleText').textContent = `STEER ${Math.round(deg)}°`;
-    if (Math.abs(norm - tiltLastNorm) >= 0.015 || (norm === 0 && tiltLastNorm !== 0)) {
+    const rawDeg = extractZTwistDeg(tiltRefQuat, qCurr);
+    const unwrapped = tiltHasUnwrapped ? tiltLastUnwrapped + wrapDeg180(rawDeg - tiltLastUnwrapped) : rawDeg;
+    tiltLastUnwrapped = unwrapped;
+    tiltHasUnwrapped = true;
+    const filteredDeg = wrapDeg180(tiltFilter.filter(unwrapped, now));
+    const norm = applySteeringCurveWeb(filteredDeg, 38, 1.5, 1.15, 0.22, 0.03);
+    if ($('tiltAngleText')) {
+      const sDeg = Math.round(filteredDeg);
+      const sPct = Math.round(norm * 100);
+      $('tiltAngleText').textContent = `STEER ${sDeg >= 0 ? '+' : ''}${sDeg}° • ${sPct >= 0 ? '+' : ''}${sPct}%`;
+    }
+    if (Math.abs(norm - tiltLastNorm) >= 0.012 || (norm === 0 && tiltLastNorm !== 0)) {
       tiltLastNorm = norm;
       gpState.lx = norm;
       pushGamepad();
@@ -1513,6 +1616,10 @@
   });
   $('tiltCalBtn')?.addEventListener('click', () => {
     tiltHasZero = false;
+    tiltRefQuat = null;
+    tiltLastUnwrapped = 0;
+    tiltHasUnwrapped = false;
+    tiltFilter.reset(0);
     tiltLastNorm = 0;
     gpState.lx = 0;
     pushGamepad();
@@ -1601,12 +1708,25 @@
   function saveGameLayout() { saveJson(localStorage, STORAGE.layout, gameLayout); }
 
   function renderGlyphs() {
-    $('glyphBtn').textContent = glyphStyle.toUpperCase();
+    $('glyphBtn').textContent = glyphStyle === 'ps' ? 'PS5' : glyphStyle === 'switch' ? 'NSW' : 'XBOX';
     const specs = {
       xbox: { Y: ['Y', 'c-yellow'], X: ['X', 'c-cyan'], B: ['B', 'c-red'], A: ['A', 'c-green'] },
       switch: { Y: ['X', 'c-amber'], X: ['Y', 'c-amber'], B: ['A', 'c-orange'], A: ['B', 'c-orange'] },
       ps: { Y: ['tri', 'c-green'], X: ['sq', 'c-pink'], B: ['cir', 'c-red'], A: ['crs', 'c-cyan'] },
     }[glyphStyle] || {};
+    const ctrlLabels = {
+      xbox: { l1: 'LB', r1: 'RB', l2: 'LT', r2: 'RT', back: 'VIEW', start: 'MENU', ls: 'LS', rs: 'RS' },
+      ps: { l1: 'L1', r1: 'R1', l2: 'L2', r2: 'R2', back: 'CREATE', start: 'OPTS', ls: 'L3', rs: 'R3' },
+      switch: { l1: 'L', r1: 'R', l2: 'ZL', r2: 'ZR', back: '−', start: '+', ls: 'L3', rs: 'R3' },
+    }[glyphStyle] || {};
+    for (const key of ['l1', 'r1', 'l2', 'r2', 'back', 'start']) {
+      const txt = document.querySelector(`.ctrl-slot[data-ctrl="${key}"] .ctrl-txt`);
+      if (txt && ctrlLabels[key]) txt.textContent = ctrlLabels[key];
+    }
+    const lsBtn = document.querySelector('.dpad [data-gbtn="1024"]');
+    if (lsBtn && ctrlLabels.ls) lsBtn.textContent = ctrlLabels.ls;
+    const rsBtn = $('rsClickBtn');
+    if (rsBtn && ctrlLabels.rs) rsBtn.textContent = ctrlLabels.rs;
     document.querySelectorAll('.face[data-face]').forEach((btn) => {
       const f = btn.dataset.face;
       const [label, cls] = specs[f] || [f, 'c-green'];
@@ -1910,7 +2030,7 @@
   }
   function ensureGamepadLoop() {
     if (isGpActive()) {
-      if (!gpTimer) gpTimer = setInterval(pushGamepad, 16);
+      if (!gpTimer) gpTimer = setInterval(pushGamepad, 8); // 125 Hz active cadence
     } else if (gpTimer) {
       clearInterval(gpTimer);
       gpTimer = null;
@@ -1972,8 +2092,16 @@
     ensureGamepadLoop();
   }
   function updateDpadState() {
-    dpadBtnX = Math.max(-1, Math.min(1, [...activeDpadPointers.values()].reduce((a, b) => a + b.x, 0)));
-    dpadBtnY = Math.max(-1, Math.min(1, [...activeDpadPointers.values()].reduce((a, b) => a + b.y, 0)));
+    // Tournament SOCD cleaning: Left+Right -> Neutral, Up+Down -> Neutral
+    let hasL = false, hasR = false, hasU = false, hasD = false;
+    for (const d of activeDpadPointers.values()) {
+      if (d.x < 0) hasL = true;
+      if (d.x > 0) hasR = true;
+      if (d.y < 0) hasU = true;
+      if (d.y > 0) hasD = true;
+    }
+    dpadBtnX = (hasL && hasR) ? 0 : hasL ? -1 : hasR ? 1 : 0;
+    dpadBtnY = (hasU && hasD) ? 0 : hasU ? -1 : hasD ? 1 : 0;
     applyCombinedDpad();
   }
   document.querySelectorAll('.dbtn[data-dpad]').forEach((btn) => {
@@ -2051,8 +2179,17 @@
       const dist = Math.hypot(dx, dy);
       if (dist > maxR) { dx = (dx / dist) * maxR; dy = (dy / dist) * maxR; }
       knob.style.transform = `translate(${dx}px, ${dy}px)`;
-      gpState[axisX] = +(dx / maxR).toFixed(3);
-      gpState[axisY] = +(dy / maxR).toFixed(3);
+      const rawX = dx / maxR, rawY = dy / maxR;
+      const mag = Math.hypot(rawX, rawY);
+      const innerDz = 0.08, outerDz = 0.04;
+      if (mag <= innerDz || mag <= 1e-5) {
+        gpState[axisX] = 0;
+        gpState[axisY] = 0;
+      } else {
+        const scaled = Math.min(1, (Math.min(1, mag) - innerDz) / (1 - innerDz - outerDz));
+        gpState[axisX] = +((rawX / mag) * scaled).toFixed(3);
+        gpState[axisY] = +((rawY / mag) * scaled).toFixed(3);
+      }
       pushGamepad();
       ensureGamepadLoop();
     };
@@ -2767,6 +2904,6 @@
       .catch(() => {});
   }
 
-  logDiag('INIT', 'FlipPad Web Controller v1.0.4 ready');
+  logDiag('INIT', 'FlipPad Web Controller v1.0.5 ready');
   refreshInfo().finally(() => connect(false));
 })();

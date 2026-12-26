@@ -142,10 +142,10 @@ object FlipPadHidDescriptor {
         0x75, 0x08,       //   Report Size (8)
         0x95, 0x04,       //   Report Count (4)
         0x81, 0x02,       //   Input (Data, Variable, Absolute)
-        // Triggers: LT (Brake), RT (Accelerator) (unsigned 8-bit 0..255)
-        0x05, 0x02,       //   Usage Page (Simulation Controls)
-        0x09, 0xC5,       //   Usage (Brake)
-        0x09, 0xC4,       //   Usage (Accelerator)
+        // Triggers: LT (Rx), RT (Ry) on Generic Desktop page (0x01) to avoid Windows DirectInput
+        // GUID_YAxis / GUID_RzAxis aliasing bugs caused by Simulation Controls Brake/Accelerator.
+        0x09, 0x33,       //   Usage (Rx)
+        0x09, 0x34,       //   Usage (Ry)
         0x15, 0x00,       //   Logical Minimum (0)
         0x26, 0xFF, 0x00, //   Logical Maximum (255)
         0x75, 0x08,       //   Report Size (8)

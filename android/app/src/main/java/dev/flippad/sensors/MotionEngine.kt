@@ -63,6 +63,11 @@ class MotionEngine(
         fun onMotionDelta(degX: Float, degY: Float)
     }
 
+    /** Zero-boxing direct steering callback bypassing Main UI thread & Compose VSync (~16-33ms faster). */
+    fun interface SteeringListener {
+        fun onSteering(steer: Float, angleDeg: Float)
+    }
+
     fun interface CalibrationListener {
         fun onCalibrationEvent(event: CalibrationEvent)
     }
@@ -98,10 +103,16 @@ class MotionEngine(
     private var deltaListener: MotionDeltaListener? = null
 
     @Volatile
+    private var steeringListener: SteeringListener? = null
+
+    @Volatile
     private var calibrationListener: CalibrationListener? = null
 
     private val _steeringAngle = MutableStateFlow(0f)
     val steeringAngle: StateFlow<Float> = _steeringAngle.asStateFlow()
+
+    private val _steeringAngleDeg = MutableStateFlow(0f)
+    val steeringAngleDeg: StateFlow<Float> = _steeringAngleDeg.asStateFlow()
 
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -113,7 +124,7 @@ class MotionEngine(
     // low minCutoff kills resting tremor; moderate beta locks near 1:1 on fast flicks.
     private val aimFilterX = OneEuroFilter(minCutoff = 0.7f, beta = 0.015f, dCutoff = 1.5f)
     private val aimFilterY = OneEuroFilter(minCutoff = 0.7f, beta = 0.015f, dCutoff = 1.5f)
-    private val steerAngleFilter = OneEuroFilter(minCutoff = 1.0f, beta = 0.04f, dCutoff = 1.0f)
+    private val steerAngleFilter = OneEuroFilter(minCutoff = 1.2f, beta = 0.03f, dCutoff = 1.0f)
 
     // 3-axis raw device-frame gyro bias calibrator (rad/s) with stillness variance gate
     private val calibrator = MotionFilter.BiasCalibrator3Axis(
@@ -131,7 +142,16 @@ class MotionEngine(
     private var activeTiltMaxAngleDeg: Float = 38f
 
     @Volatile
-    private var activeTiltDeadzoneDeg: Float = 2.5f
+    private var activeTiltDeadzoneDeg: Float = 1.5f
+
+    @Volatile
+    private var activeTiltAntiDeadzone: Float = 0.22f
+
+    @Volatile
+    private var activeTiltExponent: Float = 1.15f
+
+    @Volatile
+    private var activeGyroAccel: Float = 1.0f
 
     private var lastGyroTsNs = 0L
     private var lastRotTsNs = 0L
@@ -151,6 +171,9 @@ class MotionEngine(
     private var attitudeUnreliable = false
     private var pendingDeltaX = 0f
     private var pendingDeltaY = 0f
+    private var hasPendingSteer = false
+    private var pendingSteer = 0f
+    private var pendingSteerDeg = 0f
 
     // Pre-allocated quaternion, rotation-delta & gravity buffers (zero heap alloc inside onSensorChanged)
     private val qCurr = FloatArray(4)
@@ -248,6 +271,10 @@ class MotionEngine(
         deltaListener = listener
     }
 
+    fun setSteeringListener(listener: SteeringListener?) {
+        steeringListener = listener
+    }
+
     fun setCalibrationListener(listener: CalibrationListener?) {
         calibrationListener = listener
     }
@@ -259,17 +286,21 @@ class MotionEngine(
         invertY: Boolean = filter.config.invertY,
         tiltMaxAngleDeg: Float = activeTiltMaxAngleDeg,
         tiltDeadzoneDeg: Float = activeTiltDeadzoneDeg,
-        antiDeadzone: Float = filter.config.antiDeadzone,
-        exponent: Float = filter.config.exponent,
+        antiDeadzone: Float = activeTiltAntiDeadzone,
+        exponent: Float = activeTiltExponent,
+        gyroAccel: Float = activeGyroAccel,
     ) {
         activeDeadzoneDegPerSec = deadzoneDegPerSec.takeIf { it.isFinite() }?.coerceIn(0f, 10f) ?: 1.5f
-        activeTiltMaxAngleDeg = tiltMaxAngleDeg.takeIf { it.isFinite() }?.coerceIn(15f, 80f) ?: 38f
-        activeTiltDeadzoneDeg = tiltDeadzoneDeg.takeIf { it.isFinite() }?.coerceIn(0f, 15f) ?: 2.5f
+        activeTiltMaxAngleDeg = tiltMaxAngleDeg.takeIf { it.isFinite() }?.coerceIn(15f, 90f) ?: 38f
+        activeTiltDeadzoneDeg = tiltDeadzoneDeg.takeIf { it.isFinite() }?.coerceIn(0f, 15f) ?: 1.5f
+        activeTiltAntiDeadzone = antiDeadzone.takeIf { it.isFinite() }?.coerceIn(0f, 0.45f) ?: 0.22f
+        activeTiltExponent = exponent.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.15f
+        activeGyroAccel = gyroAccel.takeIf { it.isFinite() }?.coerceIn(1.0f, 3.0f) ?: 1.0f
         filter.config = filter.config.copy(
             sensitivity = sensitivity,
             deadzone = activeDeadzoneDegPerSec,
-            antiDeadzone = antiDeadzone,
-            exponent = exponent,
+            antiDeadzone = activeTiltAntiDeadzone,
+            exponent = activeTiltExponent,
             invertX = invertX,
             invertY = invertY,
         )
@@ -311,7 +342,7 @@ class MotionEngine(
 
             val thread = sensorThread ?: HandlerThread(
                 "FlipPad-Sensors",
-                Process.THREAD_PRIORITY_MORE_FAVORABLE,
+                Process.THREAD_PRIORITY_URGENT_DISPLAY,
             ).also {
                 it.start()
                 sensorThread = it
@@ -398,6 +429,7 @@ class MotionEngine(
             resetInternalStateLocked()
         }
         _steeringAngle.value = 0f
+        _steeringAngleDeg.value = 0f
         if (!isAvailable) {
             _sensorHealth.value = SensorHealth.NO_SENSOR
         } else if (_sensorHealth.value != SensorHealth.REGISTER_FAILED) {
@@ -456,6 +488,7 @@ class MotionEngine(
             sensorHandler = null
         }
         deltaListener = null
+        steeringListener = null
         calibrationListener = null
     }
 
@@ -517,6 +550,7 @@ class MotionEngine(
         steerAngleFilter.reset(0f)
         lastEmittedSteer = 0f
         _steeringAngle.value = 0f
+        _steeringAngleDeg.value = 0f
     }
 
     private fun readCurrentDisplayRotation(): Int {
@@ -539,6 +573,9 @@ class MotionEngine(
         lastEventElapsedMs = SystemClock.elapsedRealtime()
         val emitDegX: Float
         val emitDegY: Float
+        val emitSteerNow: Boolean
+        val emitSteerVal: Float
+        val emitSteerDeg: Float
         var calEvent: CalibrationEvent? = null
         synchronized(stateLock) {
             if (_sensorHealth.value == SensorHealth.NO_DATA) {
@@ -556,8 +593,15 @@ class MotionEngine(
             emitDegY = pendingDeltaY
             pendingDeltaX = 0f
             pendingDeltaY = 0f
+            emitSteerNow = hasPendingSteer
+            emitSteerVal = pendingSteer
+            emitSteerDeg = pendingSteerDeg
+            hasPendingSteer = false
         }
         calEvent?.let { calibrationListener?.onCalibrationEvent(it) }
+        if (emitSteerNow) {
+            steeringListener?.onSteering(emitSteerVal, emitSteerDeg)
+        }
         if (emitDegX != 0f || emitDegY != 0f) {
             deltaListener?.onMotionDelta(emitDegX, emitDegY)
         }
@@ -642,9 +686,10 @@ class MotionEngine(
 
         // Tightening threshold directly in deg/s (decoupled from normalized stick deadzone)
         val (ty, tp) = MotionMath.applyTightening(smoothYaw, smoothPitch, activeDeadzoneDegPerSec)
+        val (ay, ap) = MotionMath.applyGyroAcceleration(ty, tp, maxMultiplier = activeGyroAccel)
 
-        val outYaw = if (filter.config.invertX) -ty else ty
-        val outPitch = if (filter.config.invertY) -tp else tp
+        val outYaw = if (filter.config.invertX) -ay else ay
+        val outPitch = if (filter.config.invertY) -ap else ap
 
         // Emit angular displacement in degrees (unclamped so fast flicks never saturate)
         val degX = outYaw * dt
@@ -733,9 +778,10 @@ class MotionEngine(
             val smoothYaw = aimFilterX.filter(yawDegPerSec, event.timestamp)
             val smoothPitch = aimFilterY.filter(pitchDegPerSec, event.timestamp)
             val (ty, tp) = MotionMath.applyTightening(smoothYaw, smoothPitch, activeDeadzoneDegPerSec)
+            val (ay, ap) = MotionMath.applyGyroAcceleration(ty, tp, maxMultiplier = activeGyroAccel)
 
-            val outYaw = if (filter.config.invertX) -ty else ty
-            val outPitch = if (filter.config.invertY) -tp else tp
+            val outYaw = if (filter.config.invertX) -ay else ay
+            val outPitch = if (filter.config.invertY) -ap else ap
 
             val degX = outYaw * dt
             val degY = outPitch * dt
@@ -817,19 +863,27 @@ class MotionEngine(
             angleDeg = filteredWrappedDeg,
             maxAngleDeg = activeTiltMaxAngleDeg,
             deadzoneDeg = activeTiltDeadzoneDeg,
-            exponent = 1.35f,
+            exponent = activeTiltExponent,
+            antiDeadzone = activeTiltAntiDeadzone,
+            blendWidth = 0.03f,
         )
-        emitSteeringThrottledLocked(steer, timestampNs)
+        emitSteeringThrottledLocked(steer, timestampNs, filteredWrappedDeg)
     }
 
-    private fun emitSteeringThrottledLocked(steer: Float, timestampNs: Long) {
+    private fun emitSteeringThrottledLocked(steer: Float, timestampNs: Long, rawDeg: Float = 0f) {
         val clamped = steer.coerceIn(-1f, 1f)
         val isZeroSnap = clamped == 0f && lastEmittedSteer != 0f
         val elapsedNs = timestampNs - lastSteerEmitNs
-        if (isZeroSnap || (elapsedNs >= 16_000_000L && abs(clamped - lastEmittedSteer) >= 0.004f)) {
+        // 250Hz (4ms) direct-path steering emission bypassing Compose VSync
+        if (isZeroSnap || (elapsedNs >= 4_000_000L && abs(clamped - lastEmittedSteer) >= 0.003f)) {
+            val cleanDeg = if (clamped == 0f && abs(rawDeg) < activeTiltDeadzoneDeg) 0f else rawDeg
             lastSteerEmitNs = timestampNs
             lastEmittedSteer = clamped
             _steeringAngle.value = clamped
+            _steeringAngleDeg.value = cleanDeg
+            hasPendingSteer = true
+            pendingSteer = clamped
+            pendingSteerDeg = cleanDeg
         }
     }
 

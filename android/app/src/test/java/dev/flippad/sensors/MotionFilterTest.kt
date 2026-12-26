@@ -161,4 +161,79 @@ class MotionFilterTest {
         val flippedDeg = MotionMath.extractRelativeZTwistRad(qRef, qFlipped) * (180f / PI.toFloat())
         assertEquals(30f, flippedDeg, 1e-3f)
     }
+
+    @Test
+    fun steeringCurveAntiDeadzoneOvercomesXInputDeadzoneAtSmallTilt() {
+        // Inside inner deadzone stays strictly 0
+        assertEquals(
+            0f,
+            MotionMath.applySteeringCurve(
+                angleDeg = 1.2f,
+                maxAngleDeg = 38f,
+                deadzoneDeg = 1.5f,
+                exponent = 1.15f,
+                antiDeadzone = 0.22f,
+            ),
+            1e-6f,
+        )
+        // Small 4 deg tilt must lift past XInput's ~24% deadzone (7849/32767) instead of needing 25 deg!
+        val smallTilt = MotionMath.applySteeringCurve(
+            angleDeg = 4.0f,
+            maxAngleDeg = 38f,
+            deadzoneDeg = 1.5f,
+            exponent = 1.15f,
+            antiDeadzone = 0.22f,
+            blendWidth = 0.03f,
+        )
+        assertTrue("Expected 4 deg tilt to clear 0.24 XInput deadzone, got $smallTilt", smallTilt > 0.24f)
+        // Full lock still maps cleanly to +/-1.0
+        assertEquals(
+            1f,
+            MotionMath.applySteeringCurve(38f, maxAngleDeg = 38f, deadzoneDeg = 1.5f, exponent = 1.15f, antiDeadzone = 0.22f),
+            1e-5f,
+        )
+        assertEquals(
+            -1f,
+            MotionMath.applySteeringCurve(-38f, maxAngleDeg = 38f, deadzoneDeg = 1.5f, exponent = 1.15f, antiDeadzone = 0.22f),
+            1e-5f,
+        )
+    }
+
+    @Test
+    fun gyroAccelerationRampsAndCapsCleanly() {
+        // Off (1.0x) is pass-through
+        val (ox, oy) = MotionMath.applyGyroAcceleration(100f, 0f, maxMultiplier = 1.0f)
+        assertEquals(100f, ox, 1e-5f)
+        assertEquals(0f, oy, 1e-5f)
+        // Below slow threshold stays 1:1
+        val (sx, _) = MotionMath.applyGyroAcceleration(10f, 0f, maxMultiplier = 2.0f, slowThresholdDegPerSec = 15f, fastThresholdDegPerSec = 90f)
+        assertEquals(10f, sx, 1e-5f)
+        // At/above fast threshold caps at exact maxMultiplier
+        val (fx, _) = MotionMath.applyGyroAcceleration(120f, 0f, maxMultiplier = 2.0f, slowThresholdDegPerSec = 15f, fastThresholdDegPerSec = 90f)
+        assertEquals(240f, fx, 1e-4f)
+    }
+
+    @Test
+    fun gyroRateToRightStickAppliesRadialAntiDeadzone() {
+        val (zx, zy) = MotionMath.gyroRateToRightStick(0f, 0f)
+        assertEquals(0f, zx, 1e-6f)
+        assertEquals(0f, zy, 1e-6f)
+        val (rx, ry) = MotionMath.gyroRateToRightStick(10f, 0f, maxTurnRateDegPerSec = 90f, antiDeadzone = 0.24f)
+        assertTrue("Expected right-stick output > 0.24 to clear console deadzone, got $rx", rx > 0.24f)
+        assertEquals(0f, ry, 1e-6f)
+    }
+
+    @Test
+    fun dpad8WayAngularSectorsAndSocdCleaning() {
+        // Center deadzone returns neutral
+        assertEquals(0 to 0, MotionMath.dpadSector8Way(0.10f, 0.10f, wasActive = false))
+        // Pure cardinal Right & Up
+        assertEquals(1 to 0, MotionMath.dpadSector8Way(0.9f, 0.1f, wasActive = false))
+        assertEquals(0 to -1, MotionMath.dpadSector8Way(0.1f, -0.9f, wasActive = false))
+        // Clean 45-degree diagonal Down-Right
+        assertEquals(1 to 1, MotionMath.dpadSector8Way(0.7f, 0.7f, wasActive = false))
+        // Tournament SOCD: opposing pairs cancel to neutral
+        assertEquals(0 to 0, MotionMath.cleanSocd(left = true, right = true, up = true, down = true))
+        assertEquals(-1 to 1, MotionMath.cleanSocd(left = true, right = false, up = false, down = true))
+    }
 }
