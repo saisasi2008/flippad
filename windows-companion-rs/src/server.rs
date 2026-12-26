@@ -34,10 +34,15 @@ const ASSET_DESKTOP_HTML: &[u8] = include_bytes!("../web/desktop.html");
 const ASSET_APP_JS: &[u8] = include_bytes!("../web/app.js");
 const ASSET_STYLE_CSS: &[u8] = include_bytes!("../web/style.css");
 const ASSET_MANIFEST_JSON: &[u8] = include_bytes!("../web/manifest.json");
+const ASSET_DESKTOP_MANIFEST_JSON: &[u8] = include_bytes!("../web/desktop-manifest.json");
 const ASSET_ICON_SVG: &[u8] = include_bytes!("../web/icon.svg");
+const ASSET_ICON_192_PNG: &[u8] = include_bytes!("../web/icon-192.png");
+const ASSET_ICON_512_PNG: &[u8] = include_bytes!("../web/icon-512.png");
+const ASSET_FAVICON_ICO: &[u8] = include_bytes!("../web/favicon.ico");
 const ASSET_SW_JS: &[u8] = include_bytes!("../web/sw.js");
 const REPO_URL: &str = "https://github.com/saisasi2008/flippad";
 const ADB_POLL_INTERVAL: Duration = Duration::from_secs(4);
+const NET_PROFILE_POLL_INTERVAL: Duration = Duration::from_secs(20);
 
 const PAIR_PENDING_TTL_MS: u64 = 30_000;
 const MAX_PENDING_PAIRS: usize = 32;
@@ -268,6 +273,8 @@ struct SharedServer {
     ports: BoundPorts,
     static_net_info: bool,
     net_info_cache: Mutex<(Instant, NetworkInfo)>,
+    network_profile: Mutex<Option<String>>,
+    lan_firewall_warning: AtomicBool,
     started_at: Instant,
     input: Arc<WinInputController>,
     state: Mutex<ServerState>,
@@ -376,6 +383,9 @@ impl SharedServer {
             "primaryIp": net_info.primary_ip,
             "lanIps": net_info.lan_ips,
             "tailscaleIp": net_info.tailscale_ip,
+            "networkProfile": lock_unpoisoned(&self.network_profile).clone(),
+            "lanFirewallWarning": self.lan_firewall_warning.load(Ordering::Relaxed),
+            "repoUrl": REPO_URL,
             "pinRequired": self.required_pin.is_some(),
             "pairMode": self.pair_mode,
             "pairedDevicesCount": paired_devices_count,
@@ -1414,6 +1424,8 @@ impl FlipPadServer {
             ports,
             static_net_info,
             net_info_cache: Mutex::new((Instant::now(), net_info)),
+            network_profile: Mutex::new(None),
+            lan_firewall_warning: AtomicBool::new(false),
             started_at: Instant::now(),
             input: Arc::clone(&input),
             state: Mutex::new(ServerState {
@@ -1460,6 +1472,11 @@ impl FlipPadServer {
         )));
         if !config.dry_run {
             tasks.push(tokio::spawn(run_adb_reverse_watcher(Arc::clone(&shared))));
+            if !static_net_info {
+                tasks.push(tokio::spawn(run_network_profile_watcher(Arc::clone(
+                    &shared,
+                ))));
+            }
         }
 
         if !config.quiet {
@@ -2046,6 +2063,104 @@ fn parse_adb_ready_serials(stdout: &str) -> HashSet<String> {
         }
     }
     serials
+}
+
+fn parse_network_profile_for_ip(raw_json: &str, primary_ip: &str) -> Option<String> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() || primary_ip.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let entries: Vec<&Value> = match &val {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![&val],
+        _ => return None,
+    };
+    for entry in entries {
+        let ips_match = match entry.get("ips") {
+            Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(primary_ip)),
+            Some(Value::String(s)) => s == primary_ip,
+            _ => false,
+        };
+        if !ips_match {
+            continue;
+        }
+        let cat = entry
+            .get("cat")
+            .and_then(Value::as_str)?
+            .trim()
+            .to_ascii_lowercase();
+        if cat.starts_with("public") {
+            return Some(String::from("public"));
+        }
+        if cat.starts_with("private") {
+            return Some(String::from("private"));
+        }
+        if cat.starts_with("domain") {
+            return Some(String::from("domain"));
+        }
+        return None;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn query_windows_network_profile(primary_ip: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if primary_ip.is_empty() || primary_ip == "127.0.0.1" {
+        return None;
+    }
+    let ps_exe = std::env::var_os("SystemRoot")
+        .map(|root| {
+            PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|p| p.is_file())?;
+    let script = "Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { $p = $_; $ips = (Get-NetIPAddress -InterfaceIndex $p.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).IPAddress; [pscustomobject]@{ cat = [string]$p.NetworkCategory; ips = @($ips) } } | ConvertTo-Json -Compress";
+    let output = std::process::Command::new(ps_exe)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_network_profile_for_ip(&stdout, primary_ip)
+}
+
+#[cfg(not(windows))]
+fn query_windows_network_profile(_primary_ip: &str) -> Option<String> {
+    None
+}
+
+async fn run_network_profile_watcher(shared: Arc<SharedServer>) {
+    let mut ticker = tokio::time::interval(NET_PROFILE_POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_flag_notify(&shared.closed, &shared.close_notify) => break,
+            _ = ticker.tick() => {
+                let primary_ip = shared.current_net_info().primary_ip;
+                let profile = tokio::task::spawn_blocking(move || {
+                    query_windows_network_profile(&primary_ip)
+                })
+                .await
+                .ok()
+                .flatten();
+                let is_public = profile.as_deref() == Some("public");
+                shared.lan_firewall_warning.store(is_public, Ordering::Relaxed);
+                *lock_unpoisoned(&shared.network_profile) = profile;
+            }
+        }
+    }
 }
 
 async fn run_adb_reverse_watcher(shared: Arc<SharedServer>) {
@@ -2789,6 +2904,15 @@ async fn handle_http_connection(
             shared.input.release_all();
             write_json_response(&mut stream, 200, "OK", r#"{"ok":true}"#, false).await;
         }
+        ("/api/system/open-network-settings", "POST") => {
+            if !guard_local_admin(&mut stream, &req.headers, &remote_ip, true, &net_info).await {
+                return;
+            }
+            if !shared.dry_run {
+                crate::tray::open_wifi_settings();
+            }
+            write_json_response(&mut stream, 200, "OK", r#"{"ok":true}"#, false).await;
+        }
         ("/api/shutdown", "POST") => {
             if !guard_local_admin(&mut stream, &req.headers, &remote_ip, true, &net_info).await {
                 return;
@@ -2822,7 +2946,14 @@ async fn handle_http_connection(
                     ASSET_MANIFEST_JSON,
                     "application/manifest+json; charset=utf-8",
                 )),
+                "/desktop-manifest.json" => Some((
+                    ASSET_DESKTOP_MANIFEST_JSON,
+                    "application/manifest+json; charset=utf-8",
+                )),
                 "/icon.svg" => Some((ASSET_ICON_SVG, "image/svg+xml; charset=utf-8")),
+                "/icon-192.png" => Some((ASSET_ICON_192_PNG, "image/png")),
+                "/icon-512.png" => Some((ASSET_ICON_512_PNG, "image/png")),
+                "/favicon.ico" => Some((ASSET_FAVICON_ICO, "image/x-icon")),
                 "/sw.js" => Some((ASSET_SW_JS, "application/javascript; charset=utf-8")),
                 _ => None,
             };
@@ -3320,6 +3451,28 @@ mod tests {
             Some("download")
         );
         assert_eq!(extract_query_param("/api/qr", "mode"), None);
+    }
+
+    #[test]
+    fn parse_network_profile_matches_primary_ip_only() {
+        let multi =
+            r#"[{"cat":"Public","ips":["192.168.1.42"]},{"cat":"Private","ips":"100.64.0.12"}]"#;
+        assert_eq!(
+            parse_network_profile_for_ip(multi, "192.168.1.42").as_deref(),
+            Some("public")
+        );
+        assert_eq!(
+            parse_network_profile_for_ip(multi, "100.64.0.12").as_deref(),
+            Some("private")
+        );
+        assert_eq!(parse_network_profile_for_ip(multi, "10.0.0.5"), None);
+
+        let single = r#"{"cat":"DomainAuthenticated","ips":["10.0.0.5"]}"#;
+        assert_eq!(
+            parse_network_profile_for_ip(single, "10.0.0.5").as_deref(),
+            Some("domain")
+        );
+        assert_eq!(parse_network_profile_for_ip("   ", "192.168.1.42"), None);
     }
 
     #[tokio::test]

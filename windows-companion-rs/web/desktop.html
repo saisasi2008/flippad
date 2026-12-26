@@ -3,6 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0B0B0D" />
+  <link rel="manifest" href="/desktop-manifest.json?v=1.0.1" />
+  <link rel="icon" href="/favicon.ico?v=1.0.1" sizes="any" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.1" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.1" />
+  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.1" />
   <title>FlipPad Companion</title>
   <style>
     :root {
@@ -83,20 +89,65 @@
     }
 
     .logo {
-      width: 34px;
-      height: 34px;
-      border-radius: 8px;
-      background: linear-gradient(155deg, #ffa024 0%, #df7300 100%);
-      color: #0b0b0d;
-      font-weight: 900;
-      font-family: var(--mono);
-      font-size: 17px;
+      width: 36px;
+      height: 36px;
+      border-radius: 9px;
+      overflow: hidden;
       display: grid;
       place-items: center;
-      box-shadow:
-        inset 0 1px 0 rgba(255, 255, 255, 0.36),
-        0 4px 12px rgba(0, 0, 0, 0.42);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.42);
       flex-shrink: 0;
+    }
+
+    .logo svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .wifi-warn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--orange-soft);
+      border: 1px solid var(--orange-border);
+      font-size: 12px;
+      color: var(--text);
+      line-height: 1.4;
+    }
+
+    .wifi-warn-copy strong { color: var(--amber); }
+
+    .qr-url-row {
+      width: 100%;
+      margin-top: 2px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: var(--well);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      font-family: var(--mono);
+      font-size: 11px;
+      cursor: pointer;
+      text-align: left;
+      max-width: 178px;
+    }
+
+    .qr-url-row:hover { border-color: var(--orange-border); color: var(--text); }
+    .qr-url-row.copied { border-color: var(--green-border); color: var(--green); }
+    .qr-url-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      user-select: text;
+      min-width: 0;
     }
 
     .brand-copy { min-width: 0; }
@@ -671,7 +722,19 @@
   <div class="shell">
     <div class="header">
       <div class="brand">
-        <div class="logo" aria-hidden="true">F</div>
+        <div class="logo" aria-hidden="true">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
+            <rect width="108" height="108" fill="#0B0B0D"/>
+            <path d="M0,27h108 M0,54h108 M0,81h108 M27,0v108 M54,0v108 M81,0v108" stroke="#1B1B22" stroke-width="1"/>
+            <path d="M18,28v-10h10 M80,18h10v10 M90,80v10h-10 M28,90h-10v-10" fill="none" stroke="#7A4400" stroke-width="2" stroke-linecap="square"/>
+            <path d="M24,33 h60 a6,6 0 0 1 6,6 v30 a6,6 0 0 1 -6,6 h-60 a6,6 0 0 1 -6,-6 v-30 a6,6 0 0 1 6,-6 z" fill="#141418" stroke="#FF8C00" stroke-width="3.5"/>
+            <rect x="26" y="41" width="30" height="26" fill="#FF8C00"/>
+            <path d="M35,54 h12 M41,48 v12" stroke="#0B0B0D" stroke-width="2.5"/>
+            <rect x="29" y="44" width="4" height="4" fill="#0B0B0D"/>
+            <path d="M67,44 h7 v7 h-7 z M67,57 h7 v7 h-7 z M60,50.5 h7 v7 h-7 z M74,50.5 h7 v7 h-7 z" fill="#FFB347"/>
+            <rect x="78" y="39" width="5" height="3" fill="#38E57D"/>
+          </svg>
+        </div>
         <div class="brand-copy">
           <div class="title">FLIPPAD COMPANION</div>
           <div class="subtitle" id="hostSub">Connecting…</div>
@@ -686,6 +749,13 @@
     <div class="notice-bar hidden" id="actionError" role="alert">
       <span id="actionErrorText"></span>
       <button type="button" class="btn-dismiss" id="actionErrorClose">Dismiss</button>
+    </div>
+
+    <div class="wifi-warn hidden" id="publicWifiBanner" role="status" aria-live="polite">
+      <div class="wifi-warn-copy">
+        Wi-Fi is set to <strong>Public</strong> — Windows Firewall blocks phone connections. Switch it to <strong>Private</strong> for home Wi-Fi.
+      </div>
+      <button type="button" class="btn-deny btn-sm" id="openWifiSettingsBtn" style="flex-shrink:0">Open Wi-Fi Settings</button>
     </div>
 
     <div class="card pending-card hidden" id="pendingSection">
@@ -722,6 +792,10 @@
               <button type="button" class="btn-deny btn-sm" id="qrRetryBtn">Retry</button>
             </div>
           </div>
+          <button type="button" class="qr-url-row hidden" id="qrUrlRow" title="Click to copy URL">
+            <span class="qr-url-text" id="qrUrlText">—</span>
+            <span id="qrUrlAction" style="flex-shrink:0;color:var(--amber)">Copy</span>
+          </button>
         </div>
         <div class="info-col">
           <div class="kv-row">
@@ -869,7 +943,53 @@
       }
 
       let currentQrMode = 'pair';
+      let lastInfo = null;
       const qrModeHint = document.getElementById('qrModeHint');
+      const qrUrlRow = document.getElementById('qrUrlRow');
+      const qrUrlText = document.getElementById('qrUrlText');
+      const qrUrlAction = document.getElementById('qrUrlAction');
+      let qrUrlCopyTimer = null;
+
+      function updateQrUrlDisplay() {
+        if (!qrUrlRow || !qrUrlText) return;
+        if (currentQrMode === 'web' && lastInfo) {
+          const host = lastInfo.primaryIp || '127.0.0.1';
+          const port = lastInfo.webPort || 37285;
+          const url = `http://${host}:${port}/`;
+          qrUrlText.textContent = url;
+          qrUrlText.title = url;
+          qrUrlRow.dataset.url = url;
+          qrUrlRow.classList.remove('hidden');
+        } else if (currentQrMode === 'download' && lastInfo && lastInfo.repoUrl) {
+          const url = `${lastInfo.repoUrl}/releases/latest`;
+          qrUrlText.textContent = url;
+          qrUrlText.title = url;
+          qrUrlRow.dataset.url = url;
+          qrUrlRow.classList.remove('hidden');
+        } else {
+          qrUrlRow.classList.add('hidden');
+          qrUrlRow.dataset.url = '';
+        }
+      }
+
+      if (qrUrlRow) {
+        qrUrlRow.addEventListener('click', async () => {
+          const url = qrUrlRow.dataset.url || '';
+          if (!url) return;
+          try {
+            await navigator.clipboard.writeText(url);
+            qrUrlRow.classList.add('copied');
+            if (qrUrlAction) qrUrlAction.textContent = 'Copied';
+            if (qrUrlCopyTimer) clearTimeout(qrUrlCopyTimer);
+            qrUrlCopyTimer = setTimeout(() => {
+              qrUrlRow.classList.remove('copied');
+              if (qrUrlAction) qrUrlAction.textContent = 'Copy';
+            }, 1100);
+          } catch {
+            showActionError('Clipboard access was blocked. Copy the address manually.');
+          }
+        });
+      }
 
       function setQrMode(mode) {
         currentQrMode = mode;
@@ -880,13 +1000,14 @@
         });
         if (qrModeHint) {
           if (mode === 'web') {
-            qrModeHint.textContent = 'Scan with any phone camera to open the zero-install Web Controller (PWA).';
+            qrModeHint.textContent = 'Scan with any phone camera (Wi-Fi must be Private; if unreachable, check router AP isolation or use Tailscale).';
           } else if (mode === 'download') {
             qrModeHint.textContent = 'Scan to download the latest FlipPad Android APK from GitHub Releases.';
           } else {
             qrModeHint.textContent = 'Or scan the Pair QR code to connect directly.';
           }
         }
+        updateQrUrlDisplay();
         setQrState('loading');
         qrImg.src = `/api/qr?mode=${encodeURIComponent(mode)}&t=${Date.now()}`;
       }
@@ -1063,12 +1184,19 @@
           const devs = await devRes.json();
           if (seq !== refreshSeq) return;
 
-          const version = info.version || '1.0.0';
+          const version = info.version || '1.0.1';
           const port = info.port || 37284;
+          lastInfo = info;
           document.getElementById('hostSub').textContent = `v${version} • UDP ${port}`;
           document.getElementById('pcName').textContent = info.hostName || 'PC';
           setRowValue('lanRow', 'lanIp', info.primaryIp || '127.0.0.1');
           setRowValue('fpRow', 'fpText', info.fingerprint || '—');
+
+          const wifiBanner = document.getElementById('publicWifiBanner');
+          if (wifiBanner) {
+            wifiBanner.classList.toggle('hidden', info.lanFirewallWarning !== true);
+          }
+          updateQrUrlDisplay();
 
           const tsLine = document.getElementById('tsLine');
           if (info.tailscaleIp) {
@@ -1216,6 +1344,18 @@
           clearActionError();
         }
       });
+
+      const openWifiSettingsBtn = document.getElementById('openWifiSettingsBtn');
+      if (openWifiSettingsBtn) {
+        openWifiSettingsBtn.addEventListener('click', async () => {
+          try {
+            await postJson('/api/system/open-network-settings', {});
+            clearActionError();
+          } catch {
+            showActionError('Could not open Windows Wi-Fi Settings.');
+          }
+        });
+      }
 
       const releaseInputsBtn = document.getElementById('releaseInputsBtn');
       if (releaseInputsBtn) {

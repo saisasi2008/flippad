@@ -1,12 +1,12 @@
 ; FlipPad Windows Companion — Native Rust Single-Binary Installer (Inno Setup 6)
-; Usage: iscc /DAppVersion=1.0.0 /DStageDir=..\stage-rust /DOutputBaseFilename=FlipPad-Rust-Setup-x64 installer\flippad-setup.iss
+; Usage: iscc /DAppVersion=1.0.1 /DStageDir=..\stage-rust /DOutputBaseFilename=FlipPad-Rust-Setup-x64 installer\flippad-setup.iss
 
 #define MyAppName "FlipPad Companion"
 #ifndef AppVersion
   #ifdef MyAppVersion
     #define AppVersion MyAppVersion
   #else
-    #define AppVersion "1.0.0"
+    #define AppVersion "1.0.1"
   #endif
 #endif
 #ifndef StageDir
@@ -35,12 +35,14 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+SetupIconFile=..\windows-companion-rs\assets\flippad.ico
 UninstallDisplayIcon={app}\FlipPad.exe
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a Desktop shortcut"; GroupDescription: "Shortcuts:"
 Name: "autostart"; Description: "Start FlipPad silently in System Tray with Windows"; GroupDescription: "Startup:"
-Name: "firewall"; Description: "Allow FlipPad through Windows Firewall (Private LAN)"; GroupDescription: "Network:"
+Name: "firewall"; Description: "Allow FlipPad through Windows Firewall (Private / Domain LAN — recommended)"; GroupDescription: "Network:"
+Name: "firewallpublic"; Description: "Also allow on Public networks (not recommended for cafe or airport Wi-Fi)"; GroupDescription: "Network:"; Flags: unchecked
 
 [InstallDelete]
 ; Clean up files left behind by legacy Node.js installations on upgrade
@@ -65,8 +67,14 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""FlipPad Companion UDP (37284)"" dir=in action=allow protocol=UDP localport=37284 profile=private,domain"; Flags: runhidden waituntilterminated; Tasks: firewall
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""FlipPad Companion Web/WS (37285)"""; Flags: runhidden waituntilterminated; Tasks: firewall
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""FlipPad Companion Web/WS (37285)"" dir=in action=allow protocol=TCP localport=37285 profile=private,domain"; Flags: runhidden waituntilterminated; Tasks: firewall
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""FlipPad Companion UDP Public (37284)"""; Flags: runhidden waituntilterminated; Tasks: firewallpublic
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""FlipPad Companion UDP Public (37284)"" dir=in action=allow protocol=UDP localport=37284 profile=public"; Flags: runhidden waituntilterminated; Tasks: firewallpublic
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""FlipPad Companion Web/WS Public (37285)"""; Flags: runhidden waituntilterminated; Tasks: firewallpublic
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""FlipPad Companion Web/WS Public (37285)"" dir=in action=allow protocol=TCP localport=37285 profile=public"; Flags: runhidden waituntilterminated; Tasks: firewallpublic
 Filename: "{app}\FlipPad.exe"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""FlipPad Companion UDP (37284)"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFirewallUDP"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""FlipPad Companion Web/WS (37285)"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFirewallTCP"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""FlipPad Companion UDP Public (37284)"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFirewallUDPPublic"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""FlipPad Companion Web/WS Public (37285)"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFirewallTCPPublic"

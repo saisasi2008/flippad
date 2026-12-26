@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/flippad-logo.png" width="96" height="96" alt="FlipPad logo" />
+
 # FlipPad
 
 **Turn your phone into a low-latency wireless Touchpad, Gamepad, Mechanical Keyboard & Action Deck for Windows PC.**
@@ -40,6 +42,7 @@ Pure-Rust Windows Companion (~1.1 MB) • Native Kotlin/Compose Android App • 
 2. Scan it with your phone camera — the full FlipPad Web Controller opens right in Chrome/Safari.
 3. Click **Allow** on your PC when prompted.
 4. Tap **INSTALL** in the top bar (or *Add to Home Screen*) to save it as a fullscreen app.
+   *(If your phone says "site can't be reached" on home Wi-Fi, switch your PC's Wi-Fi network profile from **Public** to **Private** in Windows Settings — FlipPad keeps its default firewall rule on Private networks for safety.)*
 
 #### C. Plug-and-Play USB Cable (Zero Wi-Fi Latency)
 1. Enable **USB Debugging** on your Android phone and plug it into your PC.

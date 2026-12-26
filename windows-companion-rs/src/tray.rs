@@ -546,6 +546,11 @@ mod platform {
         open_url_shell(&url);
     }
 
+    /// Opens Windows Wi-Fi Settings so users can switch a Public network to Private.
+    pub fn open_wifi_settings() {
+        open_url_shell("ms-settings:network-wifi");
+    }
+
     /// Elevates via UAC to add idempotent Windows Defender Firewall inbound rules
     /// for FlipPad UDP (37284) and Web/WS TCP (37285) on Private/Domain profiles.
     pub fn run_firewall_setup() {
@@ -642,31 +647,111 @@ mod platform {
         }
     }
 
-    fn create_flippad_icon(size: u32) -> Option<IconGuard> {
-        let bg: [u8; 4] = [0x0E, 0x0B, 0x0B, 0xFF]; // #0B0B0E (BGRA)
-        let border: [u8; 4] = [0x47, 0xB3, 0xFF, 0xFF]; // #FFB347 (BGRA)
-        let glyph: [u8; 4] = [0x00, 0x8C, 0xFF, 0xFF]; // #FF8C00 (BGRA)
+    fn round_rect_sdf(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let qx = (px - cx).abs() - (w * 0.5 - r);
+        let qy = (py - cy).abs() - (h * 0.5 - r);
+        let ox = qx.max(0.0);
+        let oy = qy.max(0.0);
+        (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+    }
 
-        let scale = (size / 16).max(1);
+    fn in_rect(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32) -> bool {
+        px >= x && px <= x + w && py >= y && py <= y + h
+    }
+
+    // Exact FlipPad Android launcher vector geometry (viewBox 0 0 108 108), returned as RGBA.
+    fn sample_flippad_logo(u: f32, v: f32, clip_pad: f32) -> [f32; 4] {
+        let clip_span = 108.0 - clip_pad * 2.0;
+        let clip_r = 22.0 * (clip_span / 108.0);
+        if round_rect_sdf(u, v, clip_pad, clip_pad, clip_span, clip_span, clip_r) > 0.0 {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        let (mut r, mut g, mut b) = (0x0Bu8, 0x0Bu8, 0x0Du8);
+        if (v - 27.0).abs() <= 0.5
+            || (v - 54.0).abs() <= 0.5
+            || (v - 81.0).abs() <= 0.5
+            || (u - 27.0).abs() <= 0.5
+            || (u - 54.0).abs() <= 0.5
+            || (u - 81.0).abs() <= 0.5
+        {
+            (r, g, b) = (0x1B, 0x1B, 0x22);
+        }
+        let bracket = ((u - 18.0).abs() <= 1.0 && (17.0..=28.0).contains(&v))
+            || ((v - 18.0).abs() <= 1.0 && (17.0..=28.0).contains(&u))
+            || ((v - 18.0).abs() <= 1.0 && (80.0..=91.0).contains(&u))
+            || ((u - 90.0).abs() <= 1.0 && (17.0..=28.0).contains(&v))
+            || ((u - 90.0).abs() <= 1.0 && (80.0..=91.0).contains(&v))
+            || ((v - 90.0).abs() <= 1.0 && (80.0..=91.0).contains(&u))
+            || ((v - 90.0).abs() <= 1.0 && (17.0..=28.0).contains(&u))
+            || ((u - 18.0).abs() <= 1.0 && (80.0..=91.0).contains(&v));
+        if bracket {
+            (r, g, b) = (0x7A, 0x44, 0x00);
+        }
+        let bezel_sdf = round_rect_sdf(u, v, 18.0, 33.0, 72.0, 42.0, 6.0);
+        if bezel_sdf <= 0.0 {
+            (r, g, b) = (0x14, 0x14, 0x18);
+        }
+        if in_rect(u, v, 26.0, 41.0, 30.0, 26.0) {
+            (r, g, b) = (0xFF, 0x8C, 0x00);
+        }
+        if ((52.75..=55.25).contains(&v) && (35.0..=47.0).contains(&u))
+            || ((39.75..=42.25).contains(&u) && (48.0..=60.0).contains(&v))
+        {
+            (r, g, b) = (0x0B, 0x0B, 0x0D);
+        }
+        if in_rect(u, v, 29.0, 44.0, 4.0, 4.0) {
+            (r, g, b) = (0x0B, 0x0B, 0x0D);
+        }
+        if in_rect(u, v, 67.0, 44.0, 7.0, 7.0)
+            || in_rect(u, v, 67.0, 57.0, 7.0, 7.0)
+            || in_rect(u, v, 60.0, 50.5, 7.0, 7.0)
+            || in_rect(u, v, 74.0, 50.5, 7.0, 7.0)
+        {
+            (r, g, b) = (0xFF, 0xB3, 0x47);
+        }
+        if in_rect(u, v, 78.0, 39.0, 5.0, 3.0) {
+            (r, g, b) = (0x38, 0xE5, 0x7D);
+        }
+        if bezel_sdf.abs() <= 1.75 {
+            (r, g, b) = (0xFF, 0x8C, 0x00);
+        }
+        [r as f32, g as f32, b as f32, 255.0]
+    }
+
+    fn create_flippad_icon(size: u32) -> Option<IconGuard> {
+        let ss: u32 = if size <= 32 { 4 } else { 2 };
+        let clip_pad: f32 = if size <= 32 { 8.0 } else { 0.0 };
+        let span = 108.0 - clip_pad * 2.0;
+        let samples = (ss * ss) as f32;
         let mut color_bits = vec![0u8; (size * size * 4) as usize];
         for y in 0..size {
-            let sy = y / scale;
             for x in 0..size {
-                let sx = x / scale;
-                let is_border = ((sx == 1 || sx == 14) && (1..=14).contains(&sy))
-                    || ((sy == 1 || sy == 14) && (1..=14).contains(&sx));
-                let is_glyph = ((4..=11).contains(&sx) && (3..=4).contains(&sy))
-                    || ((4..=5).contains(&sx) && (3..=12).contains(&sy))
-                    || ((4..=9).contains(&sx) && (7..=8).contains(&sy));
-                let pixel = if is_glyph {
-                    glyph
-                } else if is_border {
-                    border
-                } else {
-                    bg
-                };
+                let (mut sr, mut sg, mut sb, mut sa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for sy in 0..ss {
+                    for sx in 0..ss {
+                        let u = clip_pad
+                            + ((x as f32 + (sx as f32 + 0.5) / ss as f32) / size as f32) * span;
+                        let v = clip_pad
+                            + ((y as f32 + (sy as f32 + 0.5) / ss as f32) / size as f32) * span;
+                        let [r, g, b, a] = sample_flippad_logo(u, v, clip_pad);
+                        if a > 0.0 {
+                            sr += r * a;
+                            sg += g * a;
+                            sb += b * a;
+                            sa += a;
+                        }
+                    }
+                }
                 let offset = ((y * size + x) * 4) as usize;
-                color_bits[offset..offset + 4].copy_from_slice(&pixel);
+                if sa > 0.0 {
+                    // Win32 32bpp icon bitmap expects BGRA byte order.
+                    color_bits[offset] = (sb / sa).round().clamp(0.0, 255.0) as u8;
+                    color_bits[offset + 1] = (sg / sa).round().clamp(0.0, 255.0) as u8;
+                    color_bits[offset + 2] = (sr / sa).round().clamp(0.0, 255.0) as u8;
+                    color_bits[offset + 3] = (sa / samples).round().clamp(0.0, 255.0) as u8;
+                }
             }
         }
 
@@ -1141,6 +1226,8 @@ mod platform {
 
     pub fn open_web_touchpad(_web_port: u16) {}
 
+    pub fn open_wifi_settings() {}
+
     pub fn run_firewall_setup() {}
 
     pub fn show_pairing_dialog(_info: &PendingPairInfo) -> PairingDecision {
@@ -1179,6 +1266,10 @@ pub fn open_control_window(web_port: u16) {
 
 pub fn open_web_touchpad(web_port: u16) {
     platform::open_web_touchpad(web_port);
+}
+
+pub fn open_wifi_settings() {
+    platform::open_wifi_settings();
 }
 
 pub fn run_firewall_setup() {

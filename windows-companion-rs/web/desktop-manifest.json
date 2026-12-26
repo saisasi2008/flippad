@@ -1,0 +1,30 @@
+{
+  "name": "FlipPad Companion",
+  "short_name": "FlipPad",
+  "description": "FlipPad desktop Control Window for pairing, trusted devices, and QR access.",
+  "start_url": "/desktop",
+  "scope": "/desktop",
+  "display": "standalone",
+  "background_color": "#0B0B0D",
+  "theme_color": "#0B0B0D",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

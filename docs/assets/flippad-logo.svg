@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" role="img" aria-label="FlipPad">
+  <defs>
+    <clipPath id="fpClip">
+      <rect width="108" height="108" rx="22"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#fpClip)">
+    <rect width="108" height="108" fill="#0B0B0D"/>
+    <path d="M0,27h108 M0,54h108 M0,81h108 M27,0v108 M54,0v108 M81,0v108" stroke="#1B1B22" stroke-width="1"/>
+    <path d="M18,28v-10h10 M80,18h10v10 M90,80v10h-10 M28,90h-10v-10" fill="none" stroke="#7A4400" stroke-width="2" stroke-linecap="square"/>
+    <path d="M24,33 h60 a6,6 0 0 1 6,6 v30 a6,6 0 0 1 -6,6 h-60 a6,6 0 0 1 -6,-6 v-30 a6,6 0 0 1 6,-6 z" fill="#141418" stroke="#FF8C00" stroke-width="3.5"/>
+    <rect x="26" y="41" width="30" height="26" fill="#FF8C00"/>
+    <path d="M35,54 h12 M41,48 v12" stroke="#0B0B0D" stroke-width="2.5"/>
+    <rect x="29" y="44" width="4" height="4" fill="#0B0B0D"/>
+    <path d="M67,44 h7 v7 h-7 z M67,57 h7 v7 h-7 z M60,50.5 h7 v7 h-7 z M74,50.5 h7 v7 h-7 z" fill="#FFB347"/>
+    <rect x="78" y="39" width="5" height="3" fill="#38E57D"/>
+  </g>
+</svg>
