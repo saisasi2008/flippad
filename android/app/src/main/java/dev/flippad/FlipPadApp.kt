@@ -1,0 +1,42 @@
+package dev.flippad
+
+import android.app.Application
+import dev.flippad.audio.KeySoundSynth
+import dev.flippad.bluetooth.BluetoothHidManager
+import dev.flippad.data.FlipPadPrefs
+import dev.flippad.sensors.MotionEngine
+import dev.flippad.transport.ConnectionHub
+
+class FlipPadApp : Application() {
+    lateinit var prefs: FlipPadPrefs
+        private set
+
+    lateinit var bluetooth: BluetoothHidManager
+        private set
+
+    lateinit var hub: ConnectionHub
+        private set
+
+    lateinit var motionEngine: MotionEngine
+        private set
+
+    lateinit var keySound: KeySoundSynth
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = FlipPadPrefs(this)
+        bluetooth = BluetoothHidManager(this)
+        hub = ConnectionHub(this, bluetooth, prefs)
+        motionEngine = MotionEngine(this)
+        keySound = KeySoundSynth(prefs.currentSettings().soundProfile)
+    }
+
+    override fun onTerminate() {
+        motionEngine.stop()
+        keySound.release()
+        hub.release()
+        bluetooth.shutdown()
+        super.onTerminate()
+    }
+}

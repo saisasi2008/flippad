@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" role="img" aria-label="FlipPad">
+  <defs>
+    <linearGradient id="fpGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFA024"/>
+      <stop offset="100%" stop-color="#DF7300"/>
+    </linearGradient>
+  </defs>
+  <rect width="192" height="192" rx="40" fill="#0B0B0D"/>
+  <rect x="14" y="14" width="164" height="164" rx="30" fill="none" stroke="url(#fpGrad)" stroke-width="6"/>
+  <path d="M58 46h78v22H82v24h44v22H82v34H58V46z" fill="url(#fpGrad)"/>
+</svg>

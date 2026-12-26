@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FlipPad</string>
+    <string name="app_badge">FLIP-PAD</string>
+    <string name="oled_wake_hint">OLED DIM • DOUBLE-TAP TO WAKE</string>
+</resources>

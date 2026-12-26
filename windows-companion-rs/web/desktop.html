@@ -1,0 +1,1240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FlipPad Companion</title>
+  <style>
+    :root {
+      --bg: #0b0b0d;
+      --surface: #121216;
+      --surface-elevated: #1a1a21;
+      --well: #0d0d10;
+      --border: #282420;
+      --border-strong: #3c342b;
+      --orange: #ff8c00;
+      --amber: #ffb347;
+      --orange-soft: rgba(255, 140, 0, 0.12);
+      --orange-border: rgba(255, 140, 0, 0.36);
+      --green: #34e87e;
+      --green-bg: rgba(52, 232, 126, 0.11);
+      --green-border: rgba(52, 232, 126, 0.32);
+      --red: #ff6b6e;
+      --red-bg: rgba(255, 107, 110, 0.11);
+      --red-border: rgba(255, 107, 110, 0.34);
+      --text: #f4f3ef;
+      --text-secondary: #c5c3ce;
+      --muted: #9896a4;
+      --mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace;
+      --sans: 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    ::selection {
+      background: rgba(255, 140, 0, 0.32);
+      color: var(--text);
+    }
+
+    html {
+      color-scheme: dark;
+      scrollbar-color: #3c342b var(--bg);
+    }
+
+    body {
+      font-family: var(--sans);
+      background:
+        radial-gradient(circle at 14% 0%, rgba(255, 140, 0, 0.08), transparent 46%),
+        var(--bg);
+      color: var(--text);
+      padding: 18px;
+      user-select: none;
+      -webkit-font-smoothing: antialiased;
+      font-variant-numeric: tabular-nums;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .shell {
+      width: 100%;
+      max-width: 560px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      flex: 1;
+    }
+
+    /* Header */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 2px 2px 6px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      min-width: 0;
+    }
+
+    .logo {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      background: linear-gradient(155deg, #ffa024 0%, #df7300 100%);
+      color: #0b0b0d;
+      font-weight: 900;
+      font-family: var(--mono);
+      font-size: 17px;
+      display: grid;
+      place-items: center;
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.36),
+        0 4px 12px rgba(0, 0, 0, 0.42);
+      flex-shrink: 0;
+    }
+
+    .brand-copy { min-width: 0; }
+
+    .title {
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      font-size: 14px;
+      color: var(--text);
+      line-height: 1.2;
+    }
+
+    .subtitle {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: var(--mono);
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 700;
+      font-family: var(--mono);
+      letter-spacing: 0.06em;
+      background: var(--green-bg);
+      color: var(--green);
+      border: 1px solid var(--green-border);
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+    }
+
+    .pill.ready {
+      background: var(--orange-soft);
+      color: var(--amber);
+      border-color: var(--orange-border);
+    }
+
+    .pill.recent {
+      background: var(--surface-elevated);
+      color: var(--text-secondary);
+      border-color: var(--border-strong);
+    }
+
+    .pill.warn {
+      background: var(--red-bg);
+      color: var(--red);
+      border-color: var(--red-border);
+    }
+
+    .pill .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+
+    .pill.active .dot {
+      animation: pulse 2.2s ease-in-out infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(0.84); opacity: 0.62; }
+    }
+
+    @keyframes slideIn {
+      from { opacity: 0; transform: translateY(-4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .pill.active .dot,
+      .pending-card,
+      .notice-bar {
+        animation: none;
+      }
+      button,
+      .kv-copy,
+      .dev-row,
+      .pill {
+        transition: none;
+      }
+    }
+
+    /* Inline Error Notice */
+    .notice-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 9px;
+      background: var(--red-bg);
+      border: 1px solid var(--red-border);
+      color: var(--red);
+      font-size: 12px;
+      line-height: 1.35;
+      animation: slideIn 0.18s ease-out;
+    }
+
+    /* Cards */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 15px;
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.04),
+        0 8px 22px rgba(0, 0, 0, 0.3);
+    }
+
+    .card-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: var(--text-secondary);
+      text-transform: uppercase;
+      margin-bottom: 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .card-title-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .title-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--orange);
+      flex-shrink: 0;
+    }
+
+    .title-dot.danger {
+      background: var(--red);
+    }
+
+    .badge-chip {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 5px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-strong);
+      color: var(--text-secondary);
+      letter-spacing: 0.04em;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .badge-chip.secure {
+      color: var(--green);
+      background: var(--green-bg);
+      border-color: var(--green-border);
+    }
+
+    .badge-chip.warn {
+      color: var(--amber);
+      background: var(--orange-soft);
+      border-color: var(--orange-border);
+    }
+
+    /* Pending Pairing Approval Card */
+    .pending-card {
+      border-color: rgba(255, 140, 0, 0.58);
+      background: linear-gradient(180deg, #1b140b 0%, var(--surface) 100%);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 179, 71, 0.14),
+        0 10px 26px rgba(0, 0, 0, 0.36);
+      animation: slideIn 0.18s ease-out;
+    }
+
+    .pending-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .pending-item {
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      padding: 12px;
+      border-radius: 9px;
+      background: var(--well);
+      border: 1px solid var(--orange-border);
+    }
+
+    .pending-name {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text);
+      overflow-wrap: anywhere;
+    }
+
+    .pending-meta {
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-top: 3px;
+      user-select: text;
+    }
+
+    .verify-code {
+      font-family: var(--mono);
+      font-size: 22px;
+      font-weight: 800;
+      letter-spacing: 0.18em;
+      color: var(--amber);
+      background: #15110b;
+      border: 1px solid var(--orange-border);
+      border-radius: 8px;
+      padding: 9px 14px;
+      text-align: center;
+      user-select: text;
+      box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.48);
+    }
+
+    .kbd-hint {
+      font-size: 11px;
+      color: var(--muted);
+      text-align: center;
+    }
+
+    .btn-row { display: flex; gap: 8px; }
+
+    button {
+      border: 1px solid transparent;
+      border-radius: 7px;
+      padding: 9px 12px;
+      font-weight: 700;
+      font-size: 12px;
+      font-family: var(--sans);
+      cursor: pointer;
+      transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease, filter 0.15s ease;
+    }
+
+    button:active { transform: translateY(1px); }
+    button:focus-visible,
+    a:focus-visible {
+      outline: 2px solid var(--amber);
+      outline-offset: 2px;
+    }
+
+    .btn-row button { flex: 1; }
+
+    .btn-allow {
+      background: var(--green);
+      color: #07140c;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3);
+    }
+    .btn-allow:hover { filter: brightness(1.06); }
+
+    .btn-deny {
+      background: var(--surface-elevated);
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+    .btn-deny:hover { background: #23232c; }
+
+    .btn-block {
+      background: var(--red-bg);
+      color: var(--red);
+      border-color: var(--red-border);
+    }
+    .btn-block:hover { background: rgba(255, 107, 110, 0.18); }
+
+    .btn-sm {
+      flex: 0 0 auto;
+      padding: 6px 11px;
+      font-size: 11.5px;
+      border-radius: 6px;
+      white-space: nowrap;
+    }
+
+    .btn-dismiss {
+      flex: 0 0 auto;
+      padding: 3px 8px;
+      font-size: 11px;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--red);
+      border-color: var(--red-border);
+    }
+    .btn-dismiss:hover { background: rgba(255, 107, 110, 0.16); }
+
+    /* QR + Connection Grid */
+    .qr-grid {
+      display: flex;
+      gap: 16px;
+      align-items: center;
+    }
+
+    .qr-frame {
+      position: relative;
+      width: 156px;
+      height: 156px;
+      flex-shrink: 0;
+      background: #0b0b0d;
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 6px;
+      display: grid;
+      place-items: center;
+      box-shadow:
+        inset 0 1px 0 rgba(255, 140, 0, 0.08),
+        0 6px 16px rgba(0, 0, 0, 0.42);
+      overflow: hidden;
+    }
+
+    .qr-frame img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      image-rendering: pixelated;
+    }
+
+    .qr-frame.loading img {
+      opacity: 0.35;
+    }
+
+    .qr-error {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 12px;
+      text-align: center;
+      background: #0b0b0d;
+    }
+
+    .qr-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 7px;
+      flex-shrink: 0;
+    }
+
+    .qr-tabs {
+      display: inline-flex;
+      gap: 3px;
+      padding: 2px;
+      border-radius: 7px;
+      background: var(--well);
+      border: 1px solid var(--border);
+    }
+
+    .qr-tab {
+      padding: 4px 8px;
+      font-size: 10px;
+      font-weight: 700;
+      font-family: var(--mono);
+      border-radius: 5px;
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+    }
+
+    .qr-tab:hover { color: var(--text); }
+
+    .qr-tab.active {
+      background: var(--orange-soft);
+      color: var(--amber);
+      border-color: var(--orange-border);
+    }
+
+    .qr-error-text {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      line-height: 1.35;
+    }
+
+    .info-col {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      flex: 1;
+      min-width: 0;
+    }
+
+    .kv-row {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 9px;
+      border-radius: 6px;
+      background: var(--well);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      text-align: left;
+    }
+
+    .kv-label {
+      color: var(--muted);
+      font-size: 11px;
+      flex-shrink: 0;
+      font-family: var(--sans);
+      font-weight: 500;
+    }
+
+    .kv-val-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .kv-val {
+      color: var(--text);
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 11.5px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      user-select: text;
+    }
+
+    .kv-copy {
+      color: inherit;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .kv-copy:hover {
+      border-color: var(--orange-border);
+      background: #14110c;
+    }
+
+    .kv-copy .copy-ico {
+      width: 12px;
+      height: 12px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .kv-copy.copied {
+      border-color: var(--green-border);
+      background: #0d1611;
+    }
+
+    .kv-copy.copied .kv-val,
+    .kv-copy.copied .copy-ico {
+      color: var(--green);
+    }
+
+    .step-list {
+      margin-top: 3px;
+      color: var(--text-secondary);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    .step-list strong { color: var(--text); font-weight: 600; }
+    .step-list .step-note { color: var(--muted); display: block; margin-top: 2px; font-size: 11.5px; }
+
+    /* Trusted & Blocked Devices */
+    .dev-list { display: flex; flex-direction: column; gap: 7px; }
+
+    .dev-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      background: var(--well);
+      border: 1px solid var(--border);
+      transition: border-color 0.15s ease;
+      min-width: 0;
+    }
+
+    .dev-row:hover { border-color: var(--border-strong); }
+
+    .dev-meta {
+      min-width: 0;
+      flex: 1;
+      overflow: hidden;
+    }
+
+    .dev-name {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .dev-sub {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: var(--mono);
+      margin-top: 2px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      user-select: text;
+    }
+
+    .empty {
+      font-size: 12px;
+      color: var(--muted);
+      padding: 4px 2px;
+    }
+
+    .hidden { display: none !important; }
+
+    /* Footer */
+    .footer-links {
+      margin-top: auto;
+      padding-top: 4px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .footer-meta {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    a {
+      color: var(--amber);
+      text-decoration: none;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    a:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+    @media (max-width: 460px) {
+      .qr-grid { flex-direction: column; align-items: stretch; }
+      .qr-frame { margin: 0 auto; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="header">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">F</div>
+        <div class="brand-copy">
+          <div class="title">FLIPPAD COMPANION</div>
+          <div class="subtitle" id="hostSub">Connecting…</div>
+        </div>
+      </div>
+      <div class="pill ready" id="statusPill" role="status" aria-live="polite">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="statusText">CONNECTING</span>
+      </div>
+    </div>
+
+    <div class="notice-bar hidden" id="actionError" role="alert">
+      <span id="actionErrorText"></span>
+      <button type="button" class="btn-dismiss" id="actionErrorClose">Dismiss</button>
+    </div>
+
+    <div class="card pending-card hidden" id="pendingSection">
+      <div class="card-title">
+        <span class="card-title-left" style="color:var(--amber)">
+          <span class="title-dot" aria-hidden="true"></span>
+          Pairing Request
+        </span>
+        <span class="badge-chip warn">Approval needed</span>
+      </div>
+      <div class="pending-list" id="pendingList"></div>
+      <div class="kbd-hint" style="margin-top:8px">Press Esc to deny the top request.</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span class="card-title-left">
+          <span class="title-dot" aria-hidden="true"></span>
+          Connect Your Phone
+        </span>
+        <span class="badge-chip" id="encBadge">Checking…</span>
+      </div>
+      <div class="qr-grid">
+        <div class="qr-col">
+          <div class="qr-tabs" role="tablist" aria-label="QR code mode">
+            <button type="button" class="qr-tab active" data-qr-mode="pair" role="tab" aria-selected="true">Pair</button>
+            <button type="button" class="qr-tab" data-qr-mode="web" role="tab" aria-selected="false">Browser</button>
+            <button type="button" class="qr-tab" data-qr-mode="download" role="tab" aria-selected="false">Get APK</button>
+          </div>
+          <div class="qr-frame" id="qrFrame">
+            <img id="qrImg" src="/api/qr" alt="FlipPad pairing QR code" loading="eager" />
+            <div class="qr-error hidden" id="qrError" aria-live="polite">
+              <span class="qr-error-text">QR code could not load.</span>
+              <button type="button" class="btn-deny btn-sm" id="qrRetryBtn">Retry</button>
+            </div>
+          </div>
+        </div>
+        <div class="info-col">
+          <div class="kv-row">
+            <span class="kv-label">PC Name</span>
+            <span class="kv-val" id="pcName">—</span>
+          </div>
+          <button type="button" class="kv-row kv-copy" id="lanRow" title="Click to copy Wi-Fi IP" data-copy-val="lanIp">
+            <span class="kv-label">Wi-Fi IP</span>
+            <span class="kv-val-wrap">
+              <span class="kv-val" id="lanIp">—</span>
+              <svg class="copy-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="11" height="11" rx="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+            </span>
+          </button>
+          <button type="button" class="kv-row kv-copy hidden" id="tsLine" title="Click to copy Tailscale IP" data-copy-val="tsIp">
+            <span class="kv-label">Tailscale</span>
+            <span class="kv-val-wrap">
+              <span class="kv-val" id="tsIp">—</span>
+              <svg class="copy-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="11" height="11" rx="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+            </span>
+          </button>
+          <button type="button" class="kv-row kv-copy" id="fpRow" title="Click to copy fingerprint" data-copy-val="fpText">
+            <span class="kv-label">Fingerprint</span>
+            <span class="kv-val-wrap">
+              <span class="kv-val" id="fpText">—</span>
+              <svg class="copy-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="11" height="11" rx="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+            </span>
+          </button>
+          <div class="step-list">
+            1. Open <strong>FlipPad</strong> on your phone on the same Wi-Fi.<br />
+            <span id="pairStepText">2. Select <strong id="pcNameInline">this PC</strong> and approve it here.</span>
+            <span class="step-note" id="qrModeHint">Or scan the Pair QR code to connect directly.</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span class="card-title-left">
+          <span class="title-dot" aria-hidden="true"></span>
+          Trusted Devices
+        </span>
+        <span class="badge-chip" id="devCount">0</span>
+      </div>
+      <div class="dev-list" id="devList">
+        <div class="empty">No phones paired yet.</div>
+      </div>
+    </div>
+
+    <div class="card hidden" id="blockedSection">
+      <div class="card-title">
+        <span class="card-title-left" style="color:var(--red)">
+          <span class="title-dot danger" aria-hidden="true"></span>
+          Blocked &amp; Revoked
+        </span>
+        <span class="badge-chip" id="blockedCount">0</span>
+      </div>
+      <div class="dev-list" id="blockedList"></div>
+    </div>
+
+    <div class="footer-links">
+      <span class="footer-meta" id="clientMeta">Checking server status…</span>
+      <div style="display:inline-flex;align-items:center;gap:10px;flex-shrink:0">
+        <button type="button" class="btn-deny btn-sm" id="releaseInputsBtn" title="Release any stuck keyboard, mouse, or gamepad inputs">Reset Inputs</button>
+        <a href="/" target="_blank" rel="noopener">
+          <span>Web Controller</span>
+          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M7 17L17 7"></path>
+            <path d="M8 7h9v9"></path>
+          </svg>
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      let lastPendingSig = '';
+      let lastDevSig = '';
+      let currentPending = [];
+      let prevMessagesReceived = null;
+      let lastTrafficAt = 0;
+      let refreshSeq = 0;
+      let refreshInFlight = false;
+
+      const copyTimers = new WeakMap();
+      const copyValues = new Map();
+
+      const actionError = document.getElementById('actionError');
+      const actionErrorText = document.getElementById('actionErrorText');
+      const actionErrorClose = document.getElementById('actionErrorClose');
+
+      function showActionError(msg) {
+        actionErrorText.textContent = msg;
+        actionError.classList.remove('hidden');
+      }
+
+      function clearActionError() {
+        actionError.classList.add('hidden');
+        actionErrorText.textContent = '';
+      }
+
+      actionErrorClose.addEventListener('click', clearActionError);
+
+      // QR load / error / retry state
+      const qrFrame = document.getElementById('qrFrame');
+      const qrImg = document.getElementById('qrImg');
+      const qrError = document.getElementById('qrError');
+      const qrRetryBtn = document.getElementById('qrRetryBtn');
+
+      function setQrState(state) {
+        if (state === 'ok') {
+          qrFrame.classList.remove('loading');
+          qrError.classList.add('hidden');
+          qrImg.classList.remove('hidden');
+          qrRetryBtn.disabled = false;
+        } else if (state === 'error') {
+          qrFrame.classList.remove('loading');
+          qrImg.classList.add('hidden');
+          qrError.classList.remove('hidden');
+          qrRetryBtn.disabled = false;
+        } else {
+          qrFrame.classList.add('loading');
+          qrError.classList.add('hidden');
+          qrImg.classList.remove('hidden');
+          qrRetryBtn.disabled = true;
+        }
+      }
+
+      qrImg.addEventListener('load', () => setQrState('ok'));
+      qrImg.addEventListener('error', () => setQrState('error'));
+      if (qrImg.complete) {
+        setQrState(qrImg.naturalWidth > 0 ? 'ok' : 'error');
+      }
+
+      let currentQrMode = 'pair';
+      const qrModeHint = document.getElementById('qrModeHint');
+
+      function setQrMode(mode) {
+        currentQrMode = mode;
+        document.querySelectorAll('.qr-tab[data-qr-mode]').forEach((btn) => {
+          const active = btn.dataset.qrMode === mode;
+          btn.classList.toggle('active', active);
+          btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        if (qrModeHint) {
+          if (mode === 'web') {
+            qrModeHint.textContent = 'Scan with any phone camera to open the zero-install Web Controller (PWA).';
+          } else if (mode === 'download') {
+            qrModeHint.textContent = 'Scan to download the latest FlipPad Android APK from GitHub Releases.';
+          } else {
+            qrModeHint.textContent = 'Or scan the Pair QR code to connect directly.';
+          }
+        }
+        setQrState('loading');
+        qrImg.src = `/api/qr?mode=${encodeURIComponent(mode)}&t=${Date.now()}`;
+      }
+
+      document.querySelectorAll('.qr-tab[data-qr-mode]').forEach((btn) => {
+        btn.addEventListener('click', () => setQrMode(btn.dataset.qrMode));
+      });
+
+      function retryQr() {
+        setQrState('loading');
+        qrImg.src = `/api/qr?mode=${encodeURIComponent(currentQrMode)}&t=${Date.now()}`;
+      }
+      qrRetryBtn.addEventListener('click', retryQr);
+
+      // Copyable rows with safe restore timer
+      function setRowValue(rowId, valId, text) {
+        const row = document.getElementById(rowId);
+        const node = document.getElementById(valId);
+        const clean = text || '—';
+        copyValues.set(valId, clean);
+        if (node && (!row || !row.classList.contains('copied'))) {
+          node.textContent = clean;
+        }
+        if (node) node.title = clean === '—' ? '' : clean;
+      }
+
+      document.querySelectorAll('.kv-copy[data-copy-val]').forEach((row) => {
+        row.addEventListener('click', async () => {
+          const valId = row.dataset.copyVal;
+          const val = copyValues.get(valId) || '';
+          const elNode = document.getElementById(valId);
+          if (!val || val === '—' || !elNode) return;
+          try {
+            await navigator.clipboard.writeText(val);
+            row.classList.add('copied');
+            elNode.textContent = 'Copied';
+            const prevTimer = copyTimers.get(row);
+            if (prevTimer) clearTimeout(prevTimer);
+            const timer = setTimeout(() => {
+              row.classList.remove('copied');
+              elNode.textContent = copyValues.get(valId) || '—';
+              copyTimers.delete(row);
+            }, 1100);
+            copyTimers.set(row, timer);
+          } catch {
+            showActionError('Clipboard access was blocked. Select the value and press Ctrl+C.');
+          }
+        });
+      });
+
+      async function postJson(url, payload) {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      }
+
+      async function runAction(url, payload, failMsg, triggerBtn) {
+        if (triggerBtn && triggerBtn.disabled) return;
+        if (triggerBtn) triggerBtn.disabled = true;
+        try {
+          const data = await postJson(url, payload);
+          if (data && data.ok === false) {
+            showActionError('That request expired or was already handled.');
+          } else {
+            clearActionError();
+          }
+          await refreshAll(true);
+        } catch {
+          showActionError(failMsg);
+        } finally {
+          if (triggerBtn) triggerBtn.disabled = false;
+        }
+      }
+
+      function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined) node.textContent = String(text);
+        return node;
+      }
+
+      function updateSecurityBadge(info) {
+        const badge = document.getElementById('encBadge');
+        const mode = String(info.pairMode || '').toLowerCase();
+        const hasE2e = info.encSupported !== false;
+        const pinReq = Boolean(info.pinRequired);
+
+        if (mode === 'open' && !pinReq) {
+          badge.textContent = hasE2e ? 'Open • E2E' : 'Open mode';
+          badge.className = 'badge-chip warn';
+        } else if (mode === 'approval') {
+          badge.textContent = hasE2e ? 'Approval • E2E' : 'Approval mode';
+          badge.className = 'badge-chip secure';
+        } else if (pinReq || mode === 'pin') {
+          badge.textContent = hasE2e ? 'PIN • E2E' : 'PIN required';
+          badge.className = 'badge-chip secure';
+        } else {
+          badge.textContent = hasE2e ? 'No PIN • E2E' : 'No PIN';
+          badge.className = 'badge-chip warn';
+        }
+
+        const step = document.getElementById('pairStepText');
+        const pcLabel = info.hostName || 'this PC';
+        step.replaceChildren();
+        step.append('2. Select ');
+        step.appendChild(el('strong', '', pcLabel));
+        if (mode === 'open' && !pinReq) {
+          step.append(' to connect right away.');
+        } else if (mode === 'approval') {
+          step.append(' and click Allow here.');
+        } else {
+          step.append(' and enter your pairing code.');
+        }
+      }
+
+      function updateStatusPill(info) {
+        const pill = document.getElementById('statusPill');
+        const statusText = document.getElementById('statusText');
+        const clientMeta = document.getElementById('clientMeta');
+        const now = Date.now();
+        const msgs = typeof info.messagesReceived === 'number' ? info.messagesReceived : null;
+
+        if (msgs !== null && prevMessagesReceived !== null && msgs > prevMessagesReceived) {
+          lastTrafficAt = now;
+        }
+        prevMessagesReceived = msgs;
+
+        const isActive =
+          info.connected === true ||
+          (lastTrafficAt > 0 && now - lastTrafficAt < 12000);
+        const bat = info.battery != null ? ` • Battery ${info.battery}%` : '';
+
+        const clients = typeof info.activeClients === 'number' && info.activeClients > 1
+          ? ` • ${info.activeClients} active`
+          : '';
+        const usbTag = typeof info.usbAdbDevices === 'number' && info.usbAdbDevices > 0
+          ? ` • USB ADB (${info.usbAdbDevices})`
+          : '';
+
+        if (info.lastClient && isActive) {
+          pill.className = 'pill active';
+          statusText.textContent = 'CONNECTED';
+          clientMeta.textContent = `${info.lastClient}${clients}${usbTag}${bat}`;
+        } else if (info.lastClient) {
+          pill.className = 'pill recent';
+          statusText.textContent = 'IDLE';
+          clientMeta.textContent = `Last device: ${info.lastClient}${usbTag}${bat}`;
+        } else {
+          pill.className = 'pill ready';
+          statusText.textContent = 'READY';
+          clientMeta.textContent = usbTag
+            ? `USB ADB bridged — ready on Wi-Fi${usbTag}`
+            : 'Waiting for phone on same Wi-Fi';
+        }
+      }
+
+      async function refreshAll(force = false) {
+        if (refreshInFlight && !force) return;
+        const seq = ++refreshSeq;
+        refreshInFlight = true;
+        try {
+          const [infoRes, pendRes, devRes] = await Promise.all([
+            fetch('/api/info'),
+            fetch('/api/pair/pending'),
+            fetch('/api/devices'),
+          ]);
+          if (!infoRes.ok || !pendRes.ok || !devRes.ok) throw new Error('API error');
+          const info = await infoRes.json();
+          const pend = await pendRes.json();
+          const devs = await devRes.json();
+          if (seq !== refreshSeq) return;
+
+          const version = info.version || '1.0.0';
+          const port = info.port || 37284;
+          document.getElementById('hostSub').textContent = `v${version} • UDP ${port}`;
+          document.getElementById('pcName').textContent = info.hostName || 'PC';
+          setRowValue('lanRow', 'lanIp', info.primaryIp || '127.0.0.1');
+          setRowValue('fpRow', 'fpText', info.fingerprint || '—');
+
+          const tsLine = document.getElementById('tsLine');
+          if (info.tailscaleIp) {
+            tsLine.classList.remove('hidden');
+            setRowValue('tsLine', 'tsIp', info.tailscaleIp);
+          } else {
+            tsLine.classList.add('hidden');
+          }
+
+          updateSecurityBadge(info);
+          updateStatusPill(info);
+
+          const pendingArr = Array.isArray(pend.pending) ? pend.pending : [];
+          currentPending = pendingArr;
+          const pSig = JSON.stringify(pendingArr.map((p) => [p.deviceId, p.verifyCode, p.name, p.ip]));
+          if (pSig !== lastPendingSig) {
+            lastPendingSig = pSig;
+            const pSec = document.getElementById('pendingSection');
+            const pList = document.getElementById('pendingList');
+            pList.replaceChildren();
+            if (pendingArr.length > 0) {
+              pSec.classList.remove('hidden');
+              for (const p of pendingArr) {
+                const item = el('div', 'pending-item');
+                const header = el('div');
+                header.appendChild(el('div', 'pending-name', `"${p.name || 'Phone'}" wants to connect`));
+                header.appendChild(
+                  el('div', 'pending-meta', `From ${p.ip || 'local network'} • Confirm this code matches your phone:`)
+                );
+                item.appendChild(header);
+                item.appendChild(el('div', 'verify-code', p.verifyCode || '----'));
+
+                const row = el('div', 'btn-row');
+                const bAllow = el('button', 'btn-allow', 'Allow');
+                bAllow.type = 'button';
+                bAllow.addEventListener('click', () =>
+                  runAction('/api/pair/approve', { deviceId: p.deviceId, verifyCode: p.verifyCode }, 'Could not allow device. Try again.', bAllow)
+                );
+                const bDeny = el('button', 'btn-deny', 'Deny');
+                bDeny.type = 'button';
+                bDeny.addEventListener('click', () =>
+                  runAction('/api/pair/reject', { deviceId: p.deviceId, block: false }, 'Could not deny request. Try again.', bDeny)
+                );
+                const bBlock = el('button', 'btn-block', 'Block');
+                bBlock.type = 'button';
+                bBlock.addEventListener('click', () =>
+                  runAction('/api/pair/reject', { deviceId: p.deviceId, block: true }, 'Could not block device. Try again.', bBlock)
+                );
+                row.append(bAllow, bDeny, bBlock);
+                item.appendChild(row);
+                pList.appendChild(item);
+              }
+            } else {
+              pSec.classList.add('hidden');
+            }
+          }
+
+          const allDevs = Array.isArray(devs.devices) ? devs.devices : [];
+          const activeDevs = allDevs.filter((d) => !d.revoked && !d.blocked);
+          const inactiveDevs = allDevs.filter((d) => d.revoked || d.blocked);
+          const dSig = JSON.stringify(allDevs.map((d) => [d.deviceId, d.name, d.fingerprint, d.revoked, d.blocked]));
+          if (dSig !== lastDevSig) {
+            lastDevSig = dSig;
+            document.getElementById('devCount').textContent = String(activeDevs.length);
+            const dList = document.getElementById('devList');
+            dList.replaceChildren();
+            if (activeDevs.length === 0) {
+              dList.appendChild(el('div', 'empty', 'No phones paired yet.'));
+            } else {
+              for (const d of activeDevs) {
+                const row = el('div', 'dev-row');
+                const meta = el('div', 'dev-meta');
+                const name = d.name || 'FlipPad Phone';
+                const idText = d.fingerprint || d.deviceId || 'Unknown device';
+                const nameEl = el('div', 'dev-name', name);
+                nameEl.title = name;
+                const subEl = el('div', 'dev-sub', idText);
+                subEl.title = idText;
+                meta.append(nameEl, subEl);
+                const bRevoke = el('button', 'btn-block btn-sm', 'Revoke');
+                bRevoke.type = 'button';
+                bRevoke.addEventListener('click', () =>
+                  runAction('/api/devices/revoke', { deviceId: d.deviceId }, 'Could not revoke device. Try again.', bRevoke)
+                );
+                row.append(meta, bRevoke);
+                dList.appendChild(row);
+              }
+            }
+
+            const bSec = document.getElementById('blockedSection');
+            const bList = document.getElementById('blockedList');
+            document.getElementById('blockedCount').textContent = String(inactiveDevs.length);
+            bList.replaceChildren();
+            if (inactiveDevs.length === 0) {
+              bSec.classList.add('hidden');
+            } else {
+              bSec.classList.remove('hidden');
+              for (const d of inactiveDevs) {
+                const row = el('div', 'dev-row');
+                const meta = el('div', 'dev-meta');
+                const stateLabel = d.blocked ? 'Blocked' : 'Revoked';
+                const name = d.name || 'FlipPad Phone';
+                const idText = d.fingerprint || d.deviceId || 'Unknown device';
+                const nameEl = el('div', 'dev-name', name);
+                nameEl.title = name;
+                const subEl = el('div', 'dev-sub', `${stateLabel} • ${idText}`);
+                subEl.title = `${stateLabel} • ${idText}`;
+                meta.append(nameEl, subEl);
+                const bRemove = el('button', 'btn-deny btn-sm', d.blocked ? 'Unblock' : 'Remove');
+                bRemove.type = 'button';
+                bRemove.addEventListener('click', () =>
+                  runAction(
+                    '/api/devices/remove',
+                    { deviceId: d.deviceId },
+                    d.blocked ? 'Could not unblock device. Try again.' : 'Could not remove device. Try again.',
+                    bRemove
+                  )
+                );
+                row.append(meta, bRemove);
+                bList.appendChild(row);
+              }
+            }
+          }
+        } catch {
+          if (seq !== refreshSeq) return;
+          const pill = document.getElementById('statusPill');
+          pill.className = 'pill warn';
+          document.getElementById('statusText').textContent = 'OFFLINE';
+          document.getElementById('clientMeta').textContent = 'Cannot reach FlipPad service — retrying…';
+        } finally {
+          if (seq === refreshSeq) refreshInFlight = false;
+        }
+      }
+
+      // Keyboard ergonomics: Escape denies the top pending request (never blocks)
+      document.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape') return;
+        const tag = document.activeElement ? document.activeElement.tagName : '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        if (currentPending.length > 0) {
+          e.preventDefault();
+          const top = currentPending[0];
+          runAction('/api/pair/reject', { deviceId: top.deviceId, block: false }, 'Could not deny request. Try again.');
+        } else if (!actionError.classList.contains('hidden')) {
+          clearActionError();
+        }
+      });
+
+      const releaseInputsBtn = document.getElementById('releaseInputsBtn');
+      if (releaseInputsBtn) {
+        releaseInputsBtn.addEventListener('click', async () => {
+          const orig = releaseInputsBtn.textContent;
+          try {
+            await postJson('/api/input/release', {});
+            clearActionError();
+            releaseInputsBtn.textContent = 'Cleared';
+            setTimeout(() => { releaseInputsBtn.textContent = orig; }, 1100);
+          } catch {
+            showActionError('Could not reset inputs. Check that FlipPad is running.');
+          }
+        });
+      }
+
+      refreshAll();
+      setInterval(refreshAll, 1500);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0B0B0D" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="FlipPad" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <title>FlipPad — Web Controller</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot" id="connDot" aria-hidden="true"></span>
+        <span class="brand-name">FLIPPAD</span>
+        <span class="badge" id="hostBadge">OFFLINE</span>
+      </div>
+      <div class="topbar-meta">
+        <button type="button" class="tb-btn hidden" id="pwaInstallBtn" title="Install FlipPad as a fullscreen app">INSTALL</button>
+        <span id="rttBadge">-- ms</span>
+      </div>
+    </header>
+
+    <div class="auth-banner hidden" id="authBanner">
+      <span>PAIRING CODE</span>
+      <input type="text" id="quickPinInput" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="4-digit" aria-label="4-digit pairing code" />
+      <button type="button" id="quickPinBtn">Pair</button>
+    </div>
+
+    <div class="pending-banner hidden" id="pendingBanner" role="status" aria-live="polite">
+      <div class="pending-banner-row">
+        <span class="pending-banner-title">Approve on your PC</span>
+        <span class="pending-code" id="pendingCode">----</span>
+      </div>
+      <div class="pending-banner-sub" id="pendingMsg">Match this code on your PC and click Allow.</div>
+    </div>
+
+    <div class="alert-banner hidden" id="alertBanner" role="alert">
+      <span id="alertText"></span>
+    </div>
+
+    <main class="panels">
+      <!-- PAD TAB -->
+      <section class="panel active" id="panel-pad" aria-label="Touchpad">
+        <div class="pad-row">
+          <div class="touchpad" id="touchpad">
+            <div class="touchpad-hint">
+              <div>1-finger move / tap</div>
+              <div>2-finger scroll / right-click</div>
+            </div>
+            <div class="crosshair-h" aria-hidden="true"></div>
+            <div class="crosshair-v" aria-hidden="true"></div>
+          </div>
+          <div class="scroll-strip" id="scrollStrip" title="Scroll Strip" aria-label="Scroll strip">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 15l-6-6-6 6"/></svg>
+            <span class="scroll-label">SCROLL</span>
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </div>
+        </div>
+        <div class="mouse-btns">
+          <button type="button" class="mbtn" data-btn="1">LMB</button>
+          <button type="button" class="mbtn mbtn-sm" data-btn="4">MMB</button>
+          <button type="button" class="mbtn" data-btn="2">RMB</button>
+        </div>
+        <div class="mouse-btns sub">
+          <button type="button" class="mbtn mbtn-xs" data-btn="8" aria-label="Mouse Back">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+            <span>BACK</span>
+          </button>
+          <label class="sens-ctrl">
+            <span>SENS</span>
+            <input type="range" id="sensSlider" min="0.5" max="3.5" step="0.1" value="1.6" />
+            <span id="sensVal">1.6×</span>
+          </label>
+          <button type="button" class="mbtn mbtn-xs" data-btn="16" aria-label="Mouse Forward">
+            <span>FWD</span>
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+          </button>
+        </div>
+      </section>
+
+      <!-- GAME TAB -->
+      <section class="panel" id="panel-game" aria-label="Gamepad">
+        <div class="game-toolbar">
+          <div class="seg-toggle" role="group" aria-label="Gamepad layout">
+            <button type="button" class="seg-btn active" id="modeSteamBtn" data-gmode="steam">STEAM</button>
+            <button type="button" class="seg-btn" id="modeStdBtn" data-gmode="std">STD</button>
+          </div>
+          <div class="toolbar-actions">
+            <button type="button" class="tb-btn" id="steamEditBtn">EDIT</button>
+            <button type="button" class="tb-btn hidden" id="steamResetBtn">RESET</button>
+          </div>
+        </div>
+
+        <div class="shoulder-row">
+          <button type="button" class="gbtn shoulder" data-gbtn="64">L2</button>
+          <button type="button" class="gbtn shoulder" data-gbtn="16">L1</button>
+          <button type="button" class="gbtn meta" data-gbtn="256">VIEW</button>
+          <button type="button" class="gbtn steam-home" data-gbtn="4096" title="Home" aria-label="Home">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="12" cy="12" r="8"></circle>
+              <circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"></circle>
+            </svg>
+          </button>
+          <button type="button" class="gbtn meta" data-gbtn="512">MENU</button>
+          <button type="button" class="gbtn shoulder" data-gbtn="32">R1</button>
+          <button type="button" class="gbtn shoulder" data-gbtn="128">R2</button>
+        </div>
+
+        <!-- STEAM PAD FREEFORM VIEW -->
+        <div class="steam-canvas" id="gameSteamView">
+          <div class="steam-brand-mark" aria-hidden="true">STEAM PAD</div>
+
+          <div class="steam-slot" data-slot="dpad" data-label="D-PAD">
+            <div class="dpad dpad-sm">
+              <div></div>
+              <button type="button" class="gbtn dbtn" data-dpad="0,-1" aria-label="D-pad Up">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M12 7l6 8H6z"/></svg>
+              </button>
+              <div></div>
+              <button type="button" class="gbtn dbtn" data-dpad="-1,0" aria-label="D-pad Left">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M7 12l8-6v12z"/></svg>
+              </button>
+              <button type="button" class="gbtn dbtn dcenter" data-gbtn="1024">LS</button>
+              <button type="button" class="gbtn dbtn" data-dpad="1,0" aria-label="D-pad Right">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M17 12l-8 6V6z"/></svg>
+              </button>
+              <div></div>
+              <button type="button" class="gbtn dbtn" data-dpad="0,1" aria-label="D-pad Down">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M12 17l-6-8h12z"/></svg>
+              </button>
+              <div></div>
+            </div>
+          </div>
+
+          <div class="steam-slot" data-slot="abxy" data-label="ABXY">
+            <div class="abxy abxy-sm">
+              <div></div>
+              <button type="button" class="gbtn face" data-gbtn="8">Y</button>
+              <div></div>
+              <button type="button" class="gbtn face" data-gbtn="4">X</button>
+              <div></div>
+              <button type="button" class="gbtn face" data-gbtn="2">B</button>
+              <div></div>
+              <button type="button" class="gbtn face primary" data-gbtn="1">A</button>
+              <div></div>
+            </div>
+          </div>
+
+          <div class="steam-slot" data-slot="lstick" data-label="L STICK">
+            <div class="stick-pad stick-steam" id="steamLeftStick">
+              <div class="stick-ring"></div>
+              <div class="stick-knob" id="steamLeftKnob">L</div>
+            </div>
+          </div>
+
+          <div class="steam-slot" data-slot="rstick" data-label="R STICK">
+            <div class="stick-pad stick-steam" id="steamRightStick">
+              <div class="stick-ring"></div>
+              <div class="stick-knob" id="steamRightKnob">R</div>
+            </div>
+          </div>
+
+          <div class="steam-slot" data-slot="lpad" data-label="LEFT PAD">
+            <div class="steam-trackpad" id="leftTrackpad" data-pad="left">
+              <div class="tp-grooves"></div>
+              <div class="tp-glow" id="leftTpGlow"></div>
+              <span class="tp-label">L PAD</span>
+              <span class="tp-mode" id="leftTpModeLabel">SCROLL</span>
+            </div>
+          </div>
+
+          <div class="steam-slot" data-slot="rpad" data-label="RIGHT PAD">
+            <div class="steam-trackpad" id="rightTrackpad" data-pad="right">
+              <div class="tp-grooves"></div>
+              <div class="tp-glow" id="rightTpGlow"></div>
+              <span class="tp-label">R PAD</span>
+              <span class="tp-mode" id="rightTpModeLabel">LOOK</span>
+            </div>
+          </div>
+
+          <div class="steam-slot" data-slot="l4" data-label="L4">
+            <button type="button" class="paddle-btn" data-paddle="l4">
+              <span class="p-name">L4</span>
+              <span class="p-key" id="keyLabel-l4">SPC</span>
+            </button>
+          </div>
+          <div class="steam-slot" data-slot="l5" data-label="L5">
+            <button type="button" class="paddle-btn" data-paddle="l5">
+              <span class="p-name">L5</span>
+              <span class="p-key" id="keyLabel-l5">SHF</span>
+            </button>
+          </div>
+          <div class="steam-slot" data-slot="r5" data-label="R5">
+            <button type="button" class="paddle-btn" data-paddle="r5">
+              <span class="p-name">R5</span>
+              <span class="p-key" id="keyLabel-r5">R</span>
+            </button>
+          </div>
+          <div class="steam-slot" data-slot="r4" data-label="R4">
+            <button type="button" class="paddle-btn" data-paddle="r4">
+              <span class="p-name">R4</span>
+              <span class="p-key" id="keyLabel-r4">E</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- COMPACT EDIT INSPECTOR (shown in EDIT mode) -->
+        <div class="edit-bar hidden" id="steamEditBar">
+          <div class="edit-row">
+            <span class="edit-sel" id="editSelLabel">SELECT CONTROL</span>
+            <label class="edit-scale">
+              <span>SIZE</span>
+              <input type="range" id="editScaleSlider" min="0.6" max="1.5" step="0.05" value="1" />
+              <span id="editScaleVal">1.0×</span>
+            </label>
+          </div>
+          <div class="edit-row hidden" id="editPaddleRow">
+            <span class="edit-sub">KEY</span>
+            <select id="editPaddleKey" aria-label="Paddle key binding">
+              <option value="SPACE">SPACE</option>
+              <option value="SHIFT">SHIFT</option>
+              <option value="CTRL">CTRL</option>
+              <option value="E">E</option>
+              <option value="R">R</option>
+              <option value="Q">Q</option>
+              <option value="F">F</option>
+              <option value="C">C</option>
+              <option value="TAB">TAB</option>
+              <option value="ESC">ESC</option>
+            </select>
+          </div>
+          <div class="edit-row hidden" id="editPadModeRow">
+            <span class="edit-sub">MODE</span>
+            <select id="editPadMode" aria-label="Trackpad mode">
+              <option value="scroll">SCROLL</option>
+              <option value="look">MOUSE LOOK</option>
+              <option value="dpad">D-PAD</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- CLASSIC STD VIEW -->
+        <div class="game-main hidden" id="gameClassicView">
+          <div class="game-left">
+            <div class="stick-pad" id="leftStick">
+              <div class="stick-ring"></div>
+              <div class="stick-knob" id="leftKnob">L</div>
+            </div>
+            <div class="dpad">
+              <div></div>
+              <button type="button" class="gbtn dbtn" data-dpad="0,-1" aria-label="D-pad Up">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M12 7l6 8H6z"/></svg>
+              </button>
+              <div></div>
+              <button type="button" class="gbtn dbtn" data-dpad="-1,0" aria-label="D-pad Left">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M7 12l8-6v12z"/></svg>
+              </button>
+              <button type="button" class="gbtn dbtn dcenter" data-gbtn="1024">LS</button>
+              <button type="button" class="gbtn dbtn" data-dpad="1,0" aria-label="D-pad Right">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M17 12l-8 6V6z"/></svg>
+              </button>
+              <div></div>
+              <button type="button" class="gbtn dbtn" data-dpad="0,1" aria-label="D-pad Down">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M12 17l-6-8h12z"/></svg>
+              </button>
+              <div></div>
+            </div>
+          </div>
+          <div class="game-right">
+            <div class="abxy">
+              <div></div>
+              <button type="button" class="gbtn face" data-gbtn="8">Y</button>
+              <div></div>
+              <button type="button" class="gbtn face" data-gbtn="4">X</button>
+              <div></div>
+              <button type="button" class="gbtn face" data-gbtn="2">B</button>
+              <div></div>
+              <button type="button" class="gbtn face primary" data-gbtn="1">A</button>
+              <div></div>
+            </div>
+            <div class="stick-pad stick-sm" id="rightStick">
+              <div class="stick-ring"></div>
+              <div class="stick-knob" id="rightKnob">R</div>
+            </div>
+          </div>
+        </div>
+        <div class="game-note" id="gameNote">Keyboard mapping active when ViGEmBus is not installed.</div>
+      </section>
+
+      <!-- KEY TAB -->
+      <section class="panel" id="panel-key" aria-label="Keyboard">
+        <div class="card">
+          <div class="card-title">TEXT INPUT</div>
+          <div class="text-row">
+            <input type="text" id="textInput" placeholder="Type text to send to PC…" autocomplete="off" aria-label="Text to send to PC" />
+            <button type="button" class="btn-primary" id="sendTextBtn">Send</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-title">MODIFIERS</div>
+          <div class="mod-row">
+            <button type="button" class="kbtn mod" data-mod="1" aria-pressed="false">CTRL</button>
+            <button type="button" class="kbtn mod" data-mod="2" aria-pressed="false">SHIFT</button>
+            <button type="button" class="kbtn mod" data-mod="4" aria-pressed="false">ALT</button>
+            <button type="button" class="kbtn mod" data-mod="8" aria-pressed="false">WIN</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-title">QUICK KEYS</div>
+          <div class="key-grid">
+            <button type="button" class="kbtn" data-hid="41">ESC</button>
+            <button type="button" class="kbtn" data-hid="43">TAB</button>
+            <button type="button" class="kbtn" data-hid="42">BKSP</button>
+            <button type="button" class="kbtn" data-hid="40">ENTER</button>
+            <button type="button" class="kbtn" data-hid="76">DEL</button>
+            <button type="button" class="kbtn" data-hid="74">HOME</button>
+            <button type="button" class="kbtn" data-hid="77">END</button>
+            <button type="button" class="kbtn" data-hid="75">PGUP</button>
+            <button type="button" class="kbtn" data-hid="78">PGDN</button>
+            <button type="button" class="kbtn" data-hid="44">SPACE</button>
+            <button type="button" class="kbtn" data-hid="80" aria-label="Left Arrow">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+            </button>
+            <button type="button" class="kbtn" data-hid="82" aria-label="Up Arrow">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 15l-6-6-6 6"/></svg>
+            </button>
+            <button type="button" class="kbtn" data-hid="81" aria-label="Down Arrow">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <button type="button" class="kbtn" data-hid="79" aria-label="Right Arrow">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-title">FUNCTION KEYS</div>
+          <div class="key-grid fkeys">
+            <button type="button" class="kbtn" data-hid="58">F1</button>
+            <button type="button" class="kbtn" data-hid="59">F2</button>
+            <button type="button" class="kbtn" data-hid="60">F3</button>
+            <button type="button" class="kbtn" data-hid="61">F4</button>
+            <button type="button" class="kbtn" data-hid="62">F5</button>
+            <button type="button" class="kbtn" data-hid="63">F6</button>
+            <button type="button" class="kbtn" data-hid="64">F7</button>
+            <button type="button" class="kbtn" data-hid="65">F8</button>
+            <button type="button" class="kbtn" data-hid="66">F9</button>
+            <button type="button" class="kbtn" data-hid="67">F10</button>
+            <button type="button" class="kbtn" data-hid="68">F11</button>
+            <button type="button" class="kbtn" data-hid="69">F12</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- DECK TAB -->
+      <section class="panel" id="panel-deck" aria-label="Action Deck">
+        <div class="card-title deck-heading">SYSTEM ACTIONS</div>
+        <div class="deck-grid">
+          <button type="button" class="dbtn-tile" data-sys="lock">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="11" width="16" height="10" rx="2"></rect>
+              <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
+            </svg>
+            <span>LOCK PC</span>
+          </button>
+          <button type="button" class="dbtn-tile" data-sys="desktop">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="12" rx="2"></rect>
+              <path d="M8 20h8M12 16v4"></path>
+            </svg>
+            <span>DESKTOP</span>
+          </button>
+          <button type="button" class="dbtn-tile" data-sys="taskmgr">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 12h4l2.5-6 4 12 2.5-6H21"></path>
+            </svg>
+            <span>TASK MGR</span>
+          </button>
+          <button type="button" class="dbtn-tile" data-sys="alttab">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7 7h12l-3-3M17 17H5l3 3"></path>
+            </svg>
+            <span>ALT+TAB</span>
+          </button>
+          <button type="button" class="dbtn-tile" data-sys="screenshot">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"></path>
+              <rect x="8" y="8" width="8" height="8" rx="1"></rect>
+            </svg>
+            <span>SNIP</span>
+          </button>
+          <button type="button" class="dbtn-tile warn" data-sys="sleep">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a7 7 0 1 0 10.5 10.5z"></path>
+            </svg>
+            <span>SLEEP</span>
+          </button>
+        </div>
+
+        <div class="card-title deck-heading">MEDIA &amp; BRIGHTNESS</div>
+        <div class="deck-grid">
+          <button type="button" class="dbtn-tile" data-consumer="234">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M11 5L6 9H3v6h3l5 4V5z"></path>
+              <path d="M15.5 9.5a4 4 0 0 1 0 5"></path>
+            </svg>
+            <span>VOL -</span>
+          </button>
+          <button type="button" class="dbtn-tile" data-consumer="226">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M11 5L6 9H3v6h3l5 4V5z"></path>
+              <path d="M16 9l5 6M21 9l-5 6"></path>
+            </svg>
+            <span>MUTE</span>
+          </button>
+          <button type="button" class="dbtn-tile" data-consumer="233">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M11 5L6 9H3v6h3l5 4V5z"></path>
+              <path d="M15.5 9.5a4 4 0 0 1 0 5"></path>
+              <path d="M18.5 6.5a8 8 0 0 1 0 11"></path>
+            </svg>
+            <span>VOL +</span>
+          </button>
+          <button type="button" class="dbtn-tile" data-consumer="182">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 6v12"></path>
+              <path d="M18 6l-9 6 9 6V6z"></path>
+            </svg>
+            <span>PREV</span>
+          </button>
+          <button type="button" class="dbtn-tile" data-consumer="205">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 6l8 6-8 6V6z"></path>
+              <path d="M17 6v12"></path>
+            </svg>
+            <span>PLAY/PAUSE</span>
+          </button>
+          <button type="button" class="dbtn-tile" data-consumer="181">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6v12"></path>
+              <path d="M6 6l9 6-9 6V6z"></path>
+            </svg>
+            <span>NEXT</span>
+          </button>
+          <button type="button" class="dbtn-tile" data-consumer="112">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 4v1.5M12 18.5V20M4 12h1.5M18.5 12H20"></path>
+            </svg>
+            <span>BRIGHT -</span>
+          </button>
+          <button type="button" class="dbtn-tile" data-consumer="111">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3L7 7M17 17l1.7 1.7M18.7 5.3L17 7M7 17l-1.7 1.7"></path>
+            </svg>
+            <span>BRIGHT +</span>
+          </button>
+        </div>
+
+        <div class="card deck-card">
+          <div class="card-title">CLIPBOARD SYNC</div>
+          <div class="text-row">
+            <input type="text" id="clipInput" placeholder="Paste text or pull from PC…" autocomplete="off" aria-label="Clipboard text" />
+            <button type="button" class="btn-primary" id="clipPushBtn">Push</button>
+            <button type="button" class="tb-btn" id="clipPullBtn">Pull</button>
+          </div>
+          <div class="status-line" id="clipStatus" aria-live="polite">Ready</div>
+        </div>
+      </section>
+
+      <!-- LINK TAB -->
+      <section class="panel" id="panel-link" aria-label="Connection">
+        <div class="card">
+          <div class="card-title">PAIRING</div>
+          <div class="text-row">
+            <input type="text" id="pinInput" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="4-digit pairing code" aria-label="4-digit pairing code" />
+            <button type="button" class="btn-primary" id="pairBtn">Connect</button>
+          </div>
+          <div class="status-line" id="pairStatus" aria-live="polite">Waiting for connection…</div>
+        </div>
+        <div class="card">
+          <div class="card-title">HOST TELEMETRY</div>
+          <dl class="kv" id="hostInfo">
+            <div><dt>Host</dt><dd id="infoHost">-</dd></div>
+            <div><dt>OS / Version</dt><dd id="infoOs">-</dd></div>
+            <div><dt>CPU / RAM</dt><dd id="infoCpuRam">-</dd></div>
+            <div><dt>PC Battery</dt><dd id="infoPcBat">-</dd></div>
+            <div><dt>Active Window</dt><dd id="infoActiveApp">-</dd></div>
+            <div><dt>LAN IP</dt><dd id="infoLan">-</dd></div>
+            <div><dt>Tailscale IP</dt><dd id="infoTs">-</dd></div>
+            <div><dt>Gamepad</dt><dd id="infoGamepad">-</dd></div>
+            <div><dt>Events Sent</dt><dd id="infoEvents">0</dd></div>
+          </dl>
+        </div>
+      </section>
+    </main>
+
+    <nav class="tabbar" role="tablist" aria-label="Controller views">
+      <button type="button" class="tab active" role="tab" aria-selected="true" aria-controls="panel-pad" data-tab="pad">PAD</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-game" data-tab="game">GAME</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-key" data-tab="key">KEY</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-deck" data-tab="deck">DECK</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-link" data-tab="link">LINK</button>
+    </nav>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

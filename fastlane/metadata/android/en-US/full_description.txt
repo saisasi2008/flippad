@@ -1,0 +1,9 @@
+FlipPad turns your Android phone into a high-precision wireless trackpad, mechanical keyboard, customizable dual-stick gamepad, presenter remote, and macro deck for Windows, Linux, and macOS.
+
+Key Features:
+- Bluetooth HID (zero PC software required) with live TX diagnostics and Boot/Report protocol support
+- Zero-IP Wi-Fi / Tailscale UDP + QR Code pairing with P-256 ECDH + AES-256-GCM encryption
+- Sub-5ms USB Cable (ADB) mode
+- Precision trackpad with 3-finger desktop gestures, pinch zoom, and inertial momentum scrolling
+- 2-way clipboard sync, live PC telemetry, Presenter Mode with timer, and Wake-on-LAN
+- 100% open source, zero trackers, zero ads, zero proprietary SDKs

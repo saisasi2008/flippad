@@ -1,0 +1,36 @@
+{
+  "name": "FlipPad Cloud Dev (Android 35 + Node 22)",
+  "image": "mcr.microsoft.com/devcontainers/java:1-17-bullseye",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    },
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+  "containerEnv": {
+    "ANDROID_HOME": "/usr/local/android-sdk",
+    "ANDROID_SDK_ROOT": "/usr/local/android-sdk",
+    "PATH": "${containerEnv:PATH}:/usr/local/android-sdk/cmdline-tools/latest/bin:/usr/local/android-sdk/platform-tools:/home/vscode/.local/bin"
+  },
+  "forwardPorts": [37284, 37285],
+  "portsAttributes": {
+    "37284": { "label": "FlipPad Wire Protocol" },
+    "37285": { "label": "FlipPad Browser Web UI" }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "fwcd.kotlin",
+        "vscjava.vscode-gradle",
+        "GitHub.vscode-pull-request-github",
+        "GitHub.copilot",
+        "eamodio.gitlens",
+        "redhat.vscode-yaml"
+      ],
+      "settings": {
+        "files.eol": "\n"
+      }
+    }
+  },
+  "postCreateCommand": "bash .devcontainer/setup.sh"
+}

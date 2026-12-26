@@ -1,0 +1,63 @@
+[package]
+name = "flippad-companion"
+# Keep aligned with protocol::SERVER_VERSION ("1.0.0").
+# The Inno Setup installer can override the setup version via -DMyAppVersion.
+version = "1.0.0"
+edition = "2024"
+description = "FlipPad Windows Companion server and tray host (pure Rust)"
+license = "MIT"
+
+[[bin]]
+name = "FlipPad"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "pem", "std"] }
+hkdf = "0.12"
+sha2 = "0.10"
+sha1 = "0.10"
+aes-gcm = "0.10"
+rand = "0.8"
+base64 = "0.22"
+subtle = "2"
+hex = "0.4"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_HiDpi",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_System_Power",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Console",
+    "Win32_System_Shutdown",
+    "Win32_System_LibraryLoader",
+    "Win32_Security",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

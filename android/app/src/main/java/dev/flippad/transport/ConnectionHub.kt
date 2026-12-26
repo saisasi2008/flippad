@@ -1,0 +1,446 @@
+package dev.flippad.transport
+
+import android.content.Context
+import dev.flippad.bluetooth.BluetoothHidManager
+import dev.flippad.data.FlipPadPrefs
+import dev.flippad.data.HostProfile
+import dev.flippad.domain.AppMacroProfile
+import dev.flippad.domain.ChordScheduler
+import dev.flippad.domain.ConsumerControl
+import dev.flippad.domain.FlipPadTransport
+import dev.flippad.domain.GamepadState
+import dev.flippad.domain.KeyEventPayload
+import dev.flippad.domain.LinkState
+import dev.flippad.domain.MacroStep
+import dev.flippad.domain.MouseState
+import dev.flippad.domain.PerAppMacroProfiles
+import dev.flippad.domain.TargetOs
+import dev.flippad.domain.TransportMode
+import dev.flippad.domain.TransportStatus
+import dev.flippad.sensors.BatteryMonitor
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Single orchestrating hub uniting Bluetooth HID, Wi-Fi/Tailscale UDP, and USB-ADB TCP.
+ * Forwards live link status, maintains a bounded 200-line diagnostics ring buffer, monitors
+ * battery level, persists HostProfiles (TOFU fingerprints + authTokens), merges passive LAN
+ * beacons, tracks foreground PC app telemetry for PerAppMacroProfiles, and guarantees Deck
+ * system commands work across all three transports.
+ */
+class ConnectionHub(
+    context: Context,
+    val bluetooth: BluetoothHidManager,
+    private val prefs: FlipPadPrefs,
+) : FlipPadTransport {
+
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val logLock = Any()
+    private val logBuffer = ArrayDeque<String>(MAX_LOG_LINES)
+    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    private val _diagnosticsLog = MutableStateFlow<List<String>>(emptyList())
+    val diagnosticsLog: StateFlow<List<String>> = _diagnosticsLog.asStateFlow()
+
+    private val _discoveredHosts = MutableStateFlow<List<DiscoveredHost>>(emptyList())
+    val discoveredHosts: StateFlow<List<DiscoveredHost>> = _discoveredHosts.asStateFlow()
+
+    private val _isScanning = MutableStateFlow(false)
+    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+
+    private val _foregroundAppName = MutableStateFlow<String?>(null)
+    val foregroundAppName: StateFlow<String?> = _foregroundAppName.asStateFlow()
+
+    private val _activeAppProfile = MutableStateFlow<AppMacroProfile?>(null)
+    val activeAppProfile: StateFlow<AppMacroProfile?> = _activeAppProfile.asStateFlow()
+
+    private val _pcClipboardText = MutableStateFlow<String?>(null)
+    val pcClipboardText: StateFlow<String?> = _pcClipboardText.asStateFlow()
+
+    val wifi: WifiUdpTransport = WifiUdpTransport(
+        hostProvider = {
+            val s = prefs.currentSettings()
+            s.savedWifiHost.ifBlank { s.savedTailscaleIp }
+        },
+        pinProvider = { prefs.currentSettings().savedPin },
+        portProvider = { prefs.currentSettings().wifiPort },
+        context = appContext,
+        deviceIdProvider = { prefs.deviceId },
+        authTokenProvider = { hostId, ip ->
+            prefs.findHostProfile(hostId = hostId, ip = ip)?.authToken
+        },
+        expectedFingerprintProvider = { hostId, ip ->
+            prefs.findHostProfile(hostId = hostId, ip = ip)?.tofuFingerprint
+        },
+        onHostAuthenticated = { info ->
+            val existing = prefs.findHostProfile(hostId = info.hostId, ip = info.ip)
+            prefs.upsertHostProfile(
+                HostProfile(
+                    id = info.hostId,
+                    name = info.hostName,
+                    targetOs = existing?.targetOs ?: TargetOs.WINDOWS,
+                    btAddress = existing?.btAddress.orEmpty(),
+                    btDescriptorProfile = existing?.btDescriptorProfile ?: prefs.currentSettings().descriptorProfile,
+                    lanIp = info.ip,
+                    tailscaleIp = info.tailscaleIp ?: existing?.tailscaleIp.orEmpty(),
+                    port = info.port,
+                    wolMac = existing?.wolMac ?: prefs.currentSettings().savedWolMac,
+                    tofuFingerprint = info.fingerprint ?: existing?.tofuFingerprint.orEmpty(),
+                    authToken = info.authToken ?: existing?.authToken.orEmpty(),
+                )
+            )
+            appendLog(
+                "HOST",
+                "Saved profile '${info.hostName}' (${info.ip}${if (info.encrypted) ", E2E" else ""}${if (!info.authToken.isNullOrBlank()) ", token saved" else ""})",
+            )
+        },
+        onPassiveHostDiscovered = { host ->
+            mergeDiscoveredHost(host)
+        },
+        onTelemetryReceived = { telemetry ->
+            val app = telemetry.app?.trim().orEmpty()
+            if (app.isNotEmpty()) {
+                _foregroundAppName.value = app
+                val matched = PerAppMacroProfiles.matchForProcess(app)
+                if (_activeAppProfile.value?.id != matched?.id) {
+                    _activeAppProfile.value = matched
+                    if (matched != null) {
+                        appendLog("DECK", "Auto-switched macro profile -> ${matched.label} ($app)")
+                    }
+                }
+            }
+        },
+        onClipboardReceived = { text ->
+            _pcClipboardText.value = text
+        },
+        log = { appendLog("WIFI", it) },
+    )
+
+    val usb: UsbAdbTransport = UsbAdbTransport(
+        portProvider = { prefs.currentSettings().usbPort },
+        onTelemetryReceived = { telemetry ->
+            val app = telemetry.app?.trim().orEmpty()
+            if (app.isNotEmpty()) {
+                _foregroundAppName.value = app
+                val matched = PerAppMacroProfiles.matchForProcess(app)
+                if (_activeAppProfile.value?.id != matched?.id) {
+                    _activeAppProfile.value = matched
+                    if (matched != null) {
+                        appendLog("DECK", "Auto-switched macro profile -> ${matched.label} ($app)")
+                    }
+                }
+            }
+        },
+        onClipboardReceived = { text ->
+            _pcClipboardText.value = text
+        },
+        log = { appendLog("USB", it) },
+    )
+
+    val pendingApproval: StateFlow<PendingPairApproval?> = wifi.pendingApproval
+
+    val batteryMonitor: BatteryMonitor = BatteryMonitor(appContext)
+    val batteryLevel: StateFlow<Int> = batteryMonitor.level
+
+    private val _activeMode = MutableStateFlow(TransportMode.BLUETOOTH_HID)
+    val activeMode: StateFlow<TransportMode> = _activeMode.asStateFlow()
+
+    override val mode: TransportMode
+        get() = _activeMode.value
+
+    private val _status = MutableStateFlow(bluetooth.status.value)
+    override val status: StateFlow<TransportStatus> = _status.asStateFlow()
+
+    init {
+        batteryMonitor.start()
+        bluetooth.setLogCallback { appendLog("BT", it) }
+        // Start zero-Tailscale nearby PC discovery immediately so PCs appear in 1 tap.
+        wifi.startPassiveDiscovery(prefs.currentSettings().wifiPort)
+        appendLog("HUB", "ConnectionHub initialized (BT HID default + passive LAN discovery)")
+
+        // Forward status updates from whichever transport is currently active.
+        scope.launch { bluetooth.status.collect { if (_activeMode.value == TransportMode.BLUETOOTH_HID) onStatusUpdate(it) } }
+        scope.launch { wifi.status.collect { if (_activeMode.value == TransportMode.WIFI_UDP) onStatusUpdate(it) } }
+        scope.launch { usb.status.collect { if (_activeMode.value == TransportMode.USB_ADB) onStatusUpdate(it) } }
+
+        // Forward battery updates to the active transport whenever the level changes.
+        scope.launch {
+            batteryMonitor.level.collect { lvl ->
+                if (_status.value.state == LinkState.CONNECTED) {
+                    activeTransport().sendBattery(lvl)
+                }
+            }
+        }
+    }
+
+    private fun mergeDiscoveredHost(host: DiscoveredHost) {
+        var isNew = false
+        _discoveredHosts.update { existing ->
+            val current = existing.toMutableList()
+            val idx = current.indexOfFirst {
+                (host.hostId != null && it.hostId == host.hostId) ||
+                    (it.ip == host.ip && it.port == host.port)
+            }
+            if (idx >= 0) {
+                current[idx] = host
+            } else {
+                current.add(0, host)
+                isNew = true
+            }
+            current
+        }
+        if (isNew) {
+            appendLog("WIFI", "Discovered nearby PC: ${host.name} (${host.ip}:${host.port})")
+        }
+    }
+
+    private fun onStatusUpdate(next: TransportStatus) {
+        val wasConnected = _status.value.state == LinkState.CONNECTED
+        _status.value = next
+        if (!wasConnected && next.state == LinkState.CONNECTED) {
+            activeTransport().sendBattery(batteryMonitor.level.value)
+        }
+    }
+
+    private fun activeTransport(): FlipPadTransport = when (_activeMode.value) {
+        TransportMode.BLUETOOTH_HID -> bluetooth
+        TransportMode.WIFI_UDP -> wifi
+        TransportMode.USB_ADB -> usb
+    }
+
+    fun switchMode(newMode: TransportMode) {
+        val prevMode = _activeMode.value
+        if (prevMode == newMode) return
+        // Cleanly disconnect outgoing network transport so stale sessions never linger
+        when (prevMode) {
+            TransportMode.WIFI_UDP -> wifi.disconnect()
+            TransportMode.USB_ADB -> usb.disconnect()
+            TransportMode.BLUETOOTH_HID -> Unit
+        }
+        _activeMode.value = newMode
+        _status.value = when (newMode) {
+            TransportMode.BLUETOOTH_HID -> bluetooth.status.value
+            TransportMode.WIFI_UDP -> wifi.status.value
+            TransportMode.USB_ADB -> usb.status.value
+        }
+        if (newMode == TransportMode.WIFI_UDP) {
+            wifi.startPassiveDiscovery(prefs.currentSettings().wifiPort)
+        } else {
+            wifi.stopPassiveDiscovery()
+        }
+        appendLog("HUB", "Switched transport -> $newMode")
+    }
+
+    fun scanLan() {
+        if (_isScanning.value) return
+        _isScanning.value = true
+        scope.launch {
+            try {
+                val hosts = wifi.scanLan(port = prefs.currentSettings().wifiPort)
+                for (h in hosts) mergeDiscoveredHost(h)
+            } finally {
+                _isScanning.value = false
+            }
+        }
+    }
+
+    fun connectHost(host: DiscoveredHost) {
+        prefs.updateSettings { cur ->
+            cur.copy(
+                savedWifiHost = host.ip,
+                savedTailscaleIp = host.tailscaleIp ?: cur.savedTailscaleIp,
+                wifiPort = host.port,
+            )
+        }
+        // Preserve existing pinned TOFU fingerprint and authToken so spoofed LAN announcements cannot poison trust.
+        if (!host.fingerprint.isNullOrBlank()) {
+            val existing = prefs.findHostProfile(hostId = host.hostId, ip = host.ip)
+            val id = existing?.id ?: host.hostId?.takeIf { it.isNotBlank() } ?: host.ip
+            val pinnedFp = existing?.tofuFingerprint?.takeIf { it.isNotBlank() } ?: host.fingerprint
+            prefs.upsertHostProfile(
+                HostProfile(
+                    id = id,
+                    name = host.name,
+                    lanIp = host.ip,
+                    tailscaleIp = host.tailscaleIp ?: existing?.tailscaleIp.orEmpty(),
+                    port = host.port,
+                    wolMac = existing?.wolMac.orEmpty(),
+                    tofuFingerprint = pinnedFp,
+                    authToken = existing?.authToken.orEmpty(),
+                )
+            )
+        }
+        switchMode(TransportMode.WIFI_UDP)
+        wifi.connect("${host.ip}:${host.port}")
+    }
+
+    fun connectProfile(profile: HostProfile) {
+        val targetIp = profile.lanIp.ifBlank { profile.tailscaleIp }
+        if (targetIp.isBlank()) return
+        prefs.updateSettings { cur ->
+            cur.copy(
+                savedWifiHost = profile.lanIp.ifBlank { cur.savedWifiHost },
+                savedTailscaleIp = profile.tailscaleIp.ifBlank { cur.savedTailscaleIp },
+                wifiPort = profile.port,
+                savedWolMac = profile.wolMac.ifBlank { cur.savedWolMac },
+                targetOs = profile.targetOs,
+            )
+        }
+        switchMode(TransportMode.WIFI_UDP)
+        wifi.connect("$targetIp:${profile.port}")
+    }
+
+    override fun connect(target: String?) {
+        activeTransport().connect(target)
+    }
+
+    override fun disconnect() {
+        activeTransport().disconnect()
+    }
+
+    override fun sendMouse(state: MouseState) {
+        activeTransport().sendMouse(state)
+    }
+
+    override fun sendKeyboard(payload: KeyEventPayload) {
+        activeTransport().sendKeyboard(payload)
+    }
+
+    override fun sendConsumer(control: ConsumerControl?) {
+        activeTransport().sendConsumer(control)
+    }
+
+    override fun sendGamepad(state: GamepadState) {
+        activeTransport().sendGamepad(state)
+    }
+
+    override fun sendBattery(percent: Int) {
+        activeTransport().sendBattery(percent)
+    }
+
+    fun requestPcClipboard() {
+        when (_activeMode.value) {
+            TransportMode.WIFI_UDP -> wifi.requestPcClipboard()
+            TransportMode.USB_ADB -> usb.requestPcClipboard()
+            TransportMode.BLUETOOTH_HID -> Unit
+        }
+    }
+
+    fun pushPcClipboard(text: String) {
+        if (text.isEmpty()) return
+        when (_activeMode.value) {
+            TransportMode.WIFI_UDP -> wifi.pushPcClipboard(text)
+            TransportMode.USB_ADB -> usb.pushPcClipboard(text)
+            TransportMode.BLUETOOTH_HID -> Unit
+        }
+    }
+
+    override suspend fun sendText(text: String) {
+        activeTransport().sendText(text)
+    }
+
+    override suspend fun sendMacro(steps: List<MacroStep>, chordIntervalMs: Long) {
+        val interval = if (chordIntervalMs == ChordScheduler.DEFAULT_INTERVAL_MS) {
+            prefs.currentSettings().chordIntervalMs
+        } else {
+            chordIntervalMs
+        }
+        executeMacroSteps(activeTransport(), steps, interval)
+    }
+
+    /**
+     * Sends a Deck system command across whichever transport is active.
+     * On Wi-Fi/USB, the 11 commands in [DeckCommandFallback.NATIVE_SYSTEM_COMMANDS] are sent
+     * as native `{"t":"system","cmd":"..."}` frames; all other commands (such as `prev`,
+     * `play_pause`, `next`, `close_tab`, `new_tab`) route through [DeckCommandFallback.resolve]
+     * as ConsumerControl or OS-aware keyboard chords/macros. On Bluetooth HID, every command
+     * routes through [DeckCommandFallback.resolve].
+     */
+    fun sendSystemCommand(cmd: String) {
+        val normalized = DeckCommandFallback.normalize(cmd)
+        val mode = _activeMode.value
+        if (mode != TransportMode.BLUETOOTH_HID && DeckCommandFallback.isNativeSystemCommand(normalized)) {
+            when (mode) {
+                TransportMode.WIFI_UDP -> wifi.sendSystemCommand(normalized)
+                TransportMode.USB_ADB -> usb.sendSystemCommand(normalized)
+                TransportMode.BLUETOOTH_HID -> Unit
+            }
+            return
+        }
+
+        val transport = activeTransport()
+        val settings = prefs.currentSettings()
+        val fallback = DeckCommandFallback.resolve(normalized, settings.targetOs)
+        if (fallback == null) {
+            appendLog("DECK", "No fallback mapping for command: $cmd")
+            return
+        }
+        scope.launch {
+            val interval = ChordScheduler.clampInterval(settings.chordIntervalMs)
+            when (fallback) {
+                is DeckCommandFallback.Action.Consumer -> {
+                    transport.sendConsumer(fallback.control)
+                    try {
+                        delay(interval.coerceAtLeast(18L))
+                    } finally {
+                        transport.sendConsumer(null)
+                    }
+                }
+                is DeckCommandFallback.Action.Chord -> {
+                    ChordScheduler.sendChord(
+                        fallback.modifiers,
+                        fallback.usages,
+                        interval,
+                    ) { mod, keys ->
+                        transport.sendKeyboard(KeyEventPayload(mod, keys))
+                    }
+                }
+                is DeckCommandFallback.Action.Steps -> {
+                    executeMacroSteps(transport, fallback.steps, interval)
+                }
+            }
+        }
+    }
+
+    fun appendLog(tag: String, message: String) {
+        synchronized(logLock) {
+            val stamp = timeFormat.format(Date())
+            val entry = "$stamp [$tag] $message"
+            if (logBuffer.size >= MAX_LOG_LINES) {
+                logBuffer.removeFirst()
+            }
+            logBuffer.addLast(entry)
+            _diagnosticsLog.value = logBuffer.toList()
+        }
+    }
+
+    fun clearDiagnostics() {
+        synchronized(logLock) {
+            logBuffer.clear()
+            _diagnosticsLog.value = emptyList()
+        }
+    }
+
+    fun release() {
+        batteryMonitor.stop()
+        wifi.release()
+        usb.release()
+        scope.cancel()
+    }
+
+    companion object {
+        const val MAX_LOG_LINES: Int = 200
+    }
+}

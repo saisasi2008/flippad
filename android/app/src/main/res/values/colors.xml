@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_obsidian">#FF0B0B0D</color>
+    <color name="surface_charcoal">#FF141418</color>
+    <color name="flipper_orange">#FFFF8C00</color>
+    <color name="flipper_amber">#FFFFB347</color>
+    <color name="flipper_dim">#FF7A4400</color>
+    <color name="text_primary">#FFF5F2EB</color>
+</resources>

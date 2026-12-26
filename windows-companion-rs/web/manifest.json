@@ -1,0 +1,19 @@
+{
+  "name": "FlipPad Web Controller",
+  "short_name": "FlipPad",
+  "description": "Zero-install low-latency touchpad, gamepad, keyboard, and action deck for Windows PC.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0B0B0D",
+  "theme_color": "#0B0B0D",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

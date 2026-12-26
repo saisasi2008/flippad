@@ -1,0 +1,1 @@
+Open-source Bluetooth HID, Wi-Fi & USB trackpad, keyboard, gamepad & macro deck

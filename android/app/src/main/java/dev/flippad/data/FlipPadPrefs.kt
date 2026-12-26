@@ -1,0 +1,588 @@
+package dev.flippad.data
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import dev.flippad.audio.SwitchSoundProfile
+import dev.flippad.domain.ChordScheduler
+import dev.flippad.domain.DefaultMacroPresets
+import dev.flippad.domain.HidDescriptorProfile
+import dev.flippad.domain.MacroPreset
+import dev.flippad.domain.TargetOs
+import dev.flippad.transport.DiscoveredHost
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.KeyStore
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+enum class GamepadGlyphStyle(val label: String) {
+    XBOX("Xbox"),
+    PLAYSTATION("PlayStation"),
+    SWITCH("Switch"),
+}
+
+enum class GamepadLayoutPreset(val label: String) {
+    STANDARD("Standard"),
+    STEAM("Steam"),
+    RACING("Racing"),
+    FPS("FPS"),
+    MINIMAL("Minimal"),
+    CUSTOM("Custom"),
+}
+
+data class FlipPadSettings(
+    val targetOs: TargetOs = TargetOs.WINDOWS,
+    val descriptorProfile: HidDescriptorProfile = HidDescriptorProfile.COMBO_ALL,
+    val pointerSensitivity: Float = 1.4f,
+    val scrollSensitivity: Float = 1.0f,
+    val gyroEnabled: Boolean = false,
+    val gyroSensitivity: Float = 1.2f,
+    val gyroDeadzone: Float = 0.04f,
+    val chordIntervalMs: Long = ChordScheduler.DEFAULT_INTERVAL_MS,
+    val hapticsEnabled: Boolean = true,
+    val soundProfile: SwitchSoundProfile = SwitchSoundProfile.TACTILE_BROWN,
+    val gamepadGlyphStyle: GamepadGlyphStyle = GamepadGlyphStyle.XBOX,
+    val gamepadLayoutPreset: GamepadLayoutPreset = GamepadLayoutPreset.STEAM,
+    val keepScreenOn: Boolean = true,
+    val oledDimMode: Boolean = false,
+    val savedWifiHost: String = "",
+    val savedTailscaleIp: String = "",
+    val savedPin: String = "",
+    val savedWolMac: String = "",
+    val wifiPort: Int = DiscoveredHost.DEFAULT_WIRE_PORT,
+    val usbPort: Int = DiscoveredHost.DEFAULT_WIRE_PORT,
+    val imeQuickBarKeys: List<String> = DEFAULT_IME_QUICK_BAR_KEYS,
+) {
+    companion object {
+        val DEFAULT_IME_QUICK_BAR_KEYS: List<String> = listOf(
+            "Esc", "Tab", "Ctrl", "Alt", "Win",
+            "Left", "Down", "Up", "Right",
+            "Ctrl+C", "Ctrl+V", "Ctrl+Z", "Alt+Tab", "Win+D",
+            "F1", "F2", "F3", "F4", "F5", "F6",
+            "F7", "F8", "F9", "F10", "F11", "F12",
+        )
+    }
+}
+
+/**
+ * SharedPreferences-backed JSON store for [FlipPadSettings] and custom [MacroPreset]s.
+ * Every read falls back safely to defaults on missing keys, schema additions, or corrupted JSON.
+ */
+class FlipPadPrefs(context: Context) {
+
+    private val prefsLock = Any()
+    private val prefs = context.applicationContext
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val _settings = MutableStateFlow(loadSettings())
+    val settings: StateFlow<FlipPadSettings> = _settings.asStateFlow()
+
+    private val _macros = MutableStateFlow(loadMacros())
+    val macros: StateFlow<List<MacroPreset>> = _macros.asStateFlow()
+
+    private val _customLayouts = MutableStateFlow(loadCustomLayouts())
+    val customLayouts: StateFlow<List<GamepadLayoutConfig>> = _customLayouts.asStateFlow()
+
+    private val _activeLayouts = MutableStateFlow(loadActiveLayouts())
+    val activeLayouts: StateFlow<Map<String, GamepadLayoutConfig>> = _activeLayouts.asStateFlow()
+
+    private val _hostProfiles = MutableStateFlow(loadHostProfiles())
+    val hostProfiles: StateFlow<List<HostProfile>> = _hostProfiles.asStateFlow()
+
+    val deviceId: String by lazy {
+        prefs.getString(KEY_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
+            ?: "android-${java.util.UUID.randomUUID().toString().replace("-", "").take(16)}".also {
+                prefs.edit().putString(KEY_DEVICE_ID, it).apply()
+            }
+    }
+
+    fun currentSettings(): FlipPadSettings = _settings.value
+
+    fun saveSettings(newSettings: FlipPadSettings) = synchronized(prefsLock) {
+        val sanitized = sanitize(newSettings)
+        prefs.edit().putString(KEY_SETTINGS, encodeSettings(sanitized).toString()).apply()
+        _settings.value = sanitized
+    }
+
+    fun updateSettings(transform: (FlipPadSettings) -> FlipPadSettings) = synchronized(prefsLock) {
+        saveSettings(transform(_settings.value))
+    }
+
+    fun currentMacros(): List<MacroPreset> = _macros.value
+
+    fun saveMacros(list: List<MacroPreset>) = synchronized(prefsLock) {
+        prefs.edit().putString(KEY_MACROS, encodeMacros(list).toString()).apply()
+        _macros.value = list
+    }
+
+    fun upsertMacro(preset: MacroPreset) = synchronized(prefsLock) {
+        val current = _macros.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == preset.id }
+        if (idx >= 0) {
+            current[idx] = preset
+        } else {
+            current.add(preset)
+        }
+        saveMacros(current)
+    }
+
+    fun deleteMacro(id: String) = synchronized(prefsLock) {
+        saveMacros(_macros.value.filterNot { it.id == id })
+    }
+
+    fun resetMacrosToDefault() = synchronized(prefsLock) {
+        saveMacros(emptyList())
+    }
+
+    /**
+     * Returns built-in presets merged with user custom macros.
+     */
+    fun allMacros(): List<MacroPreset> = DefaultMacroPresets + _macros.value
+
+    fun getActiveLayout(preset: GamepadLayoutPreset, landscape: Boolean): GamepadLayoutConfig {
+        val key = layoutKey(preset, landscape)
+        val fallback = GamepadLayoutPresets.defaultFor(preset, landscape)
+        val saved = _activeLayouts.value[key] ?: return fallback
+        return saved.withMissingControls(fallback)
+    }
+
+    fun saveActiveLayout(preset: GamepadLayoutPreset, config: GamepadLayoutConfig) = synchronized(prefsLock) {
+        val key = layoutKey(preset, config.isLandscape)
+        val clean = config.sanitized()
+        val updated = _activeLayouts.value.toMutableMap()
+        updated[key] = clean
+        prefs.edit().putString(KEY_ACTIVE_LAYOUTS, encodeLayoutMap(updated).toString()).apply()
+        _activeLayouts.value = updated
+    }
+
+    fun resetLayout(preset: GamepadLayoutPreset, landscape: Boolean): GamepadLayoutConfig = synchronized(prefsLock) {
+        val key = layoutKey(preset, landscape)
+        val updated = _activeLayouts.value.toMutableMap()
+        updated.remove(key)
+        prefs.edit().putString(KEY_ACTIVE_LAYOUTS, encodeLayoutMap(updated).toString()).apply()
+        _activeLayouts.value = updated
+        GamepadLayoutPresets.defaultFor(preset, landscape)
+    }
+
+    fun getCustomLayouts(): List<GamepadLayoutConfig> = _customLayouts.value
+
+    fun saveCustomLayout(config: GamepadLayoutConfig) = synchronized(prefsLock) {
+        val clean = config.sanitized()
+        val current = _customLayouts.value.toMutableList()
+        val idx = current.indexOfFirst { it.id == clean.id }
+        if (idx >= 0) {
+            current[idx] = clean
+        } else {
+            current.add(clean)
+        }
+        prefs.edit().putString(KEY_CUSTOM_LAYOUTS, encodeLayoutList(current).toString()).apply()
+        _customLayouts.value = current
+    }
+
+    fun deleteCustomLayout(id: String) = synchronized(prefsLock) {
+        val filtered = _customLayouts.value.filterNot { it.id == id }
+        prefs.edit().putString(KEY_CUSTOM_LAYOUTS, encodeLayoutList(filtered).toString()).apply()
+        _customLayouts.value = filtered
+    }
+
+    fun currentHostProfiles(): List<HostProfile> = _hostProfiles.value
+
+    fun upsertHostProfile(profile: HostProfile, allowFingerprintOverride: Boolean = false) = synchronized(prefsLock) {
+        if (profile.id.isBlank()) return@synchronized
+        val current = _hostProfiles.value.toMutableList()
+        val idx = current.indexOfFirst { existing ->
+            existing.id == profile.id ||
+                (profile.lanIp.isNotBlank() && existing.lanIp == profile.lanIp) ||
+                (profile.tailscaleIp.isNotBlank() && existing.tailscaleIp == profile.tailscaleIp)
+        }
+        if (idx >= 0) {
+            val prev = current[idx]
+            val fpChanged = profile.tofuFingerprint.isNotBlank() &&
+                prev.tofuFingerprint.isNotBlank() &&
+                !profile.tofuFingerprint.equals(prev.tofuFingerprint, ignoreCase = true)
+            // Never silently overwrite an existing pinned TOFU fingerprint or wipe its authToken
+            val resolvedFp = when {
+                prev.tofuFingerprint.isBlank() -> profile.tofuFingerprint
+                allowFingerprintOverride && profile.tofuFingerprint.isNotBlank() -> profile.tofuFingerprint
+                else -> prev.tofuFingerprint
+            }
+            val resolvedToken = when {
+                fpChanged && allowFingerprintOverride -> profile.authToken
+                fpChanged -> prev.authToken
+                else -> profile.authToken.ifBlank { prev.authToken }
+            }
+            current[idx] = prev.copy(
+                id = prev.id.ifBlank { profile.id },
+                name = profile.name.ifBlank { prev.name },
+                targetOs = profile.targetOs,
+                btAddress = profile.btAddress.ifBlank { prev.btAddress },
+                btDescriptorProfile = profile.btDescriptorProfile,
+                lanIp = profile.lanIp.ifBlank { prev.lanIp },
+                tailscaleIp = profile.tailscaleIp.ifBlank { prev.tailscaleIp },
+                port = profile.port.coerceIn(1, 65535),
+                wolMac = profile.wolMac.ifBlank { prev.wolMac },
+                tofuFingerprint = resolvedFp,
+                authToken = resolvedToken,
+            )
+        } else {
+            current.add(0, profile)
+        }
+        val encryptedForDisk = current.map { it.copy(authToken = KeystoreSecretBox.encrypt(it.authToken)) }
+        prefs.edit().putString(KEY_HOST_PROFILES, HostProfile.encodeList(encryptedForDisk)).apply()
+        _hostProfiles.value = current
+    }
+
+    fun deleteHostProfile(id: String) = synchronized(prefsLock) {
+        val filtered = _hostProfiles.value.filterNot { it.id == id }
+        val encryptedForDisk = filtered.map { it.copy(authToken = KeystoreSecretBox.encrypt(it.authToken)) }
+        prefs.edit().putString(KEY_HOST_PROFILES, HostProfile.encodeList(encryptedForDisk)).apply()
+        _hostProfiles.value = filtered
+    }
+
+    fun findHostProfile(hostId: String? = null, ip: String? = null): HostProfile? {
+        val profiles = _hostProfiles.value
+        if (!hostId.isNullOrBlank()) {
+            profiles.firstOrNull { it.id.equals(hostId, ignoreCase = true) }?.let { return it }
+        }
+        val cleanIp = ip?.trim().orEmpty()
+        if (cleanIp.isNotEmpty()) {
+            profiles.firstOrNull { it.lanIp == cleanIp || it.tailscaleIp == cleanIp }?.let { return it }
+        }
+        return null
+    }
+
+    fun exportAllJson(): String {
+        val root = JSONObject()
+        root.put("schema", EXPORT_SCHEMA_VERSION)
+        root.put("app", "FlipPad")
+        // Redact live credentials (PIN & per-host authTokens) from exported backups
+        val safeSettings = _settings.value.copy(savedPin = "")
+        val safeProfiles = _hostProfiles.value.map { it.copy(authToken = "") }
+        root.put("settings", encodeSettings(safeSettings))
+        root.put("macros", encodeMacros(_macros.value))
+        root.put("activeLayouts", encodeLayoutMap(_activeLayouts.value))
+        root.put("customLayouts", encodeLayoutList(_customLayouts.value))
+        root.put("hostProfiles", JSONArray(HostProfile.encodeList(safeProfiles)))
+        return root.toString(2)
+    }
+
+    fun importAllJson(raw: String): Result<Unit> = runCatching {
+        synchronized(prefsLock) {
+            val root = JSONObject(raw)
+            if (root.has("settings") && !root.isNull("settings")) {
+                val sObj = root.getJSONObject("settings")
+                val imported = decodeSettings(sObj)
+                // Preserve existing savedPin when importing a redacted backup
+                val merged = imported.copy(savedPin = imported.savedPin.ifBlank { _settings.value.savedPin })
+                saveSettings(merged)
+            }
+            if (root.has("macros") && !root.isNull("macros")) {
+                val mArr = root.getJSONArray("macros")
+                saveMacros(decodeMacros(mArr))
+            }
+            if (root.has("activeLayouts") && !root.isNull("activeLayouts")) {
+                val decoded = decodeLayoutMap(root.getJSONObject("activeLayouts"))
+                prefs.edit().putString(KEY_ACTIVE_LAYOUTS, encodeLayoutMap(decoded).toString()).apply()
+                _activeLayouts.value = decoded
+            }
+            if (root.has("customLayouts") && !root.isNull("customLayouts")) {
+                val decoded = decodeLayoutList(root.getJSONArray("customLayouts"))
+                prefs.edit().putString(KEY_CUSTOM_LAYOUTS, encodeLayoutList(decoded).toString()).apply()
+                _customLayouts.value = decoded
+            }
+            if (root.has("hostProfiles") && !root.isNull("hostProfiles")) {
+                val existingById = _hostProfiles.value.associateBy { it.id }
+                val decoded = HostProfile.decodeList(root.getJSONArray("hostProfiles").toString()).map { p ->
+                    val prev = existingById[p.id]
+                    if (p.authToken.isBlank() && prev != null) p.copy(authToken = prev.authToken) else p
+                }
+                val encryptedForDisk = decoded.map { it.copy(authToken = KeystoreSecretBox.encrypt(it.authToken)) }
+                prefs.edit().putString(KEY_HOST_PROFILES, HostProfile.encodeList(encryptedForDisk)).apply()
+                _hostProfiles.value = decoded
+            }
+        }
+    }
+
+    private fun loadSettings(): FlipPadSettings {
+        val raw = prefs.getString(KEY_SETTINGS, null) ?: return FlipPadSettings()
+        return try {
+            decodeSettings(JSONObject(raw))
+        } catch (_: Throwable) {
+            FlipPadSettings()
+        }
+    }
+
+    private fun loadMacros(): List<MacroPreset> {
+        val raw = prefs.getString(KEY_MACROS, null) ?: return emptyList()
+        return try {
+            decodeMacros(JSONArray(raw))
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun loadActiveLayouts(): Map<String, GamepadLayoutConfig> {
+        val raw = prefs.getString(KEY_ACTIVE_LAYOUTS, null) ?: return emptyMap()
+        return try {
+            decodeLayoutMap(JSONObject(raw))
+        } catch (_: Throwable) {
+            emptyMap()
+        }
+    }
+
+    private fun loadCustomLayouts(): List<GamepadLayoutConfig> {
+        val raw = prefs.getString(KEY_CUSTOM_LAYOUTS, null) ?: return emptyList()
+        return try {
+            decodeLayoutList(JSONArray(raw))
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun loadHostProfiles(): List<HostProfile> {
+        val raw = prefs.getString(KEY_HOST_PROFILES, null) ?: return emptyList()
+        return HostProfile.decodeList(raw).map { it.copy(authToken = KeystoreSecretBox.decrypt(it.authToken)) }
+    }
+
+    private fun layoutKey(preset: GamepadLayoutPreset, landscape: Boolean): String =
+        "${preset.name}_${if (landscape) "L" else "P"}"
+
+    private fun encodeLayoutMap(map: Map<String, GamepadLayoutConfig>): JSONObject {
+        val obj = JSONObject()
+        for ((k, v) in map) obj.put(k, v.toJson())
+        return obj
+    }
+
+    private fun decodeLayoutMap(obj: JSONObject): Map<String, GamepadLayoutConfig> {
+        val out = LinkedHashMap<String, GamepadLayoutConfig>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val child = obj.optJSONObject(k) ?: continue
+            try {
+                out[k] = GamepadLayoutConfig.fromJson(child)
+            } catch (_: Throwable) {
+                // Skip corrupted entry safely.
+            }
+        }
+        return out
+    }
+
+    private fun encodeLayoutList(list: List<GamepadLayoutConfig>): JSONArray {
+        val arr = JSONArray()
+        for (item in list) arr.put(item.toJson())
+        return arr
+    }
+
+    private fun decodeLayoutList(arr: JSONArray): List<GamepadLayoutConfig> = buildList {
+        for (i in 0 until arr.length()) {
+            val child = arr.optJSONObject(i) ?: continue
+            try {
+                add(GamepadLayoutConfig.fromJson(child))
+            } catch (_: Throwable) {
+                // Skip corrupted entry safely.
+            }
+        }
+    }
+
+    private fun sanitize(s: FlipPadSettings): FlipPadSettings = s.copy(
+        pointerSensitivity = s.pointerSensitivity.takeIf { it.isFinite() }?.coerceIn(0.2f, 5.0f) ?: 1.4f,
+        scrollSensitivity = s.scrollSensitivity.takeIf { it.isFinite() }?.coerceIn(0.2f, 5.0f) ?: 1.0f,
+        gyroSensitivity = s.gyroSensitivity.takeIf { it.isFinite() }?.coerceIn(0.2f, 5.0f) ?: 1.2f,
+        gyroDeadzone = s.gyroDeadzone.takeIf { it.isFinite() }?.coerceIn(0.0f, 0.35f) ?: 0.04f,
+        chordIntervalMs = ChordScheduler.clampInterval(s.chordIntervalMs),
+        wifiPort = s.wifiPort.coerceIn(1, 65535),
+        usbPort = s.usbPort.coerceIn(1, 65535),
+        imeQuickBarKeys = s.imeQuickBarKeys.ifEmpty { FlipPadSettings.DEFAULT_IME_QUICK_BAR_KEYS },
+    )
+
+    private fun encodeSettings(s: FlipPadSettings): JSONObject {
+        val obj = JSONObject()
+        obj.put("targetOs", s.targetOs.name)
+        obj.put("descriptorProfile", s.descriptorProfile.name)
+        obj.put("pointerSensitivity", s.pointerSensitivity.toDouble())
+        obj.put("scrollSensitivity", s.scrollSensitivity.toDouble())
+        obj.put("gyroEnabled", s.gyroEnabled)
+        obj.put("gyroSensitivity", s.gyroSensitivity.toDouble())
+        obj.put("gyroDeadzone", s.gyroDeadzone.toDouble())
+        obj.put("chordIntervalMs", s.chordIntervalMs)
+        obj.put("hapticsEnabled", s.hapticsEnabled)
+        obj.put("soundProfile", s.soundProfile.name)
+        obj.put("gamepadGlyphStyle", s.gamepadGlyphStyle.name)
+        obj.put("gamepadLayoutPreset", s.gamepadLayoutPreset.name)
+        obj.put("keepScreenOn", s.keepScreenOn)
+        obj.put("oledDimMode", s.oledDimMode)
+        obj.put("savedWifiHost", s.savedWifiHost)
+        obj.put("savedTailscaleIp", s.savedTailscaleIp)
+        obj.put("savedPin", KeystoreSecretBox.encrypt(s.savedPin))
+        obj.put("savedWolMac", s.savedWolMac)
+        obj.put("wifiPort", s.wifiPort)
+        obj.put("usbPort", s.usbPort)
+        val keysArr = JSONArray()
+        for (k in s.imeQuickBarKeys) keysArr.put(k)
+        obj.put("imeQuickBarKeys", keysArr)
+        return obj
+    }
+
+    private fun decodeSettings(obj: JSONObject): FlipPadSettings {
+        val defaults = FlipPadSettings()
+        val keysArr = obj.optJSONArray("imeQuickBarKeys")
+        val quickKeys = if (keysArr != null && keysArr.length() > 0) {
+            buildList {
+                for (i in 0 until keysArr.length()) {
+                    val v = keysArr.optString(i, "").trim()
+                    if (v.isNotEmpty()) add(v)
+                }
+            }.ifEmpty { defaults.imeQuickBarKeys }
+        } else {
+            defaults.imeQuickBarKeys
+        }
+
+        return sanitize(
+            FlipPadSettings(
+                targetOs = enumOrDefault(obj.optString("targetOs"), defaults.targetOs),
+                descriptorProfile = enumOrDefault(obj.optString("descriptorProfile"), defaults.descriptorProfile),
+                pointerSensitivity = obj.optDouble("pointerSensitivity", defaults.pointerSensitivity.toDouble()).toFloat(),
+                scrollSensitivity = obj.optDouble("scrollSensitivity", defaults.scrollSensitivity.toDouble()).toFloat(),
+                gyroEnabled = obj.optBoolean("gyroEnabled", defaults.gyroEnabled),
+                gyroSensitivity = obj.optDouble("gyroSensitivity", defaults.gyroSensitivity.toDouble()).toFloat(),
+                gyroDeadzone = obj.optDouble("gyroDeadzone", defaults.gyroDeadzone.toDouble()).toFloat(),
+                chordIntervalMs = obj.optLong("chordIntervalMs", defaults.chordIntervalMs),
+                hapticsEnabled = obj.optBoolean("hapticsEnabled", defaults.hapticsEnabled),
+                soundProfile = enumOrDefault(obj.optString("soundProfile"), defaults.soundProfile),
+                gamepadGlyphStyle = enumOrDefault(obj.optString("gamepadGlyphStyle"), defaults.gamepadGlyphStyle),
+                gamepadLayoutPreset = enumOrDefault(obj.optString("gamepadLayoutPreset"), defaults.gamepadLayoutPreset),
+                keepScreenOn = obj.optBoolean("keepScreenOn", defaults.keepScreenOn),
+                oledDimMode = obj.optBoolean("oledDimMode", defaults.oledDimMode),
+                savedWifiHost = obj.optString("savedWifiHost", defaults.savedWifiHost),
+                savedTailscaleIp = obj.optString("savedTailscaleIp", defaults.savedTailscaleIp),
+                savedPin = KeystoreSecretBox.decrypt(obj.optString("savedPin", defaults.savedPin)),
+                savedWolMac = obj.optString("savedWolMac", defaults.savedWolMac),
+                wifiPort = obj.optInt("wifiPort", defaults.wifiPort),
+                usbPort = obj.optInt("usbPort", defaults.usbPort),
+                imeQuickBarKeys = quickKeys,
+            )
+        )
+    }
+
+    private fun encodeMacros(list: List<MacroPreset>): JSONArray {
+        val arr = JSONArray()
+        for (m in list) {
+            val obj = JSONObject()
+            obj.put("id", m.id)
+            obj.put("name", m.name)
+            obj.put("sequence", m.sequence)
+            obj.put("category", m.category)
+            obj.put("isBuiltIn", m.isBuiltIn)
+            obj.put("icon", m.icon)
+            arr.put(obj)
+        }
+        return arr
+    }
+
+    private fun decodeMacros(arr: JSONArray): List<MacroPreset> = buildList {
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("id", "").trim()
+            val name = obj.optString("name", "").trim()
+            val seq = obj.optString("sequence", "")
+            if (id.isEmpty() || name.isEmpty()) continue
+            add(
+                MacroPreset(
+                    id = id,
+                    name = name,
+                    sequence = seq,
+                    category = obj.optString("category", "Custom").ifBlank { "Custom" },
+                    isBuiltIn = obj.optBoolean("isBuiltIn", false),
+                    icon = obj.optString("icon", "bolt").ifBlank { "bolt" },
+                )
+            )
+        }
+    }
+
+    private inline fun <reified T : Enum<T>> enumOrDefault(raw: String?, fallback: T): T {
+        if (raw.isNullOrBlank()) return fallback
+        return try {
+            enumValueOf<T>(raw)
+        } catch (_: IllegalArgumentException) {
+            fallback
+        }
+    }
+
+    companion object {
+        private const val PREFS_NAME = "flippad_prefs"
+        private const val KEY_SETTINGS = "settings_json"
+        private const val KEY_MACROS = "custom_macros_json"
+        private const val KEY_ACTIVE_LAYOUTS = "active_layouts_json"
+        private const val KEY_CUSTOM_LAYOUTS = "custom_layouts_json"
+        private const val KEY_HOST_PROFILES = "host_profiles_json"
+        private const val KEY_DEVICE_ID = "device_id"
+        private const val EXPORT_SCHEMA_VERSION = 2
+    }
+}
+
+/**
+ * Hardware-backed AndroidKeyStore AES-256-GCM wrapper for sensitive preferences (PIN & authTokens).
+ * Falls back cleanly on JVM unit tests where AndroidKeyStore is unavailable and migrates legacy
+ * plaintext entries transparently on next write.
+ */
+private object KeystoreSecretBox {
+    private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+    private const val KEY_ALIAS = "flippad_prefs_aes_v1"
+    private const val PREFIX = "encv1:"
+    private const val IV_LEN = 12
+    private const val TAG_BITS = 128
+
+    @Synchronized
+    private fun getOrCreateKey(): SecretKey? = runCatching {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return@runCatching it }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        val spec = KeyGenParameterSpec.Builder(
+            KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        gen.init(spec)
+        gen.generateKey()
+    }.getOrNull()
+
+    fun encrypt(plain: String): String {
+        if (plain.isEmpty() || plain.startsWith(PREFIX)) return plain
+        val key = getOrCreateKey() ?: return plain
+        return runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+            val combined = ByteArray(iv.size + ct.size)
+            iv.copyInto(combined, 0)
+            ct.copyInto(combined, iv.size)
+            PREFIX + Base64.getEncoder().encodeToString(combined)
+        }.getOrDefault(plain)
+    }
+
+    fun decrypt(stored: String): String {
+        if (stored.isEmpty() || !stored.startsWith(PREFIX)) return stored
+        val key = getOrCreateKey() ?: return ""
+        return runCatching {
+            val raw = Base64.getDecoder().decode(stored.removePrefix(PREFIX))
+            if (raw.size <= IV_LEN) return ""
+            val iv = raw.copyOfRange(0, IV_LEN)
+            val ct = raw.copyOfRange(IV_LEN, raw.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        }.getOrDefault("")
+    }
+}

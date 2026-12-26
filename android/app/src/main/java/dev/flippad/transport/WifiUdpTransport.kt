@@ -1,0 +1,1076 @@
+package dev.flippad.transport
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import dev.flippad.domain.ConsumerControl
+import dev.flippad.domain.FlipPadTransport
+import dev.flippad.domain.GamepadState
+import dev.flippad.domain.KeyEventPayload
+import dev.flippad.domain.LinkState
+import dev.flippad.domain.MacroStep
+import dev.flippad.domain.MouseState
+import dev.flippad.domain.TransportMode
+import dev.flippad.domain.TransportStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.SocketTimeoutException
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+data class AuthenticatedHostInfo(
+    val hostId: String,
+    val hostName: String,
+    val ip: String,
+    val port: Int,
+    val tailscaleIp: String?,
+    val fingerprint: String?,
+    val authToken: String?,
+    val encrypted: Boolean,
+)
+
+data class PendingPairApproval(
+    val hostName: String,
+    val verifyCode: String,
+    val timeoutSec: Int = 30,
+)
+
+/**
+ * Low-latency UDP transport for zero-Tailscale Wi-Fi LAN and direct Tailscale (`100.x.y.z`) peers.
+ * Performs P-256 ECDH + AES-256-GCM authenticated handshake with TOFU/QR fingerprint pinning and
+ * persistent authToken support, 2-second RTT heartbeat, passive UDP beacon + NsdManager mDNS
+ * discovery under WifiManager.MulticastLock, and ConnectivityManager.NetworkCallback auto-reconnect.
+ */
+class WifiUdpTransport(
+    private val hostProvider: () -> String,
+    private val pinProvider: () -> String,
+    private val portProvider: () -> Int = { DiscoveredHost.DEFAULT_WIRE_PORT },
+    private val context: Context? = null,
+    private val deviceIdProvider: () -> String = { "flippad-android" },
+    private val authTokenProvider: (hostId: String?, ip: String) -> String? = { _, _ -> null },
+    private val expectedFingerprintProvider: (hostId: String?, ip: String) -> String? = { _, _ -> null },
+    private val onHostAuthenticated: (AuthenticatedHostInfo) -> Unit = {},
+    private val onPassiveHostDiscovered: (DiscoveredHost) -> Unit = {},
+    private val onTelemetryReceived: (WireMessage.Telemetry) -> Unit = {},
+    private val onClipboardReceived: (String) -> Unit = {},
+    private val log: (String) -> Unit = {},
+) : FlipPadTransport {
+
+    constructor(
+        hostProvider: () -> String,
+        pinProvider: () -> String,
+        port: Int,
+        log: (String) -> Unit = {},
+    ) : this(hostProvider = hostProvider, pinProvider = pinProvider, portProvider = { port }, log = log)
+
+    override val mode: TransportMode = TransportMode.WIFI_UDP
+
+    private val _status = MutableStateFlow(
+        TransportStatus(
+            mode = TransportMode.WIFI_UDP,
+            state = LinkState.IDLE,
+            label = "Wi-Fi idle",
+        )
+    )
+    override val status: StateFlow<TransportStatus> = _status.asStateFlow()
+
+    private val _pendingApproval = MutableStateFlow<PendingPairApproval?>(null)
+    val pendingApproval: StateFlow<PendingPairApproval?> = _pendingApproval.asStateFlow()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val sendExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "FlipPad-WifiTx").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var socket: DatagramSocket? = null
+
+    @Volatile
+    private var targetAddress: InetAddress? = null
+
+    @Volatile
+    private var targetHostRaw: String = ""
+
+    @Volatile
+    private var lastRequestedTarget: String? = null
+
+    @Volatile
+    private var targetPort: Int = DiscoveredHost.DEFAULT_WIRE_PORT
+
+    @Volatile
+    private var connectedHostName: String? = null
+
+    @Volatile
+    private var wantConnected: Boolean = false
+
+    @Volatile
+    private var cryptoSession: FlipPadCryptoSession? = null
+    private val lastRekeyMs = AtomicLong(0L)
+
+    private val txLock = Any()
+    private val lastRxMs = AtomicLong(0L)
+    private val pendingPingTs = AtomicLong(0L)
+    private val heartbeatTick = AtomicInteger(0)
+
+    // Lock-free latest-state gamepad conflation + 60Hz active keepalive + 3x release burst
+    private val latestGamepadState = AtomicReference(GamepadState.NEUTRAL)
+    private val gamepadDirty = AtomicBoolean(false)
+    private val gamepadReleaseBurst = AtomicInteger(0)
+    private val gamepadSeq = AtomicLong(0L)
+    private val gamepadWake = Channel<Unit>(Channel.CONFLATED)
+
+    private var rxJob: Job? = null
+    private var heartbeatJob: Job? = null
+    private var connectJob: Job? = null
+    private var gamepadPumpJob: Job? = null
+    private var lowLatencyWifiLock: WifiManager.WifiLock? = null
+
+    // Passive zero-Tailscale LAN discovery state (UDP beacon listener + NsdManager + MulticastLock)
+    private var passiveBeaconJob: Job? = null
+
+    @Volatile
+    private var passiveBeaconSocket: DatagramSocket? = null
+    private var passiveMulticastLock: WifiManager.MulticastLock? = null
+    private var nsdManager: NsdManager? = null
+    private var nsdDiscoveryListener: NsdManager.DiscoveryListener? = null
+
+    // Wi-Fi network change auto-reconnect callback
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    init {
+        registerNetworkCallback()
+    }
+
+    private fun nowMs(): Long = System.nanoTime() / 1_000_000L
+
+    override fun connect(target: String?) {
+        lastRequestedTarget = target
+        val rawHost = (target?.takeIf { it.isNotBlank() } ?: hostProvider()).trim()
+        if (rawHost.isEmpty()) {
+            _status.value = TransportStatus(
+                mode = mode,
+                state = LinkState.ERROR,
+                label = "No host IP",
+                detail = "Enter a PC LAN or Tailscale IP, or scan LAN.",
+            )
+            return
+        }
+
+        val (host, parsedPort) = parseHostPort(rawHost, portProvider())
+        wantConnected = true
+        stopLoopsOnly()
+
+        cryptoSession = runCatching { FlipPadCryptoSession() }.getOrNull()
+        targetHostRaw = host
+
+        _status.value = TransportStatus(
+            mode = mode,
+            state = LinkState.CONNECTING,
+            label = "Connecting $host",
+            detail = "UDP port $parsedPort",
+        )
+        log("Wi-Fi UDP connecting to $host:$parsedPort")
+
+        connectJob = scope.launch {
+            try {
+                val resolved = InetAddress.getByName(host)
+                val sock = DatagramSocket().apply {
+                    soTimeout = SOCKET_TIMEOUT_MS
+                    broadcast = true
+                    runCatching { sendBufferSize = 8192 }
+                    runCatching { trafficClass = 0xB8 } // DSCP EF (WMM AC_VO) low-latency best-effort
+                        .onFailure { runCatching { trafficClass = 0x10 } }
+                }
+                socket = sock
+                targetAddress = resolved
+                targetPort = parsedPort
+                lastRxMs.set(nowMs())
+                pendingPingTs.set(0L)
+                heartbeatTick.set(0)
+                lowLatencyWifiLock = acquireLowLatencyWifiLock()
+
+                startRxLoop(sock)
+                startHeartbeatLoop(host, parsedPort)
+                startGamepadPump(sock, resolved, parsedPort)
+                sendHello()
+            } catch (t: Throwable) {
+                if (!wantConnected) return@launch
+                val msg = t.message ?: t.javaClass.simpleName
+                log("Wi-Fi connect error: $msg")
+                _status.value = TransportStatus(
+                    mode = mode,
+                    state = LinkState.ERROR,
+                    label = "Wi-Fi error",
+                    detail = msg,
+                )
+            }
+        }
+    }
+
+    override fun disconnect() {
+        // Best-effort release-all flush synchronously before tearing down socket so held keys never stick on PC
+        val sock = socket
+        val addr = targetAddress
+        val port = targetPort
+        if (_status.value.state == LinkState.CONNECTED && sock != null && addr != null && !sendExecutor.isShutdown) {
+            runCatching {
+                sendExecutor.submit {
+                    sendPacket(sock, addr, port, WireMessage.Mouse())
+                    sendPacket(sock, addr, port, WireMessage.Key())
+                    sendPacket(sock, addr, port, WireMessage.Gamepad(seq = gamepadSeq.incrementAndGet()))
+                }.get(60L, TimeUnit.MILLISECONDS)
+            }
+        }
+        wantConnected = false
+        _pendingApproval.value = null
+        stopLoopsOnly()
+        cryptoSession = null
+        connectedHostName = null
+        _status.value = TransportStatus(
+            mode = mode,
+            state = LinkState.IDLE,
+            label = "Wi-Fi idle",
+        )
+        log("Wi-Fi UDP disconnected")
+    }
+
+    fun sendSystemCommand(cmd: String) {
+        sendMessageAsync(WireMessage.SystemCmd(cmd))
+    }
+
+    fun requestTelemetry() {
+        sendMessageAsync(WireMessage.Telemetry())
+    }
+
+    fun requestPcClipboard() {
+        sendMessageAsync(WireMessage.ClipGet)
+    }
+
+    fun pushPcClipboard(text: String) {
+        if (text.isNotEmpty()) {
+            sendMessageAsync(WireMessage.ClipSet(text))
+        }
+    }
+
+    override fun sendMouse(state: MouseState) {
+        sendMessageAsync(state.toWireMessage())
+    }
+
+    override fun sendKeyboard(payload: KeyEventPayload) {
+        sendMessageAsync(payload.toWireMessage())
+    }
+
+    override fun sendConsumer(control: ConsumerControl?) {
+        sendMessageAsync(control.toWireMessage())
+    }
+
+    override fun sendGamepad(state: GamepadState) {
+        val prev = latestGamepadState.getAndSet(state)
+        val buttonReleased = (prev.buttons and state.buttons.inv()) != 0
+        val dpadReleased = (prev.dpadX != 0 && state.dpadX == 0) || (prev.dpadY != 0 && state.dpadY == 0)
+        if (state == GamepadState.NEUTRAL || buttonReleased || dpadReleased) {
+            // Send 3 redundant snapshots (0ms, 16ms, 32ms) so a dropped UDP packet never leaves a key stuck
+            gamepadReleaseBurst.set(3)
+        }
+        gamepadDirty.set(true)
+        gamepadWake.trySend(Unit)
+    }
+
+    override fun sendBattery(percent: Int) {
+        sendMessageAsync(WireMessage.Battery(percent.coerceIn(0, 100)))
+    }
+
+    override suspend fun sendText(text: String) {
+        if (text.isEmpty()) return
+        withContext(Dispatchers.IO) {
+            sendMessageBlocking(WireMessage.Text(text))
+        }
+    }
+
+    override suspend fun sendMacro(steps: List<MacroStep>, chordIntervalMs: Long) {
+        executeMacroSteps(this, steps, chordIntervalMs)
+    }
+
+    /**
+     * Starts passive zero-Tailscale nearby discovery:
+     * 1. Acquires a WifiManager.MulticastLock so Android delivers UDP broadcast/multicast packets.
+     * 2. Listens for the Windows companion's 2.5s `announce` UDP beacons on [port].
+     * 3. Registers an NsdManager mDNS listener for `_flippad._udp.` services.
+     */
+    fun startPassiveDiscovery(port: Int = portProvider()) {
+        if (passiveBeaconJob?.isActive == true) return
+        passiveMulticastLock = acquireMulticastLock("FlipPad-PassiveBeacon")
+        startNsdDiscovery()
+
+        passiveBeaconJob = scope.launch {
+            var sock: DatagramSocket? = null
+            try {
+                sock = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    soTimeout = SOCKET_TIMEOUT_MS
+                    bind(InetSocketAddress(port))
+                }
+                passiveBeaconSocket = sock
+                log("Passive LAN beacon listener active on UDP:$port")
+                val buf = ByteArray(4096)
+                while (isActive && !sock.isClosed) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    try {
+                        sock.receive(pkt)
+                        val msg = WireCodec.decodeBytes(pkt.data, pkt.offset, pkt.length)
+                        if (msg is WireMessage.Announce) {
+                            announceToHost(msg, pkt.address.hostAddress)?.let { host ->
+                                onPassiveHostDiscovered(host)
+                            }
+                        }
+                    } catch (_: SocketTimeoutException) {
+                        // Loop cleanly to honor coroutine cancellation.
+                    }
+                }
+            } catch (t: Throwable) {
+                if (isActive) {
+                    log("Passive beacon listener note: ${t.message ?: t.javaClass.simpleName}")
+                }
+            } finally {
+                try {
+                    sock?.close()
+                } catch (_: Throwable) {
+                }
+                if (passiveBeaconSocket === sock) passiveBeaconSocket = null
+            }
+        }
+    }
+
+    fun stopPassiveDiscovery() {
+        passiveBeaconJob?.cancel()
+        passiveBeaconJob = null
+        try {
+            passiveBeaconSocket?.close()
+        } catch (_: Throwable) {
+        }
+        passiveBeaconSocket = null
+        stopNsdDiscovery()
+        releaseMulticastLock(passiveMulticastLock)
+        passiveMulticastLock = null
+    }
+
+    /**
+     * Broadcasts a `discover` datagram on 255.255.255.255 and every active IPv4 subnet broadcast
+     * address under a temporary WifiManager.MulticastLock, collecting `announce` replies for [timeoutMs].
+     */
+    suspend fun scanLan(
+        timeoutMs: Long = 1_500L,
+        port: Int = portProvider(),
+    ): List<DiscoveredHost> = withContext(Dispatchers.IO) {
+        val found = LinkedHashMap<String, DiscoveredHost>()
+        var scanSocket: DatagramSocket? = null
+        val scanLock = acquireMulticastLock("FlipPad-LanScan")
+        try {
+            scanSocket = DatagramSocket().apply {
+                broadcast = true
+                soTimeout = 250
+            }
+            val payload = WireCodec.encodeBytes(WireMessage.Discover)
+            val targets = collectBroadcastAddresses()
+            for (addr in targets) {
+                try {
+                    scanSocket.send(DatagramPacket(payload, payload.size, addr, port))
+                } catch (_: Throwable) {
+                    // Skip unreachable interface broadcasts.
+                }
+            }
+            log("LAN scan sent to ${targets.joinToString { it.hostAddress ?: "?" }}:$port")
+
+            val buf = ByteArray(4096)
+            val deadline = nowMs() + timeoutMs
+            while (nowMs() < deadline) {
+                val pkt = DatagramPacket(buf, buf.size)
+                try {
+                    scanSocket.receive(pkt)
+                    val msg = WireCodec.decodeBytes(pkt.data, pkt.offset, pkt.length)
+                    if (msg is WireMessage.Announce) {
+                        announceToHost(msg, pkt.address.hostAddress)?.let { host ->
+                            found["${host.ip}:${host.port}"] = host
+                        }
+                    }
+                } catch (_: SocketTimeoutException) {
+                    // Continue waiting until deadline.
+                }
+            }
+        } catch (t: Throwable) {
+            log("LAN scan error: ${t.message ?: t.javaClass.simpleName}")
+        } finally {
+            try {
+                scanSocket?.close()
+            } catch (_: Throwable) {
+            }
+            releaseMulticastLock(scanLock)
+        }
+        val list = found.values.toList()
+        log("LAN scan found ${list.size} host(s)")
+        list
+    }
+
+    fun release() {
+        disconnect()
+        stopPassiveDiscovery()
+        unregisterNetworkCallback()
+        sendExecutor.shutdownNow()
+        scope.cancel()
+    }
+
+    private fun announceToHost(msg: WireMessage.Announce, senderIp: String?): DiscoveredHost? {
+        // Prefer real UDP packet source IP over self-reported payload IP to prevent spoofed redirection
+        val ip = senderIp?.takeIf { it.isNotBlank() } ?: msg.ip
+        if (ip.isEmpty()) return null
+        return DiscoveredHost(
+            name = msg.hostName,
+            ip = ip,
+            port = msg.port.coerceIn(1, 65535),
+            os = msg.os,
+            tailscaleIp = msg.tailscaleIp,
+            pinRequired = msg.pinRequired,
+            hostId = msg.hostId,
+            fingerprint = msg.fp,
+            encSupported = msg.encSupported,
+            webPort = msg.webPort,
+        )
+    }
+
+    private fun startRxLoop(sock: DatagramSocket) {
+        rxJob = scope.launch {
+            val buf = ByteArray(8192)
+            while (isActive && wantConnected && socket === sock && !sock.isClosed) {
+                val pkt = DatagramPacket(buf, buf.size)
+                try {
+                    sock.receive(pkt)
+                    val expectedAddr = targetAddress
+                    if (expectedAddr != null && (pkt.address != expectedAddr || pkt.port != targetPort)) {
+                        continue
+                    }
+                    val msg = decodeIncomingDatagram(pkt.data, pkt.offset, pkt.length) ?: continue
+                    lastRxMs.set(nowMs())
+                    handleIncoming(msg)
+                } catch (_: SocketTimeoutException) {
+                    // Expected for prompt cancellation.
+                } catch (t: Throwable) {
+                    if (wantConnected && socket === sock && !sock.isClosed) {
+                        log("Wi-Fi rx error: ${t.message ?: t.javaClass.simpleName}")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun decodeIncomingDatagram(data: ByteArray, offset: Int, length: Int): WireMessage? {
+        if (length <= 0) return null
+        val rawStr = String(data, offset, length, StandardCharsets.UTF_8)
+        val rawObj = try {
+            JSONObject(rawStr)
+        } catch (_: Throwable) {
+            return null
+        }
+        val msgType = rawObj.optString("t")
+        val session = cryptoSession
+        if (msgType == WireMessage.TYPE_ENC) {
+            if (session == null || !session.isEstablished()) {
+                log("Wi-Fi ignored encrypted frame before session ready")
+                return null
+            }
+            return try {
+                val decrypted = session.decryptEnvelope(rawObj)
+                WireCodec.decodeJson(decrypted)
+            } catch (t: Throwable) {
+                log("Wi-Fi decrypt rejected: ${t.message ?: t.javaClass.simpleName}")
+                null
+            }
+        }
+        // Reject plaintext post-handshake frames once encrypted session is established
+        if (session != null && session.isEstablished()) {
+            val allowedPlain = msgType == WireMessage.TYPE_WELCOME ||
+                msgType == WireMessage.TYPE_PAIR_PENDING ||
+                msgType == WireMessage.TYPE_PAIR_REJECTED ||
+                msgType == WireMessage.TYPE_ERROR
+            if (!allowedPlain) {
+                log("Wi-Fi dropped plaintext '$msgType' frame on encrypted session")
+                return null
+            }
+        }
+        return WireCodec.decodeJson(rawObj)
+    }
+
+    private fun startHeartbeatLoop(host: String, port: Int) {
+        heartbeatJob = scope.launch {
+            var retryDelayMs = 1_000L
+            while (isActive && wantConnected) {
+                delay(HEARTBEAT_INTERVAL_MS)
+                if (!wantConnected) break
+
+                val activeApproval = _pendingApproval.value
+                val timeoutLimit = if (activeApproval != null) activeApproval.timeoutSec * 1_000L else STALE_TIMEOUT_MS
+                val sinceRx = nowMs() - lastRxMs.get()
+                if (sinceRx > timeoutLimit) {
+                    if (activeApproval != null) _pendingApproval.value = null
+                    if (_status.value.state != LinkState.CONNECTING) {
+                        log("Wi-Fi heartbeat timeout (${sinceRx}ms) — reconnecting $host:$port")
+                    }
+                    _status.value = TransportStatus(
+                        mode = mode,
+                        state = LinkState.CONNECTING,
+                        label = "Reconnecting $host",
+                        detail = "No reply for ${sinceRx / 1000}s",
+                    )
+                    // Re-key a fresh ECDH session on reconnect handshake
+                    cryptoSession = runCatching { FlipPadCryptoSession() }.getOrNull()
+                    sendHello()
+                    delay(retryDelayMs)
+                    retryDelayMs = (retryDelayMs * 2L).coerceAtMost(4_000L)
+                    continue
+                }
+                if (activeApproval != null) continue
+                retryDelayMs = 1_000L
+                val ts = nowMs()
+                pendingPingTs.set(ts)
+                sendMessageBlocking(WireMessage.Ping(ts))
+
+                // Poll active foreground app telemetry every ~4s while connected for PerAppMacroProfiles.
+                if (_status.value.state == LinkState.CONNECTED && heartbeatTick.incrementAndGet() % 2 == 0) {
+                    sendMessageBlocking(WireMessage.Telemetry())
+                }
+            }
+        }
+    }
+
+    private fun handleIncoming(msg: WireMessage) {
+        when (msg) {
+            is WireMessage.PairPending -> {
+                // Compute verification code locally from host fp + our own pubKey fp rather than blindly trusting server text
+                val localFp = cryptoSession?.fingerprint.orEmpty()
+                val hostFp = msg.fp?.trim().orEmpty()
+                val localCode = if (hostFp.isNotEmpty() && localFp.isNotEmpty()) {
+                    FlipPadCryptoSession.computeVerifyCode(hostFp, localFp)
+                } else {
+                    msg.verifyCode
+                }
+                _pendingApproval.value = PendingPairApproval(
+                    hostName = msg.hostName,
+                    verifyCode = localCode,
+                    timeoutSec = msg.timeoutSec,
+                )
+                _status.value = TransportStatus(
+                    mode = mode,
+                    state = LinkState.CONNECTING,
+                    label = "Approve on ${msg.hostName}",
+                    detail = "Code $localCode • Click Allow on PC",
+                )
+                log("Wi-Fi awaiting PC approval on ${msg.hostName} (code=$localCode)")
+            }
+            is WireMessage.PairRejected -> {
+                _pendingApproval.value = null
+                wantConnected = false
+                val blocked = msg.reason.equals("blocked", ignoreCase = true)
+                _status.value = TransportStatus(
+                    mode = mode,
+                    state = LinkState.ERROR,
+                    label = if (blocked) "Blocked on PC" else "Declined on PC",
+                    detail = if (blocked) "Unblock this phone in FlipPad PC settings." else "Tap Connect to try again.",
+                )
+                log("Wi-Fi pairing rejected: ${msg.reason}")
+                stopLoopsOnly()
+            }
+            is WireMessage.Welcome -> {
+                _pendingApproval.value = null
+                if (!msg.pinOk) {
+                    log("Wi-Fi welcome rejected: invalid PIN/token")
+                    wantConnected = false
+                    _status.value = TransportStatus(
+                        mode = mode,
+                        state = LinkState.ERROR,
+                        label = "Wrong PIN",
+                        detail = "${msg.hostName} rejected the pairing PIN.",
+                    )
+                    stopLoopsOnly()
+                    return
+                }
+
+                // TOFU / QR fingerprint pinning check (fail-closed if host omits fp when pinned)
+                val expectedFp = expectedFingerprintProvider(msg.hostId, targetHostRaw)?.trim().orEmpty()
+                val serverFp = msg.fp?.trim().orEmpty()
+                if (expectedFp.isNotEmpty() && (serverFp.isEmpty() || !expectedFp.equals(serverFp, ignoreCase = true))) {
+                    log("Wi-Fi TOFU fingerprint mismatch! expected=$expectedFp got=${serverFp.ifEmpty { "<missing>" }}")
+                    wantConnected = false
+                    _status.value = TransportStatus(
+                        mode = mode,
+                        state = LinkState.ERROR,
+                        label = "Fingerprint mismatch",
+                        detail = "Expected $expectedFp, host sent ${serverFp.ifEmpty { "none" }}",
+                    )
+                    stopLoopsOnly()
+                    return
+                }
+
+                var encrypted = false
+                if (!msg.pubKey.isNullOrBlank()) {
+                    val session = cryptoSession
+                    if (session != null) {
+                        val fpToCheck = expectedFp.ifEmpty { serverFp }
+                        val sigValid = !msg.idPubKey.isNullOrBlank() &&
+                            !msg.ecdhSig.isNullOrBlank() &&
+                            FlipPadCryptoSession.verifyEcdhTranscript(
+                                identityPubKeySpkiB64 = msg.idPubKey,
+                                expectedFingerprint = fpToCheck,
+                                hostId = msg.hostId.orEmpty(),
+                                clientPubKey = session.publicKeySpkiB64,
+                                serverPubKey = msg.pubKey,
+                                sigB64 = msg.ecdhSig,
+                            )
+                        if (!sigValid) {
+                            log("Wi-Fi ECDH transcript signature missing or INVALID (possible MITM)!")
+                            wantConnected = false
+                            cryptoSession = null
+                            _status.value = TransportStatus(
+                                mode = mode,
+                                state = LinkState.ERROR,
+                                label = "Signature invalid",
+                                detail = "Host ECDH key signature could not be verified.",
+                            )
+                            stopLoopsOnly()
+                            return
+                        }
+                        val ecdhOk = runCatching {
+                            session.establishFromPeerSpkiB64(msg.pubKey)
+                            session.isEstablished()
+                        }.onFailure { err ->
+                            log("Wi-Fi ECDH setup failed: ${err.message ?: err.javaClass.simpleName}")
+                        }.getOrDefault(false)
+                        if (!ecdhOk) {
+                            wantConnected = false
+                            cryptoSession = null
+                            _status.value = TransportStatus(
+                                mode = mode,
+                                state = LinkState.ERROR,
+                                label = "Encryption failed",
+                                detail = "Could not establish P-256 session key.",
+                            )
+                            stopLoopsOnly()
+                            return
+                        }
+                        encrypted = true
+                    }
+                }
+
+                connectedHostName = msg.hostName
+                val detail = buildString {
+                    append(msg.os.uppercase())
+                    if (encrypted) append(" • E2E")
+                    if (!msg.vigem) append(" • KB-gamepad")
+                    if (!msg.tailscaleIp.isNullOrBlank()) append(" • TS ${msg.tailscaleIp}")
+                }
+                _status.value = TransportStatus(
+                    mode = mode,
+                    state = LinkState.CONNECTED,
+                    label = msg.hostName,
+                    rttMs = _status.value.rttMs,
+                    detail = detail,
+                )
+                log("Wi-Fi connected to ${msg.hostName} ($detail)")
+
+                val resolvedIp = targetAddress?.hostAddress ?: targetHostRaw
+                val hostId = msg.hostId?.takeIf { it.isNotBlank() }
+                    ?: serverFp.replace(":", "").lowercase().ifBlank { resolvedIp }
+                onHostAuthenticated(
+                    AuthenticatedHostInfo(
+                        hostId = hostId,
+                        hostName = msg.hostName,
+                        ip = resolvedIp,
+                        port = targetPort,
+                        tailscaleIp = msg.tailscaleIp,
+                        fingerprint = serverFp.ifBlank { null },
+                        authToken = msg.authToken,
+                        encrypted = encrypted,
+                    )
+                )
+
+                // Immediately fetch foreground app telemetry so PerAppMacroProfiles activates fast.
+                sendMessageAsync(WireMessage.Telemetry())
+            }
+            is WireMessage.Pong -> {
+                val rtt = (nowMs() - msg.ts).coerceIn(0L, 9_999L).toInt()
+                val cur = _status.value
+                // Only update RTT when already authenticated (never promote CONNECTING -> CONNECTED on Pong)
+                if (cur.state == LinkState.CONNECTED) {
+                    _status.value = cur.copy(rttMs = rtt)
+                }
+            }
+            is WireMessage.Ping -> {
+                sendMessageAsync(WireMessage.Pong(msg.ts))
+            }
+            is WireMessage.Telemetry -> {
+                onTelemetryReceived(msg)
+            }
+            is WireMessage.Clipboard -> {
+                onClipboardReceived(msg.text)
+            }
+            is WireMessage.Error -> {
+                log("Wi-Fi server error [${msg.code}]: ${msg.msg}")
+                if (msg.code == "ENC_NOT_READY" || msg.code == "ENC_INVALID" || msg.code == "ENC_REQUIRED" || msg.code == "AUTH_REQUIRED") {
+                    val now = nowMs()
+                    val prev = lastRekeyMs.get()
+                    if (now - prev >= 1_500L && lastRekeyMs.compareAndSet(prev, now)) {
+                        cryptoSession = runCatching { FlipPadCryptoSession() }.getOrNull()
+                        sendHello()
+                    }
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun sendHello() {
+        val pin = pinProvider().trim().ifEmpty { null }
+        val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "FlipPad-Android"
+        val session = cryptoSession
+        val savedToken = authTokenProvider(null, targetHostRaw)?.takeIf { it.isNotBlank() }
+        sendMessageAsync(
+            WireMessage.Hello(
+                name = deviceName,
+                proto = WireMessage.PROTOCOL_VERSION,
+                pin = pin,
+                deviceId = deviceIdProvider().takeIf { it.isNotBlank() },
+                authToken = savedToken,
+                pubKey = session?.publicKeySpkiB64,
+                fp = session?.fingerprint,
+            )
+        )
+    }
+
+    private fun sendMessageAsync(msg: WireMessage) {
+        val sock = socket ?: return
+        val addr = targetAddress ?: return
+        val port = targetPort
+        if (sendExecutor.isShutdown) return
+        sendExecutor.execute {
+            sendPacket(sock, addr, port, msg)
+        }
+    }
+
+    private fun sendMessageBlocking(msg: WireMessage) {
+        val sock = socket ?: return
+        val addr = targetAddress ?: return
+        sendPacket(sock, addr, targetPort, msg)
+    }
+
+    private fun sendPacket(sock: DatagramSocket, addr: InetAddress, port: Int, msg: WireMessage) {
+        if (sock.isClosed) return
+        synchronized(txLock) {
+            try {
+                val session = cryptoSession
+                val isHandshake = msg is WireMessage.Hello || msg is WireMessage.Discover
+                val bytes = if (!isHandshake && session != null) {
+                    if (!session.isEstablished()) {
+                        // Never leak plaintext input frames while ECDH rekey is in progress
+                        return
+                    }
+                    val encEnvelope = session.encryptJson(WireCodec.encodeJson(msg))
+                    encEnvelope.toString().toByteArray(StandardCharsets.UTF_8)
+                } else {
+                    WireCodec.encodeBytes(msg)
+                }
+                sock.send(DatagramPacket(bytes, bytes.size, addr, port))
+            } catch (t: Throwable) {
+                if (wantConnected && socket === sock && !sock.isClosed) {
+                    log("Wi-Fi send error (${msg.type}): ${t.message ?: t.javaClass.simpleName}")
+                }
+            }
+        }
+    }
+
+    private fun startGamepadPump(sock: DatagramSocket, addr: InetAddress, port: Int) {
+        gamepadPumpJob?.cancel()
+        gamepadPumpJob = scope.launch {
+            while (isActive && wantConnected && socket === sock && !sock.isClosed) {
+                val cur = latestGamepadState.get()
+                val isActiveState = cur != GamepadState.NEUTRAL
+                val burst = gamepadReleaseBurst.get()
+                if (!gamepadDirty.get() && !isActiveState && burst <= 0) {
+                    // Completely idle: suspend with 0 CPU & 0 idle Wi-Fi packets until next touch
+                    gamepadWake.receive()
+                } else if (!gamepadDirty.get()) {
+                    // Active hold or release burst: pace at 60Hz (16ms) or wake instantly on new input
+                    withTimeoutOrNull(16L) { gamepadWake.receive() }
+                }
+                if (!isActive || !wantConnected || socket !== sock || sock.isClosed) break
+
+                val dirty = gamepadDirty.getAndSet(false)
+                val stateToSend = latestGamepadState.get()
+                val stillActive = stateToSend != GamepadState.NEUTRAL
+                val remBurst = gamepadReleaseBurst.get()
+                if (dirty || stillActive || remBurst > 0) {
+                    if (!stillActive && remBurst > 0) {
+                        gamepadReleaseBurst.decrementAndGet()
+                    }
+                    val seq = gamepadSeq.incrementAndGet()
+                    sendPacket(sock, addr, port, stateToSend.toWireMessage().copy(seq = seq))
+                }
+            }
+        }
+    }
+
+    private fun stopLoopsOnly() {
+        connectJob?.cancel()
+        rxJob?.cancel()
+        heartbeatJob?.cancel()
+        gamepadPumpJob?.cancel()
+        connectJob = null
+        rxJob = null
+        heartbeatJob = null
+        gamepadPumpJob = null
+        latestGamepadState.set(GamepadState.NEUTRAL)
+        gamepadDirty.set(false)
+        gamepadReleaseBurst.set(0)
+        releaseWifiLock(lowLatencyWifiLock)
+        lowLatencyWifiLock = null
+        val old = socket
+        socket = null
+        if (old != null) {
+            try {
+                old.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireLowLatencyWifiLock(): WifiManager.WifiLock? {
+        val ctx = context?.applicationContext ?: return null
+        return runCatching {
+            val wm = ctx.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return null
+            val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wm.createWifiLock(lockMode, "FlipPad-LowLatency").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrNull()
+    }
+
+    private fun releaseWifiLock(lock: WifiManager.WifiLock?) {
+        if (lock == null) return
+        runCatching {
+            if (lock.isHeld) lock.release()
+        }
+    }
+
+    private fun acquireMulticastLock(tag: String): WifiManager.MulticastLock? {
+        val ctx = context?.applicationContext ?: return null
+        return runCatching {
+            val wm = ctx.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return null
+            wm.createMulticastLock(tag).apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrNull()
+    }
+
+    private fun releaseMulticastLock(lock: WifiManager.MulticastLock?) {
+        if (lock == null) return
+        runCatching {
+            if (lock.isHeld) lock.release()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun startNsdDiscovery() {
+        val ctx = context?.applicationContext ?: return
+        if (nsdDiscoveryListener != null) return
+        runCatching {
+            val mgr = ctx.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) {
+                    log("mDNS discovery started ($regType)")
+                }
+
+                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                    if (!serviceInfo.serviceType.contains("flippad", ignoreCase = true)) return
+                    runCatching {
+                        mgr.resolveService(
+                            serviceInfo,
+                            object : NsdManager.ResolveListener {
+                                override fun onResolveFailed(si: NsdServiceInfo, errorCode: Int) = Unit
+                                override fun onServiceResolved(si: NsdServiceInfo) {
+                                    val ip = si.host?.hostAddress ?: return
+                                    val port = si.port.takeIf { it in 1..65535 } ?: DiscoveredHost.DEFAULT_WIRE_PORT
+                                    onPassiveHostDiscovered(
+                                        DiscoveredHost(
+                                            name = si.serviceName.ifBlank { "FlipPad PC" },
+                                            ip = ip,
+                                            port = port,
+                                            os = "windows",
+                                            encSupported = true,
+                                        )
+                                    )
+                                }
+                            }
+                        )
+                    }
+                }
+
+                override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
+                override fun onDiscoveryStopped(serviceType: String) = Unit
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    stopNsdDiscovery()
+                }
+
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
+            }
+            nsdManager = mgr
+            nsdDiscoveryListener = listener
+            mgr.discoverServices(MDNS_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+        }
+    }
+
+    private fun stopNsdDiscovery() {
+        val mgr = nsdManager
+        val listener = nsdDiscoveryListener
+        nsdDiscoveryListener = null
+        if (mgr != null && listener != null) {
+            runCatching { mgr.stopServiceDiscovery(listener) }
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        val ctx = context?.applicationContext ?: return
+        runCatching {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (!wantConnected) return
+                    val curState = _status.value.state
+                    val isStale = nowMs() - lastRxMs.get() > STALE_TIMEOUT_MS
+                    if (curState != LinkState.CONNECTED || isStale) {
+                        log("Wi-Fi network available — auto-reconnecting")
+                        scope.launch {
+                            delay(500L)
+                            if (wantConnected) connect(lastRequestedTarget)
+                        }
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (wantConnected) {
+                        log("Wi-Fi network lost — waiting for reconnect")
+                    }
+                }
+            }
+            connectivityManager = cm
+            networkCallback = cb
+            cm.registerNetworkCallback(req, cb)
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cm = connectivityManager
+        val cb = networkCallback
+        networkCallback = null
+        if (cm != null && cb != null) {
+            runCatching { cm.unregisterNetworkCallback(cb) }
+        }
+    }
+
+    private fun collectBroadcastAddresses(): List<InetAddress> {
+        val addrs = LinkedHashSet<InetAddress>()
+        try {
+            addrs.add(InetAddress.getByName("255.255.255.255"))
+        } catch (_: Throwable) {
+        }
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return addrs.toList()
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                for (ia in iface.interfaceAddresses) {
+                    val ip = ia.address
+                    val bcast = ia.broadcast
+                    if (ip is Inet4Address && bcast != null) {
+                        addrs.add(bcast)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return addrs.toList()
+    }
+
+    private fun parseHostPort(raw: String, defaultPort: Int): Pair<String, Int> {
+        val trimmed = raw.trim()
+        val safeDefault = defaultPort.coerceIn(1, 65535)
+        // Bracketed IPv6 literal: [::1]:37284 or [fe80::1]
+        if (trimmed.startsWith("[")) {
+            val closeIdx = trimmed.indexOf(']')
+            if (closeIdx > 1) {
+                val hostPart = trimmed.substring(1, closeIdx)
+                val rest = trimmed.substring(closeIdx + 1)
+                if (rest.startsWith(":")) {
+                    val maybePort = rest.substring(1).toIntOrNull()
+                    if (maybePort != null && maybePort in 1..65535) {
+                        return hostPart to maybePort
+                    }
+                }
+                return hostPart to safeDefault
+            }
+        }
+        val idx = trimmed.lastIndexOf(':')
+        if (idx > 0 && idx < trimmed.lastIndex && trimmed.indexOf(':') == idx) {
+            val maybePort = trimmed.substring(idx + 1).toIntOrNull()
+            if (maybePort != null && maybePort in 1..65535) {
+                return trimmed.substring(0, idx) to maybePort
+            }
+        }
+        return trimmed to safeDefault
+    }
+
+    companion object {
+        private const val SOCKET_TIMEOUT_MS = 500
+        private const val HEARTBEAT_INTERVAL_MS = 2_000L
+        private const val STALE_TIMEOUT_MS = 8_000L
+        private const val MDNS_SERVICE_TYPE = "_flippad._udp."
+    }
+}

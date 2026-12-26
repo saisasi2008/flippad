@@ -1,0 +1,1156 @@
+package dev.flippad.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.Cable
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.flippad.audio.SwitchSoundProfile
+import dev.flippad.bluetooth.HidDiagnostics
+import dev.flippad.data.FlipPadSettings
+import dev.flippad.data.HostProfile
+import dev.flippad.domain.BondedHost
+import dev.flippad.domain.HidDescriptorProfile
+import dev.flippad.domain.LinkState
+import dev.flippad.domain.TargetOs
+import dev.flippad.domain.TransportMode
+import dev.flippad.domain.TransportStatus
+import dev.flippad.transport.DiscoveredHost
+import dev.flippad.transport.PendingPairApproval
+import dev.flippad.ui.components.HardwareCard
+import dev.flippad.ui.components.MicroBadge
+import dev.flippad.ui.components.SegmentedHardwareTabs
+import dev.flippad.ui.components.StatusLed
+import dev.flippad.ui.components.TactileButton
+import dev.flippad.ui.theme.FlipPadColors
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun LinkScreen(
+    activeMode: TransportMode,
+    status: TransportStatus,
+    settings: FlipPadSettings,
+    bondedHosts: List<BondedHost>,
+    btHasPermission: Boolean,
+    btEnabled: Boolean,
+    btRegistered: Boolean,
+    btDiagnostics: HidDiagnostics = HidDiagnostics(),
+    discoveredHosts: List<DiscoveredHost>,
+    pendingApproval: PendingPairApproval? = null,
+    hostProfiles: List<HostProfile> = emptyList(),
+    isScanning: Boolean,
+    diagnosticsLog: List<String>,
+    onSwitchMode: (TransportMode) -> Unit,
+    onConnect: (target: String?) -> Unit,
+    onDisconnect: () -> Unit,
+    onRequestBtPermission: () -> Unit,
+    onRefreshBonded: () -> Unit,
+    onRegisterBt: () -> Unit,
+    onMakeBtDiscoverable: () -> Unit = {},
+    onTestBtWiggle: () -> Unit = {},
+    onSwitchDescriptor: (HidDescriptorProfile) -> Unit,
+    onScanLan: () -> Unit,
+    onConnectDiscovered: (DiscoveredHost) -> Unit,
+    onConnectHostProfile: (HostProfile) -> Unit = {},
+    onDeleteHostProfile: (String) -> Unit = {},
+    onSendWol: (String) -> Unit = {},
+    onUpdateSettings: ((FlipPadSettings) -> FlipPadSettings) -> Unit,
+    onPreviewSound: (SwitchSoundProfile) -> Unit,
+    onTriggerOledDim: () -> Unit,
+    onClearLog: () -> Unit,
+    onShowMessage: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val clipboard = LocalClipboardManager.current
+    var wifiHostDraft by remember(settings.savedWifiHost) { mutableStateOf(settings.savedWifiHost) }
+    var tailscaleDraft by remember(settings.savedTailscaleIp) { mutableStateOf(settings.savedTailscaleIp) }
+    var wifiPortDraft by remember(settings.wifiPort) { mutableStateOf(settings.wifiPort.toString()) }
+    var pinDraft by remember(settings.savedPin) { mutableStateOf(settings.savedPin) }
+    var wolMacDraft by remember(settings.savedWolMac) { mutableStateOf(settings.savedWolMac) }
+    var logExpanded by remember { mutableStateOf(false) }
+    var btHelpExpanded by remember { mutableStateOf(false) }
+    var manualWifiExpanded by remember { mutableStateOf(false) }
+
+    val statusColor = when (status.state) {
+        LinkState.CONNECTED -> FlipPadColors.StatusGreen
+        LinkState.CONNECTING -> FlipPadColors.FlipperAmber
+        LinkState.ERROR -> FlipPadColors.StatusRed
+        LinkState.IDLE -> FlipPadColors.TextMuted
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(FlipPadColors.BgObsidian)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        // Transport Switcher cards
+        HardwareCard(
+            title = "Transport Link",
+            trailing = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    StatusLed(statusColor, size = 6.dp)
+                    Text(
+                        text = buildString {
+                            append(status.state.name)
+                            status.rttMs?.let { append(" • ${it}ms") }
+                        },
+                        color = statusColor,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 9.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            },
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                TransportModeCard(
+                    label = "BT HID",
+                    sub = "ZERO PC APP",
+                    icon = Icons.Rounded.Bluetooth,
+                    selected = activeMode == TransportMode.BLUETOOTH_HID,
+                    onClick = { onSwitchMode(TransportMode.BLUETOOTH_HID) },
+                    modifier = Modifier.weight(1f),
+                )
+                TransportModeCard(
+                    label = "WI-FI",
+                    sub = "LAN / TS",
+                    icon = Icons.Rounded.Wifi,
+                    selected = activeMode == TransportMode.WIFI_UDP,
+                    onClick = { onSwitchMode(TransportMode.WIFI_UDP) },
+                    modifier = Modifier.weight(1f),
+                )
+                TransportModeCard(
+                    label = "USB ADB",
+                    sub = "CABLE LOW-MS",
+                    icon = Icons.Rounded.Cable,
+                    selected = activeMode == TransportMode.USB_ADB,
+                    onClick = { onSwitchMode(TransportMode.USB_ADB) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = status.label + (status.detail?.let { " — $it" } ?: ""),
+                color = FlipPadColors.TextMuted,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!status.incompatibilityHint.isNullOrBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(FlipPadColors.ErrorWash, RoundedCornerShape(3.dp))
+                        .border(1.dp, FlipPadColors.StatusRed.copy(alpha = 0.6f), RoundedCornerShape(3.dp))
+                        .padding(8.dp),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(Icons.Rounded.WarningAmber, null, tint = FlipPadColors.StatusRed, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = status.incompatibilityHint.orEmpty(),
+                        color = FlipPadColors.TextPrimary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                    )
+                }
+            }
+        }
+
+        // Mode-specific connection panel
+        when (activeMode) {
+            TransportMode.BLUETOOTH_HID -> {
+                HardwareCard(
+                    title = "Bluetooth Quick Connect",
+                    trailing = {
+                        MicroBadge(
+                            text = if (status.state == LinkState.CONNECTED) "CONNECTED" else if (btRegistered) "READY" else "NO PC APP",
+                            textColor = if (status.state == LinkState.CONNECTED || btRegistered) FlipPadColors.StatusGreen else FlipPadColors.TextMuted,
+                        )
+                    },
+                ) {
+                    if (!btHasPermission) {
+                        TactileButton(
+                            label = "GRANT BLUETOOTH PERMISSION",
+                            active = true,
+                            onClick = onRequestBtPermission,
+                            hapticsEnabled = settings.hapticsEnabled,
+                            height = 38.dp,
+                            fontSize = 10.sp,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    } else if (!btEnabled) {
+                        Text(
+                            text = "Bluetooth is OFF. Turn on Bluetooth in Android settings.",
+                            color = FlipPadColors.FlipperAmber,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
+
+                    if (bondedHosts.isNotEmpty()) {
+                        Text(
+                            text = "PAIRED PCS — TAP TO CONNECT",
+                            color = FlipPadColors.StatusGreen,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 9.sp,
+                        )
+                        Spacer(Modifier.height(5.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            bondedHosts.forEach { host ->
+                                val isThisConnected = status.state == LinkState.CONNECTED && status.label == host.name
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(FlipPadColors.BgObsidian, RoundedCornerShape(4.dp))
+                                        .border(
+                                            1.dp,
+                                            if (isThisConnected) FlipPadColors.StatusGreen else FlipPadColors.BorderHairline,
+                                            RoundedCornerShape(4.dp),
+                                        )
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = host.name,
+                                            color = FlipPadColors.TextPrimary,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = if (isThisConnected) "Connected • Bluetooth HID" else host.address,
+                                            color = if (isThisConnected) FlipPadColors.StatusGreen else FlipPadColors.TextMuted,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 9.sp,
+                                        )
+                                    }
+                                    TactileButton(
+                                        label = if (isThisConnected) "DISCONNECT" else "CONNECT",
+                                        active = true,
+                                        accent = if (isThisConnected) FlipPadColors.StatusRed else FlipPadColors.FlipperOrange,
+                                        onClick = {
+                                            if (isThisConnected) onDisconnect() else onConnect(host.address)
+                                        },
+                                        hapticsEnabled = settings.hapticsEnabled,
+                                        height = 34.dp,
+                                        fontSize = 9.sp,
+                                        modifier = Modifier.width(88.dp),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FlipPadColors.BgObsidian, RoundedCornerShape(4.dp))
+                                .border(1.dp, FlipPadColors.BorderHairline, RoundedCornerShape(4.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = "Works on Windows, Mac, Linux & TVs with zero PC app. Tap Pair New PC below, then add your phone in your PC's Bluetooth settings.",
+                                color = FlipPadColors.TextMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        TactileButton(
+                            label = "PAIR NEW PC (120s)",
+                            active = true,
+                            accent = FlipPadColors.StatusCyan,
+                            onClick = onMakeBtDiscoverable,
+                            hapticsEnabled = settings.hapticsEnabled,
+                            height = 36.dp,
+                            fontSize = 10.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TactileButton(
+                            label = "",
+                            icon = Icons.Rounded.Refresh,
+                            onClick = onRefreshBonded,
+                            hapticsEnabled = settings.hapticsEnabled,
+                            height = 36.dp,
+                            modifier = Modifier.width(40.dp),
+                        )
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { btHelpExpanded = !btHelpExpanded }
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "ADVANCED / TROUBLESHOOTING",
+                            color = FlipPadColors.TextMuted,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 9.sp,
+                        )
+                        Icon(
+                            imageVector = if (btHelpExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = FlipPadColors.TextMuted,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                    AnimatedVisibility(visible = btHelpExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "DESCRIPTOR PROFILE",
+                                color = FlipPadColors.TextMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 9.sp,
+                            )
+                            SegmentedHardwareTabs(
+                                items = listOf("COMBO ALL", "KB+MOUSE+MEDIA"),
+                                selectedIndex = if (settings.descriptorProfile == HidDescriptorProfile.COMBO_ALL) 0 else 1,
+                                onSelect = { idx ->
+                                    val next = if (idx == 0) HidDescriptorProfile.COMBO_ALL else HidDescriptorProfile.MOUSE_KB_MEDIA
+                                    onSwitchDescriptor(next)
+                                },
+                                hapticsEnabled = settings.hapticsEnabled,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                TactileButton(
+                                    label = if (btRegistered) "RE-REGISTER SDP" else "REGISTER SDP",
+                                    onClick = onRegisterBt,
+                                    hapticsEnabled = settings.hapticsEnabled,
+                                    height = 32.dp,
+                                    fontSize = 9.sp,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TactileButton(
+                                    label = "TEST CURSOR",
+                                    active = status.state == LinkState.CONNECTED,
+                                    accent = FlipPadColors.StatusCyan,
+                                    onClick = onTestBtWiggle,
+                                    hapticsEnabled = settings.hapticsEnabled,
+                                    height = 32.dp,
+                                    fontSize = 9.sp,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(FlipPadColors.BgObsidian, RoundedCornerShape(3.dp))
+                                    .border(1.dp, FlipPadColors.BorderHairline, RoundedCornerShape(3.dp))
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "DESC ${btDiagnostics.descriptorBytes}B • PROTO ${btDiagnostics.protocolLabel}",
+                                    color = FlipPadColors.TextMuted,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 9.sp,
+                                )
+                                Text(
+                                    text = "TX ${btDiagnostics.reportsSent} / FAIL ${btDiagnostics.reportsFailed}",
+                                    color = if (btDiagnostics.reportsFailed > 0L) FlipPadColors.StatusRed else FlipPadColors.StatusGreen,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 9.sp,
+                                )
+                            }
+
+                            if (!btDiagnostics.lastSendError.isNullOrBlank()) {
+                                Text(
+                                    text = btDiagnostics.lastSendError,
+                                    color = FlipPadColors.StatusRed,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 9.sp,
+                                )
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(FlipPadColors.BgObsidian, RoundedCornerShape(3.dp))
+                                    .border(1.dp, FlipPadColors.FlipperDim, RoundedCornerShape(3.dp))
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Text("Cursor won't move on Windows?", color = FlipPadColors.FlipperAmber, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 9.sp)
+                                Text("1. Forget pairing on BOTH Windows PC and Phone.", color = FlipPadColors.TextPrimary, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                                Text("2. Tap PAIR NEW PC (120s) above.", color = FlipPadColors.TextPrimary, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                                Text("3. On Windows: Bluetooth -> Add device -> pair phone.", color = FlipPadColors.TextPrimary, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                                Text("4. Tap CONNECT, then TEST CURSOR. If still blocked, switch to KB+MOUSE+MEDIA and re-pair once.", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            TransportMode.WIFI_UDP -> {
+                HardwareCard(
+                    title = "Wi-Fi Quick Connect",
+                    trailing = {
+                        MicroBadge(
+                            text = status.rttMs?.let { "${it} ms" } ?: if (discoveredHosts.isNotEmpty()) "${discoveredHosts.size} READY" else "AUTO",
+                            textColor = if (status.state == LinkState.CONNECTED || discoveredHosts.isNotEmpty()) FlipPadColors.StatusGreen else FlipPadColors.TextMuted,
+                        )
+                    },
+                ) {
+                    if (pendingApproval != null) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FlipPadColors.BgObsidian, RoundedCornerShape(4.dp))
+                                .border(1.dp, FlipPadColors.FlipperOrange, RoundedCornerShape(4.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "APPROVE ON ${pendingApproval.hostName.uppercase()}",
+                                color = FlipPadColors.FlipperAmber,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                            )
+                            Text(
+                                text = "Click Allow on your PC popup. Verify code matches:",
+                                color = FlipPadColors.TextMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 9.sp,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(FlipPadColors.KeycapPressed, RoundedCornerShape(3.dp))
+                                    .border(1.dp, FlipPadColors.FlipperDim, RoundedCornerShape(3.dp))
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = pendingApproval.verifyCode,
+                                    color = FlipPadColors.FlipperAmber,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 18.sp,
+                                )
+                            }
+                            TactileButton(
+                                label = "CANCEL REQUEST",
+                                active = true,
+                                accent = FlipPadColors.StatusRed,
+                                onClick = onDisconnect,
+                                hapticsEnabled = settings.hapticsEnabled,
+                                height = 32.dp,
+                                fontSize = 9.sp,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                    }
+
+                    if (discoveredHosts.isNotEmpty()) {
+                        Text("NEARBY PCS — TAP TO CONNECT", color = FlipPadColors.StatusGreen, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 9.sp)
+                        Spacer(Modifier.height(5.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            discoveredHosts.forEach { host ->
+                                val isThisConnected = status.state == LinkState.CONNECTED && status.label == host.name
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(FlipPadColors.BgObsidian, RoundedCornerShape(4.dp))
+                                        .border(
+                                            1.dp,
+                                            if (isThisConnected) FlipPadColors.StatusGreen else FlipPadColors.StatusGreen.copy(alpha = 0.45f),
+                                            RoundedCornerShape(4.dp),
+                                        )
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = buildString {
+                                                append(host.name)
+                                                if (host.encSupported) append(" • E2E")
+                                            },
+                                            color = FlipPadColors.TextPrimary,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = if (isThisConnected) "Connected • ${status.rttMs ?: 0}ms" else host.ip,
+                                            color = if (isThisConnected) FlipPadColors.StatusGreen else FlipPadColors.TextMuted,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 9.sp,
+                                        )
+                                    }
+                                    TactileButton(
+                                        label = if (isThisConnected) "DISCONNECT" else "CONNECT",
+                                        active = true,
+                                        accent = if (isThisConnected) FlipPadColors.StatusRed else FlipPadColors.StatusGreen,
+                                        onClick = {
+                                            if (isThisConnected) onDisconnect() else onConnectDiscovered(host)
+                                        },
+                                        hapticsEnabled = settings.hapticsEnabled,
+                                        height = 34.dp,
+                                        fontSize = 9.sp,
+                                        modifier = Modifier.width(88.dp),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FlipPadColors.BgObsidian, RoundedCornerShape(4.dp))
+                                .border(1.dp, FlipPadColors.BorderHairline, RoundedCornerShape(4.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = "Looking for FlipPad on your Wi-Fi… Open FlipPad Companion on your PC and it will appear here automatically.",
+                                color = FlipPadColors.TextMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        TactileButton(
+                            label = if (isScanning) "SCANNING..." else "RESCAN WI-FI",
+                            active = isScanning,
+                            onClick = onScanLan,
+                            hapticsEnabled = settings.hapticsEnabled,
+                            height = 34.dp,
+                            fontSize = 9.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (status.state == LinkState.CONNECTED || status.state == LinkState.CONNECTING) {
+                            TactileButton(
+                                label = "DISCONNECT",
+                                active = true,
+                                accent = FlipPadColors.StatusRed,
+                                onClick = onDisconnect,
+                                hapticsEnabled = settings.hapticsEnabled,
+                                height = 34.dp,
+                                fontSize = 9.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    val offlineSaved = hostProfiles.filter { p ->
+                        discoveredHosts.none { d -> d.ip == p.lanIp || (d.hostId != null && d.hostId == p.id) }
+                    }
+                    if (offlineSaved.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text("SAVED PCS (${offlineSaved.size})", color = FlipPadColors.StatusCyan, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                        Spacer(Modifier.height(4.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            offlineSaved.forEach { profile ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(FlipPadColors.BgObsidian, RoundedCornerShape(3.dp))
+                                        .border(1.dp, FlipPadColors.BorderHairline, RoundedCornerShape(3.dp))
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = profile.name,
+                                            color = FlipPadColors.TextPrimary,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = profile.lanIp.ifBlank { profile.tailscaleIp },
+                                            color = FlipPadColors.TextMuted,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 9.sp,
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        TactileButton(
+                                            label = "LINK",
+                                            active = true,
+                                            onClick = { onConnectHostProfile(profile) },
+                                            hapticsEnabled = settings.hapticsEnabled,
+                                            height = 28.dp,
+                                            fontSize = 9.sp,
+                                            modifier = Modifier.width(48.dp),
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "Delete profile",
+                                            tint = FlipPadColors.TextMuted,
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .clickable { onDeleteHostProfile(profile.id) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { manualWifiExpanded = !manualWifiExpanded }
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "ADVANCED / MANUAL IP & TAILSCALE",
+                            color = FlipPadColors.TextMuted,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 9.sp,
+                        )
+                        Icon(
+                            imageVector = if (manualWifiExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = FlipPadColors.TextMuted,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                    AnimatedVisibility(visible = manualWifiExpanded) {
+                        Column(modifier = Modifier.padding(top = 6.dp)) {
+                            HardwareTextField("LAN IP (e.g. 192.168.1.42)", wifiHostDraft, { wifiHostDraft = it }, Modifier.fillMaxWidth())
+                            Spacer(Modifier.height(5.dp))
+                            HardwareTextField("Tailscale IP (100.x.y.z)", tailscaleDraft, { tailscaleDraft = it }, Modifier.fillMaxWidth())
+                            Spacer(Modifier.height(5.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                HardwareTextField(
+                                    "Port",
+                                    wifiPortDraft,
+                                    { wifiPortDraft = it },
+                                    Modifier.weight(1f),
+                                    keyboardType = KeyboardType.Number,
+                                )
+                                HardwareTextField(
+                                    "PIN (optional)",
+                                    pinDraft,
+                                    { pinDraft = it },
+                                    Modifier.weight(1f),
+                                    keyboardType = KeyboardType.Number,
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            TactileButton(
+                                label = "CONNECT MANUAL IP",
+                                active = true,
+                                onClick = {
+                                    val portInt = wifiPortDraft.toIntOrNull()?.coerceIn(1, 65535) ?: 37284
+                                    val host = wifiHostDraft.trim().ifEmpty { tailscaleDraft.trim() }
+                                    onUpdateSettings {
+                                        it.copy(
+                                            savedWifiHost = wifiHostDraft.trim(),
+                                            savedTailscaleIp = tailscaleDraft.trim(),
+                                            wifiPort = portInt,
+                                            savedPin = pinDraft.trim(),
+                                        )
+                                    }
+                                    if (host.isNotEmpty()) onConnect("$host:$portInt") else onShowMessage("Enter a LAN or Tailscale IP")
+                                },
+                                hapticsEnabled = settings.hapticsEnabled,
+                                height = 34.dp,
+                                fontSize = 9.sp,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+            }
+
+            TransportMode.USB_ADB -> {
+                HardwareCard(
+                    title = "USB Cable (ADB Tunnel)",
+                    trailing = {
+                        MicroBadge(
+                            text = status.rttMs?.let { "${it} ms" } ?: "127.0.0.1:${settings.usbPort}",
+                            textColor = if (status.rttMs != null) FlipPadColors.StatusGreen else FlipPadColors.TextMuted,
+                        )
+                    },
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(FlipPadColors.BgObsidian, RoundedCornerShape(3.dp))
+                            .border(1.dp, FlipPadColors.FlipperDim, RoundedCornerShape(3.dp))
+                            .padding(8.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "1. Connect your phone via USB cable",
+                                color = FlipPadColors.TextMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                            )
+                            Text(
+                                text = "2. FlipPad Companion auto-bridges USB, or run:",
+                                color = FlipPadColors.TextMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                            )
+                            Text(
+                                text = "   adb reverse tcp:${settings.usbPort} tcp:${settings.usbPort}",
+                                color = FlipPadColors.FlipperAmber,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp,
+                            )
+                            Text(
+                                text = "3. Tap CONNECT USB below (sub-5ms wire latency!)",
+                                color = FlipPadColors.TextMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    TactileButton(
+                        label = if (status.state == LinkState.CONNECTED) "DISCONNECT USB" else "CONNECT USB",
+                        active = true,
+                        accent = if (status.state == LinkState.CONNECTED) FlipPadColors.StatusRed else FlipPadColors.StatusGreen,
+                        onClick = {
+                            if (status.state == LinkState.CONNECTED) onDisconnect() else onConnect("127.0.0.1:${settings.usbPort}")
+                        },
+                        hapticsEnabled = settings.hapticsEnabled,
+                        height = 40.dp,
+                        fontSize = 11.sp,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+
+        // Wake-on-LAN Card
+        HardwareCard(
+            title = "Wake-on-LAN (WoL)",
+            trailing = { MicroBadge(text = "UDP :9", textColor = FlipPadColors.StatusCyan) },
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                HardwareTextField(
+                    label = "PC MAC (AA:BB:CC:DD:EE:FF)",
+                    value = wolMacDraft,
+                    onValueChange = { wolMacDraft = it },
+                    modifier = Modifier.weight(1.4f),
+                )
+                TactileButton(
+                    label = "WAKE PC",
+                    active = true,
+                    accent = FlipPadColors.StatusCyan,
+                    onClick = { onSendWol(wolMacDraft) },
+                    hapticsEnabled = settings.hapticsEnabled,
+                    height = 46.dp,
+                    fontSize = 9.sp,
+                    modifier = Modifier.weight(0.7f),
+                )
+            }
+        }
+
+        // Settings Card
+        HardwareCard(title = "Settings & Tuning") {
+            Text("TARGET OS", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+            Spacer(Modifier.height(4.dp))
+            SegmentedHardwareTabs(
+                items = listOf("WIN", "LINUX", "MAC"),
+                selectedIndex = settings.targetOs.ordinal,
+                onSelect = { idx -> onUpdateSettings { it.copy(targetOs = TargetOs.entries[idx]) } },
+                hapticsEnabled = settings.hapticsEnabled,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Spacer(Modifier.height(10.dp))
+            LabeledSlider(
+                label = "Pointer Sensitivity",
+                valueText = "${String.format("%.1f", settings.pointerSensitivity)}x",
+                value = settings.pointerSensitivity,
+                range = 0.4f..4.0f,
+                onValueChange = { v -> onUpdateSettings { it.copy(pointerSensitivity = v) } },
+            )
+            LabeledSlider(
+                label = "Scroll Sensitivity",
+                valueText = "${String.format("%.1f", settings.scrollSensitivity)}x",
+                value = settings.scrollSensitivity,
+                range = 0.4f..3.5f,
+                onValueChange = { v -> onUpdateSettings { it.copy(scrollSensitivity = v) } },
+            )
+            LabeledSlider(
+                label = "Gyro Sensitivity",
+                valueText = "${String.format("%.1f", settings.gyroSensitivity)}x",
+                value = settings.gyroSensitivity,
+                range = 0.3f..4.0f,
+                onValueChange = { v -> onUpdateSettings { it.copy(gyroSensitivity = v) } },
+            )
+            LabeledSlider(
+                label = "Gyro Deadzone",
+                valueText = String.format("%.2f", settings.gyroDeadzone),
+                value = settings.gyroDeadzone,
+                range = 0.0f..0.25f,
+                onValueChange = { v -> onUpdateSettings { it.copy(gyroDeadzone = v) } },
+            )
+            LabeledSlider(
+                label = "Chord Timing",
+                valueText = "${settings.chordIntervalMs} ms",
+                value = settings.chordIntervalMs.toFloat(),
+                range = 0f..100f,
+                onValueChange = { v -> onUpdateSettings { it.copy(chordIntervalMs = v.toLong()) } },
+            )
+
+            Spacer(Modifier.height(6.dp))
+            Text("MECHANICAL SOUND", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+            Spacer(Modifier.height(4.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                SwitchSoundProfile.entries.forEach { profile ->
+                    val selected = settings.soundProfile == profile
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(if (selected) FlipPadColors.KeycapPressed else FlipPadColors.KeycapElevated)
+                            .border(1.dp, if (selected) FlipPadColors.FlipperOrange else FlipPadColors.BorderHairline, RoundedCornerShape(3.dp))
+                            .clickable {
+                                onUpdateSettings { it.copy(soundProfile = profile) }
+                                onPreviewSound(profile)
+                            }
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            text = profile.label.uppercase(),
+                            color = if (selected) FlipPadColors.FlipperOrange else FlipPadColors.TextPrimary,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 9.sp,
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            SettingSwitchRow(
+                label = "Haptic Feedback",
+                checked = settings.hapticsEnabled,
+                onCheckedChange = { c -> onUpdateSettings { it.copy(hapticsEnabled = c) } },
+            )
+            SettingSwitchRow(
+                label = "Keep Screen On",
+                checked = settings.keepScreenOn,
+                onCheckedChange = { c -> onUpdateSettings { it.copy(keepScreenOn = c) } },
+            )
+            Spacer(Modifier.height(6.dp))
+            TactileButton(
+                label = "ENTER OLED DIM MODE (DOUBLE-TAP TO WAKE)",
+                onClick = onTriggerOledDim,
+                hapticsEnabled = settings.hapticsEnabled,
+                height = 36.dp,
+                fontSize = 9.sp,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        // Collapsible Live Diagnostics Log
+        HardwareCard(
+            title = "Diagnostics (${diagnosticsLog.size})",
+            trailing = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = "Copy log",
+                        tint = FlipPadColors.FlipperAmber,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clickable {
+                                clipboard.setText(AnnotatedString(diagnosticsLog.joinToString("\n")))
+                                onShowMessage("Copied ${diagnosticsLog.size} log lines")
+                            },
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Clear log",
+                        tint = FlipPadColors.TextMuted,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clickable(onClick = onClearLog),
+                    )
+                    Icon(
+                        imageVector = if (logExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = "Toggle log",
+                        tint = FlipPadColors.FlipperOrange,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clickable { logExpanded = !logExpanded },
+                    )
+                }
+            },
+        ) {
+            AnimatedVisibility(visible = logExpanded) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(FlipPadColors.BgObsidian, RoundedCornerShape(3.dp))
+                        .border(1.dp, FlipPadColors.BorderHairline, RoundedCornerShape(3.dp))
+                        .padding(6.dp),
+                ) {
+                    Text(
+                        text = if (diagnosticsLog.isEmpty()) "No events logged yet." else diagnosticsLog.takeLast(40).joinToString("\n"),
+                        color = FlipPadColors.StatusGreen.copy(alpha = 0.9f),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.sp,
+                        lineHeight = 12.sp,
+                    )
+                }
+            }
+            if (!logExpanded) {
+                Text(
+                    text = diagnosticsLog.lastOrNull() ?: "Tap chevron to inspect live link events",
+                    color = FlipPadColors.TextMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clickable { logExpanded = true },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransportModeCard(
+    label: String,
+    sub: String,
+    icon: ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(3.dp))
+            .background(if (selected) FlipPadColors.KeycapPressed else FlipPadColors.KeycapElevated)
+            .border(if (selected) 1.5.dp else 1.dp, if (selected) FlipPadColors.FlipperOrange else FlipPadColors.BorderStrong, RoundedCornerShape(3.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (selected) FlipPadColors.FlipperOrange else FlipPadColors.TextMuted,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = label,
+            color = if (selected) FlipPadColors.FlipperOrange else FlipPadColors.TextPrimary,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Black,
+            fontSize = 10.sp,
+            maxLines = 1,
+            softWrap = false,
+        )
+        Text(
+            text = sub,
+            color = FlipPadColors.TextMuted,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 7.sp,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+private fun HardwareTextField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    keyboardType: KeyboardType = KeyboardType.Text,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label, fontFamily = FontFamily.Monospace, fontSize = 9.sp, maxLines = 1) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = FlipPadColors.TextPrimary),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = FlipPadColors.FlipperOrange,
+            unfocusedBorderColor = FlipPadColors.BorderStrong,
+            focusedContainerColor = FlipPadColors.BgObsidian,
+            unfocusedContainerColor = FlipPadColors.BgObsidian,
+            cursorColor = FlipPadColors.FlipperOrange,
+        ),
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun LabeledSlider(
+    label: String,
+    valueText: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(label, color = FlipPadColors.TextPrimary, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+            Text(valueText, color = FlipPadColors.FlipperOrange, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+        }
+        Slider(
+            value = value.coerceIn(range.start, range.endInclusive),
+            onValueChange = onValueChange,
+            valueRange = range,
+            colors = SliderDefaults.colors(
+                thumbColor = FlipPadColors.FlipperOrange,
+                activeTrackColor = FlipPadColors.FlipperOrange,
+                inactiveTrackColor = FlipPadColors.BorderStrong,
+            ),
+            modifier = Modifier.height(28.dp),
+        )
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = FlipPadColors.TextPrimary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = FlipPadColors.TextDark,
+                checkedTrackColor = FlipPadColors.FlipperOrange,
+                uncheckedThumbColor = FlipPadColors.TextMuted,
+                uncheckedTrackColor = FlipPadColors.KeycapElevated,
+                uncheckedBorderColor = FlipPadColors.BorderStrong,
+            ),
+        )
+    }
+}
