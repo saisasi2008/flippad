@@ -7,31 +7,46 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.flippad.BuildConfig
 import dev.flippad.bluetooth.FlipPadHidDescriptor
 import dev.flippad.data.GamepadLayoutPreset
 import dev.flippad.domain.LinkState
@@ -46,6 +61,11 @@ import dev.flippad.ui.screens.KeyboardScreen
 import dev.flippad.ui.screens.LinkScreen
 import dev.flippad.ui.screens.TouchpadScreen
 import dev.flippad.ui.theme.FlipPadColors
+import dev.flippad.updater.UpdateState
+import dev.flippad.updater.isSafeReleaseUrl
+import dev.flippad.updater.shouldShowAvailablePopup
+import dev.flippad.updater.shouldShowUpdatingPopup
+import java.util.Locale
 
 @Composable
 fun FlipPadRoot(
@@ -82,6 +102,16 @@ fun FlipPadRoot(
     val diagnosticsLog by viewModel.diagnosticsLog.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
     val pendingQrConnect by viewModel.pendingQrConnect.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val dismissedUpdateVersion by viewModel.updateBannerDismissedVersion.collectAsStateWithLifecycle()
+    val dismissedPopupVersion by viewModel.updatePopupDismissedVersion.collectAsStateWithLifecycle()
+    val updateCancelledForSession by viewModel.updateCancelledForSession.collectAsStateWithLifecycle()
+
+    val appContext = LocalContext.current.applicationContext
+    val uriHandler = LocalUriHandler.current
+    LaunchedEffect(Unit) {
+        viewModel.attachUpdater(appContext)
+    }
 
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val transportShort = when (activeMode) {
@@ -116,6 +146,81 @@ fun FlipPadRoot(
                     onTransportClick = { viewModel.selectTab(FlipPadTab.LINK) },
                     onOledToggle = viewModel::toggleOledDim,
                 )
+
+                val bannerRelease = when (val s = updateState) {
+                    is UpdateState.Available -> s.release
+                    is UpdateState.Ready -> s.release
+                    is UpdateState.Countdown -> s.release
+                    is UpdateState.NeedsPermission -> s.release
+                    else -> null
+                }
+                if (selectedTab != FlipPadTab.LINK &&
+                    bannerRelease != null &&
+                    dismissedUpdateVersion != bannerRelease.version
+                ) {
+                    val isReady = updateState is UpdateState.Ready
+                    val accent = if (isReady || updateState is UpdateState.Countdown) {
+                        FlipPadColors.StatusGreen
+                    } else {
+                        FlipPadColors.FlipperAmber
+                    }
+                    val bannerText = when (val s = updateState) {
+                        is UpdateState.Ready -> "Update v${bannerRelease.version} ready to install"
+                        is UpdateState.Countdown -> "Updating to v${bannerRelease.version} in ${s.secondsRemaining}s…"
+                        is UpdateState.NeedsPermission -> "Allow installs for v${bannerRelease.version}"
+                        else -> "FlipPad v${bannerRelease.version} available"
+                    }
+                    val actionLabel = if (isReady) "INSTALL" else "VIEW"
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(FlipPadColors.FlipperWash)
+                            .border(0.5.dp, FlipPadColors.FlipperDim)
+                            .clickable {
+                                if (isReady) {
+                                    viewModel.installReadyUpdate()
+                                } else {
+                                    viewModel.selectTab(FlipPadTab.LINK)
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SystemUpdate,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = bannerText,
+                            color = FlipPadColors.TextPrimary,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = actionLabel,
+                            color = accent,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Black,
+                            fontSize = 9.sp,
+                            letterSpacing = 0.6.sp,
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Dismiss update banner",
+                            tint = FlipPadColors.TextMuted,
+                            modifier = Modifier
+                                .size(16.dp)
+                                .clickable { viewModel.dismissUpdateBanner(bannerRelease.version) },
+                        )
+                    }
+                }
             }
 
             Box(modifier = Modifier.weight(1f)) {
@@ -261,6 +366,13 @@ fun FlipPadRoot(
                         airMouseAvailable = viewModel.motionEngine.airMouseAvailable,
                         tiltSteeringAvailable = viewModel.motionEngine.tiltSteeringAvailable,
                         onCalibrateGyro = viewModel::calibrateGyro,
+                        updateState = updateState,
+                        onSetUpdateMode = viewModel::setUpdateMode,
+                        onCheckForUpdates = viewModel::checkForUpdates,
+                        onDownloadAndInstallUpdate = viewModel::downloadAndInstallUpdate,
+                        onCancelUpdate = viewModel::cancelUpdate,
+                        onInstallReadyUpdate = viewModel::installReadyUpdate,
+                        onOpenInstallPermission = viewModel::openInstallPermissionSettings,
                     )
                 }
 
@@ -371,6 +483,253 @@ fun FlipPadRoot(
                     }
                 },
             )
+        }
+
+        // Modal popup: Update Available (shown on app open when not auto-installing)
+        if (pendingQrConnect == null &&
+            shouldShowAvailablePopup(updateState, dismissedPopupVersion)
+        ) {
+            val avail = updateState as UpdateState.Available
+            val release = avail.release
+            AlertDialog(
+                onDismissRequest = { viewModel.dismissUpdatePopup(release.version) },
+                containerColor = FlipPadColors.SurfaceCharcoal,
+                titleContentColor = FlipPadColors.TextPrimary,
+                textContentColor = FlipPadColors.TextMuted,
+                title = {
+                    Text(
+                        text = "Update Available: v${release.version}",
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                    )
+                },
+                text = {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                    ) {
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME} → v${release.version}" +
+                                if (release.apkSize > 0L) {
+                                    String.format(Locale.US, " (%.1f MB)", release.apkSize / (1024.0 * 1024.0))
+                                } else {
+                                    ""
+                                },
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            color = FlipPadColors.FlipperAmber,
+                        )
+                        if (release.releaseNotes.isNotBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(FlipPadColors.BgObsidian, RoundedCornerShape(4.dp))
+                                    .border(1.dp, FlipPadColors.BorderHairline, RoundedCornerShape(4.dp))
+                                    .padding(8.dp),
+                            ) {
+                                Text(
+                                    text = release.releaseNotes,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    lineHeight = 14.sp,
+                                    color = FlipPadColors.TextPrimary,
+                                    maxLines = 8,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (isSafeReleaseUrl(release.releaseUrl)) {
+                            Text(
+                                text = "View release on GitHub",
+                                color = FlipPadColors.StatusCyan,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                modifier = Modifier.clickable {
+                                    runCatching { uriHandler.openUri(release.releaseUrl) }
+                                        .onFailure { viewModel.showMessage("Could not open browser") }
+                                },
+                            )
+                        }
+                        Text(
+                            text = "SHA-256 verified before install. Android shows a 1-tap system confirm dialog.",
+                            fontSize = 10.sp,
+                            color = FlipPadColors.TextMuted,
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = viewModel::downloadAndInstallUpdate) {
+                        Text(
+                            text = "UPDATE NOW",
+                            color = FlipPadColors.FlipperOrange,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { viewModel.dismissUpdatePopup(release.version) }) {
+                        Text(
+                            text = "LATER",
+                            color = FlipPadColors.TextMuted,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                },
+            )
+        }
+
+        // Modal popup: Auto/Active Updating FlipPad with live progress, countdown & Cancel button
+        if (pendingQrConnect == null &&
+            shouldShowUpdatingPopup(updateState, updateCancelledForSession)
+        ) {
+            val activeState = updateState
+            val release = when (activeState) {
+                is UpdateState.Downloading -> activeState.release
+                is UpdateState.Verifying -> activeState.release
+                is UpdateState.Countdown -> activeState.release
+                is UpdateState.NeedsPermission -> activeState.release
+                else -> null
+            }
+            if (release != null) {
+                AlertDialog(
+                    onDismissRequest = { /* Require explicit Cancel button to avoid accidental abort */ },
+                    containerColor = FlipPadColors.SurfaceCharcoal,
+                    titleContentColor = FlipPadColors.TextPrimary,
+                    textContentColor = FlipPadColors.TextMuted,
+                    title = {
+                        Text(
+                            text = if (activeState is UpdateState.NeedsPermission) {
+                                "Allow Installs for v${release.version}"
+                            } else {
+                                "Updating FlipPad v${release.version}…"
+                            },
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            when (activeState) {
+                                is UpdateState.Downloading -> {
+                                    val progress = activeState.progress
+                                    if (progress != null) {
+                                        LinearProgressIndicator(
+                                            progress = { progress },
+                                            color = FlipPadColors.StatusCyan,
+                                            trackColor = FlipPadColors.BgObsidian,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(3.dp)),
+                                        )
+                                    } else {
+                                        LinearProgressIndicator(
+                                            color = FlipPadColors.StatusCyan,
+                                            trackColor = FlipPadColors.BgObsidian,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(3.dp)),
+                                        )
+                                    }
+                                    val pct = progress?.let { "${(it * 100f).toInt().coerceIn(0, 100)}% • " }.orEmpty()
+                                    val bytesText = if (activeState.totalBytes > 0L) {
+                                        String.format(
+                                            Locale.US,
+                                            "%s%.1f / %.1f MB",
+                                            pct,
+                                            activeState.bytesDownloaded / (1024.0 * 1024.0),
+                                            activeState.totalBytes / (1024.0 * 1024.0),
+                                        )
+                                    } else {
+                                        String.format(Locale.US, "%.1f MB downloaded", activeState.bytesDownloaded / (1024.0 * 1024.0))
+                                    }
+                                    Text(
+                                        text = bytesText,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        color = FlipPadColors.StatusCyan,
+                                    )
+                                }
+
+                                is UpdateState.Verifying -> {
+                                    LinearProgressIndicator(
+                                        color = FlipPadColors.FlipperAmber,
+                                        trackColor = FlipPadColors.BgObsidian,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(3.dp)),
+                                    )
+                                    Text(
+                                        text = "Verifying SHA-256 checksum & APK package…",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        color = FlipPadColors.FlipperAmber,
+                                    )
+                                }
+
+                                is UpdateState.Countdown -> {
+                                    LinearProgressIndicator(
+                                        progress = { 1f },
+                                        color = FlipPadColors.StatusGreen,
+                                        trackColor = FlipPadColors.BgObsidian,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(3.dp)),
+                                    )
+                                    Text(
+                                        text = "Opening installer in ${activeState.secondsRemaining}s…",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        color = FlipPadColors.StatusGreen,
+                                    )
+                                    Text(
+                                        text = "Android requires a 1-tap confirm on the system Update dialog.",
+                                        fontSize = 10.sp,
+                                        color = FlipPadColors.TextMuted,
+                                    )
+                                }
+
+                                is UpdateState.NeedsPermission -> {
+                                    Text(
+                                        text = "Allow \"Install unknown apps\" to finish updating to v${release.version}. Return to FlipPad afterwards to continue.",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        color = FlipPadColors.FlipperAmber,
+                                    )
+                                }
+
+                                else -> Unit
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        if (activeState is UpdateState.NeedsPermission) {
+                            TextButton(onClick = viewModel::openInstallPermissionSettings) {
+                                Text(
+                                    text = "ALLOW",
+                                    color = FlipPadColors.FlipperOrange,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = viewModel::cancelUpdate) {
+                            Text(
+                                text = "CANCEL",
+                                color = FlipPadColors.StatusRed,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    },
+                )
+            }
         }
     }
 }

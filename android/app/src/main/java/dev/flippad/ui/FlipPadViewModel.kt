@@ -1,5 +1,6 @@
 package dev.flippad.ui
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -17,6 +18,9 @@ import dev.flippad.data.GamepadLayoutConfig
 import dev.flippad.data.GamepadLayoutPreset
 import dev.flippad.data.GamepadLayoutPresets
 import dev.flippad.data.HostProfile
+import dev.flippad.data.UpdateMode
+import dev.flippad.updater.UpdateManager
+import dev.flippad.updater.UpdateState
 import dev.flippad.domain.ActionSequenceParser
 import dev.flippad.domain.AppMacroProfile
 import dev.flippad.domain.BondedHost
@@ -42,6 +46,7 @@ import dev.flippad.transport.ParsedConnectUri
 import dev.flippad.transport.PendingPairApproval
 import dev.flippad.transport.WakeOnLan
 import dev.flippad.ui.components.FlipPadTab
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -106,6 +111,25 @@ class FlipPadViewModel(
 
     private val _btEnabled = MutableStateFlow(bluetooth.isBluetoothEnabled())
     val btEnabled: StateFlow<Boolean> = _btEnabled.asStateFlow()
+
+    private val _updateState = MutableStateFlow<UpdateState>(UpdateState.Idle)
+    val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
+
+    private val _updateBannerDismissedVersion = MutableStateFlow<String?>(null)
+    val updateBannerDismissedVersion: StateFlow<String?> = _updateBannerDismissedVersion.asStateFlow()
+
+    private val _updatePopupDismissedVersion = MutableStateFlow<String?>(null)
+    val updatePopupDismissedVersion: StateFlow<String?> = _updatePopupDismissedVersion.asStateFlow()
+
+    private val _updateCancelledForSession = MutableStateFlow(false)
+    val updateCancelledForSession: StateFlow<Boolean> = _updateCancelledForSession.asStateFlow()
+
+    private val updaterLock = Any()
+
+    @Volatile
+    private var updateManager: UpdateManager? = null
+    private var updaterCollectJob: Job? = null
+    private var updaterCancelCollectJob: Job? = null
 
     @Volatile
     private var mouseButtons: Int = 0
@@ -457,6 +481,85 @@ class FlipPadViewModel(
         if (wasBackground && inForeground && started && _tiltSteeringActive.value) {
             showMessage("Tilt re-zeroed to current pose")
         }
+        updateManager?.onAppForeground(inForeground)
+    }
+
+    fun attachUpdater(context: Context) {
+        val appCtx = context.applicationContext
+        val mgr = synchronized(updaterLock) {
+            updateManager?.let { return }
+            UpdateManager(
+                context = appCtx,
+                prefs = prefs,
+                isForeground = { appInForeground },
+                isActivelyConnected = { status.value.state == LinkState.CONNECTED },
+                onNotify = { msg -> showMessage(msg) },
+                onLog = { msg -> hub.appendLog("UPD", msg) },
+            ).also { created ->
+                updateManager = created
+                updaterCollectJob = viewModelScope.launch {
+                    created.state.collect { next ->
+                        _updateState.value = next
+                    }
+                }
+                updaterCancelCollectJob = viewModelScope.launch {
+                    created.cancelledForSessionFlow.collect { cancelled ->
+                        _updateCancelledForSession.value = cancelled
+                    }
+                }
+            }
+        }
+        if (appInForeground) {
+            mgr.onAppForeground(true)
+        }
+    }
+
+    fun setUpdateMode(mode: UpdateMode) {
+        updateSettings { it.copy(updateMode = mode) }
+    }
+
+    fun checkForUpdates() {
+        _updatePopupDismissedVersion.value = null
+        updateManager?.checkForUpdates(manual = true)
+    }
+
+    fun downloadAndInstallUpdate() {
+        _updateBannerDismissedVersion.value = null
+        _updatePopupDismissedVersion.value = null
+        updateManager?.downloadAndInstall()
+    }
+
+    fun cancelUpdate() {
+        val currentVersion = when (val s = _updateState.value) {
+            is UpdateState.Available -> s.release.version
+            is UpdateState.Downloading -> s.release.version
+            is UpdateState.Verifying -> s.release.version
+            is UpdateState.Countdown -> s.release.version
+            is UpdateState.Ready -> s.release.version
+            is UpdateState.NeedsPermission -> s.release.version
+            is UpdateState.Error -> s.release?.version
+            UpdateState.Idle, UpdateState.Checking, is UpdateState.UpToDate -> null
+        }
+        if (currentVersion != null) {
+            _updatePopupDismissedVersion.value = currentVersion
+        }
+        updateManager?.cancelUpdate()
+    }
+
+    fun installReadyUpdate() {
+        updateManager?.installReadyOrRequestPermission()
+    }
+
+    fun openInstallPermissionSettings() {
+        updateManager?.openUnknownSourcesSettings()
+    }
+
+    fun dismissUpdateBanner(version: String) {
+        _updateBannerDismissedVersion.value = version
+    }
+
+    fun dismissUpdatePopup(version: String) {
+        _updatePopupDismissedVersion.value = version
     }
 
     private fun syncMotionEngineState(): Boolean {
@@ -903,6 +1006,12 @@ class FlipPadViewModel(
             mouseButtons = 0
             hub.sendMouse(MouseState())
         }
+        updaterCollectJob?.cancel()
+        updaterCollectJob = null
+        updaterCancelCollectJob?.cancel()
+        updaterCancelCollectJob = null
+        updateManager?.release()
+        updateManager = null
         motionEngine.setMotionDeltaListener(null)
         motionEngine.setCalibrationListener(null)
         motionEngine.stop()

@@ -298,6 +298,7 @@ struct SharedServer {
     network_profile: Mutex<Option<String>>,
     lan_firewall_warning: AtomicBool,
     tls: Option<Arc<crate::tls::TlsManager>>,
+    updater: Arc<crate::updater::UpdateManager>,
     started_at: Instant,
     input: Arc<WinInputController>,
     state: Mutex<ServerState>,
@@ -363,10 +364,36 @@ impl SharedServer {
         self.tls.as_ref().map(|t| t.ca_fingerprint().to_string())
     }
 
+    fn active_clients_count(&self) -> usize {
+        let now = now_ms();
+        let st = lock_unpoisoned(&self.state);
+        let active_streams = st
+            .tcp_clients
+            .values()
+            .chain(st.ws_clients.values())
+            .filter(|c| lock_unpoisoned(&c.ctx).authenticated)
+            .count();
+        let active_udp = st
+            .udp_sessions
+            .values()
+            .filter(|ctx_arc| {
+                let ctx = lock_unpoisoned(ctx_arc);
+                ctx.authenticated
+                    && ctx.last_auth_at > 0
+                    && now.saturating_sub(ctx.last_auth_at) <= UDP_IDLE_RELEASE_MS * 2
+            })
+            .count();
+        active_streams + active_udp
+    }
+
+    fn request_shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
+    }
+
     fn info_payload(&self) -> Value {
         let net_info = self.current_net_info();
-        let now = now_ms();
-        let (paired_devices_count, battery, last_client, active_clients) = {
+        let (paired_devices_count, battery, last_client) = {
             let st = lock_unpoisoned(&self.state);
             let count = st
                 .registry
@@ -374,29 +401,9 @@ impl SharedServer {
                 .iter()
                 .filter(|d| !d.revoked && !d.blocked)
                 .count();
-            let active_streams = st
-                .tcp_clients
-                .values()
-                .chain(st.ws_clients.values())
-                .filter(|c| lock_unpoisoned(&c.ctx).authenticated)
-                .count();
-            let active_udp = st
-                .udp_sessions
-                .values()
-                .filter(|ctx_arc| {
-                    let ctx = lock_unpoisoned(ctx_arc);
-                    ctx.authenticated
-                        && ctx.last_auth_at > 0
-                        && now.saturating_sub(ctx.last_auth_at) <= UDP_IDLE_RELEASE_MS * 2
-                })
-                .count();
-            (
-                count,
-                st.battery,
-                st.last_client.clone(),
-                active_streams + active_udp,
-            )
+            (count, st.battery, st.last_client.clone())
         };
+        let active_clients = self.active_clients_count();
         json!({
             "hostId": self.host_id,
             "hostName": self.host_name,
@@ -1802,43 +1809,67 @@ impl FlipPadServer {
             https: https_port,
         };
 
-        let shared = Arc::new(SharedServer {
-            host_name,
-            host_id: host_id.clone(),
-            identity,
-            required_pin: required_pin.clone(),
-            pair_mode: pair_mode.clone(),
-            gamepad_mode: config.gamepad_mode,
-            dry_run: config.dry_run,
-            quiet: config.quiet,
-            ports,
-            static_net_info,
-            net_info_cache: Mutex::new((Instant::now(), net_info)),
-            network_profile: Mutex::new(None),
-            lan_firewall_warning: AtomicBool::new(false),
-            tls: tls_manager,
-            started_at: Instant::now(),
-            input: Arc::clone(&input),
-            state: Mutex::new(ServerState {
-                registry,
-                battery: None,
-                last_client: None,
-                udp_sessions: HashMap::new(),
-                pending_pairs: HashMap::new(),
-                pair_tickets: HashMap::new(),
-                next_pending_seq: 1,
-                pin_failures: HashMap::new(),
-                tcp_clients: HashMap::new(),
-                ws_clients: HashMap::new(),
-            }),
-            messages_received: AtomicU64::new(0),
-            usb_adb_devices: AtomicU64::new(0),
-            next_client_id: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
-            close_notify: Notify::new(),
-            shutdown_flag: AtomicBool::new(false),
-            shutdown_notify: Notify::new(),
+        let updater_data_dir = effective_data_dir.clone();
+        let updater_dry_run = config.dry_run;
+        let shared = Arc::new_cyclic(|weak_shared: &std::sync::Weak<SharedServer>| {
+            let weak_for_clients = std::sync::Weak::clone(weak_shared);
+            let weak_for_shutdown = std::sync::Weak::clone(weak_shared);
+            let updater = Arc::new(crate::updater::UpdateManager::new(
+                SERVER_VERSION,
+                updater_data_dir,
+                updater_dry_run,
+                Arc::new(move || {
+                    weak_for_clients
+                        .upgrade()
+                        .map(|s| s.active_clients_count())
+                        .unwrap_or(0)
+                }),
+                Arc::new(move || {
+                    if let Some(s) = weak_for_shutdown.upgrade() {
+                        s.request_shutdown();
+                    }
+                }),
+            ));
+            SharedServer {
+                host_name,
+                host_id: host_id.clone(),
+                identity,
+                required_pin: required_pin.clone(),
+                pair_mode: pair_mode.clone(),
+                gamepad_mode: config.gamepad_mode,
+                dry_run: config.dry_run,
+                quiet: config.quiet,
+                ports,
+                static_net_info,
+                net_info_cache: Mutex::new((Instant::now(), net_info)),
+                network_profile: Mutex::new(None),
+                lan_firewall_warning: AtomicBool::new(false),
+                tls: tls_manager,
+                updater,
+                started_at: Instant::now(),
+                input: Arc::clone(&input),
+                state: Mutex::new(ServerState {
+                    registry,
+                    battery: None,
+                    last_client: None,
+                    udp_sessions: HashMap::new(),
+                    pending_pairs: HashMap::new(),
+                    pair_tickets: HashMap::new(),
+                    next_pending_seq: 1,
+                    pin_failures: HashMap::new(),
+                    tcp_clients: HashMap::new(),
+                    ws_clients: HashMap::new(),
+                }),
+                messages_received: AtomicU64::new(0),
+                usb_adb_devices: AtomicU64::new(0),
+                next_client_id: AtomicU64::new(1),
+                closed: AtomicBool::new(false),
+                close_notify: Notify::new(),
+                shutdown_flag: AtomicBool::new(false),
+                shutdown_notify: Notify::new(),
+            }
         });
+        shared.updater.start_scheduler();
 
         let connect_uri = shared.connect_uri();
         let mut tasks = Vec::new();
@@ -1922,6 +1953,10 @@ impl FlipPadServer {
         Arc::clone(&self.input)
     }
 
+    pub fn updater(&self) -> Arc<crate::updater::UpdateManager> {
+        Arc::clone(&self.shared.updater)
+    }
+
     pub fn pending_pairs(&self) -> Vec<PendingPairInfo> {
         self.shared.list_pending_pairs()
     }
@@ -1957,6 +1992,7 @@ impl FlipPadServer {
             return;
         }
         self.shared.close_notify.notify_waiters();
+        self.shared.updater.shutdown().await;
 
         {
             let mut st = lock_unpoisoned(&self.shared.state);
@@ -3633,12 +3669,202 @@ async fn handle_http_connection<S>(
             }
             write_json_response(&mut stream, 200, "OK", r#"{"ok":true}"#, false).await;
         }
+        ("/api/update/status", "GET") | ("/api/update/status", "HEAD") => {
+            if !guard_local_admin(&mut stream, &req.headers, &remote_ip, false, &net_info).await {
+                return;
+            }
+            let status = shared.updater.status_snapshot();
+            match serde_json::to_string(&status) {
+                Ok(body) => {
+                    write_json_response(&mut stream, 200, "OK", &body, head_only).await;
+                }
+                Err(_) => {
+                    write_json_response(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        r#"{"ok":false}"#,
+                        head_only,
+                    )
+                    .await;
+                }
+            }
+        }
+        ("/api/update/config", "POST") => {
+            if !guard_local_admin(&mut stream, &req.headers, &remote_ip, true, &net_info).await {
+                return;
+            }
+            let Some(body) = parse_json_request_body(&mut stream, &req.headers, req.trailing).await
+            else {
+                return;
+            };
+            let Some(mode) = body
+                .get("mode")
+                .and_then(Value::as_str)
+                .and_then(crate::updater::UpdateMode::parse)
+            else {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    r#"{"ok":false,"error":"Invalid update mode"}"#,
+                    false,
+                )
+                .await;
+                return;
+            };
+            match shared.updater.set_mode(mode) {
+                Ok(status) => match serde_json::to_string(&status) {
+                    Ok(resp) => {
+                        write_json_response(&mut stream, 200, "OK", &resp, false).await;
+                    }
+                    Err(_) => {
+                        write_json_response(
+                            &mut stream,
+                            500,
+                            "Internal Server Error",
+                            r#"{"ok":false}"#,
+                            false,
+                        )
+                        .await;
+                    }
+                },
+                Err(err) => {
+                    let resp = json!({ "ok": false, "error": err }).to_string();
+                    write_json_response(&mut stream, 500, "Internal Server Error", &resp, false)
+                        .await;
+                }
+            }
+        }
+        ("/api/update/check", "POST") => {
+            if !guard_local_admin(&mut stream, &req.headers, &remote_ip, true, &net_info).await {
+                return;
+            }
+            if parse_json_request_body(&mut stream, &req.headers, req.trailing)
+                .await
+                .is_none()
+            {
+                return;
+            }
+            let result = shared.updater.trigger_check();
+            let (code, reason) = if result.started {
+                (202, "Accepted")
+            } else {
+                (200, "OK")
+            };
+            match serde_json::to_string(&result.status) {
+                Ok(resp) => {
+                    write_json_response(&mut stream, code, reason, &resp, false).await;
+                }
+                Err(_) => {
+                    write_json_response(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        r#"{"ok":false}"#,
+                        false,
+                    )
+                    .await;
+                }
+            }
+        }
+        ("/api/update/open", "POST") => {
+            if !guard_local_admin(&mut stream, &req.headers, &remote_ip, true, &net_info).await {
+                return;
+            }
+            if parse_json_request_body(&mut stream, &req.headers, req.trailing)
+                .await
+                .is_none()
+            {
+                return;
+            }
+            let result = shared.updater.trigger_open();
+            let (code, reason) = if result.started {
+                (202, "Accepted")
+            } else {
+                (200, "OK")
+            };
+            match serde_json::to_string(&result.status) {
+                Ok(resp) => {
+                    write_json_response(&mut stream, code, reason, &resp, false).await;
+                }
+                Err(_) => {
+                    write_json_response(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        r#"{"ok":false}"#,
+                        false,
+                    )
+                    .await;
+                }
+            }
+        }
+        ("/api/update/cancel", "POST") => {
+            if !guard_local_admin(&mut stream, &req.headers, &remote_ip, true, &net_info).await {
+                return;
+            }
+            if parse_json_request_body(&mut stream, &req.headers, req.trailing)
+                .await
+                .is_none()
+            {
+                return;
+            }
+            let status = shared.updater.trigger_cancel();
+            match serde_json::to_string(&status) {
+                Ok(resp) => {
+                    write_json_response(&mut stream, 200, "OK", &resp, false).await;
+                }
+                Err(_) => {
+                    write_json_response(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        r#"{"ok":false}"#,
+                        false,
+                    )
+                    .await;
+                }
+            }
+        }
+        ("/api/update/install", "POST") => {
+            if !guard_local_admin(&mut stream, &req.headers, &remote_ip, true, &net_info).await {
+                return;
+            }
+            if parse_json_request_body(&mut stream, &req.headers, req.trailing)
+                .await
+                .is_none()
+            {
+                return;
+            }
+            let result = shared.updater.trigger_install();
+            let reason = match result.http_status {
+                202 => "Accepted",
+                409 => "Conflict",
+                _ => "OK",
+            };
+            match serde_json::to_string(&result.status) {
+                Ok(resp) => {
+                    write_json_response(&mut stream, result.http_status, reason, &resp, false)
+                        .await;
+                }
+                Err(_) => {
+                    write_json_response(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        r#"{"ok":false}"#,
+                        false,
+                    )
+                    .await;
+                }
+            }
+        }
         ("/api/shutdown", "POST") => {
             if !guard_local_admin(&mut stream, &req.headers, &remote_ip, true, &net_info).await {
                 return;
             }
-            shared.shutdown_flag.store(true, Ordering::Release);
-            shared.shutdown_notify.notify_waiters();
+            shared.request_shutdown();
             write_json_response(&mut stream, 200, "OK", r#"{"ok":true}"#, false).await;
         }
         _ => {
@@ -4523,6 +4749,168 @@ mod tests {
                 .iter()
                 .any(|p| p.device_id == "legit-peer" && p.ip == "192.168.1.50")
         );
+
+        srv.close().await;
+        Ok(())
+    }
+
+    async fn raw_http_call(
+        port: u16,
+        request: &str,
+    ) -> Result<(u16, String), Box<dyn std::error::Error>> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+        stream.write_all(request.as_bytes()).await?;
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await?;
+        let text = String::from_utf8(resp)?;
+        let status_line = text.lines().next().unwrap_or("");
+        let code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        Ok((code, body))
+    }
+
+    #[tokio::test]
+    async fn update_api_enforces_local_admin_and_validates_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut srv = FlipPadServer::start(ServerConfig {
+            host: String::from("127.0.0.1"),
+            tcp_host: String::from("127.0.0.1"),
+            port: 0,
+            tcp_port: 0,
+            web_port: 0,
+            dry_run: true,
+            quiet: true,
+            beacon: false,
+            data_dir: None,
+            ..ServerConfig::default()
+        })
+        .await?;
+        let web_port = srv.ports().web;
+
+        // Default status on loopback.
+        let (code, body) = raw_http_call(
+            web_port,
+            &format!("GET /api/update/status HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\n\r\n"),
+        )
+        .await?;
+        assert_eq!(code, 200);
+        let status: Value = serde_json::from_str(&body)?;
+        assert_eq!(status["currentVersion"], SERVER_VERSION);
+        assert_eq!(status["mode"], "notify");
+        assert_eq!(status["state"], "idle");
+        assert_eq!(status["cancelled"], false);
+        assert!(status["countdownSec"].is_null());
+
+        // Cross-site GET rejected.
+        let (code, _) = raw_http_call(
+            web_port,
+            &format!(
+                "GET /api/update/status HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+            ),
+        )
+        .await?;
+        assert_eq!(code, 403);
+
+        // Cross-site POST /api/update/config rejected.
+        let payload = r#"{"mode":"manual"}"#;
+        let (code, _) = raw_http_call(
+            web_port,
+            &format!(
+                "POST /api/update/config HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        )
+        .await?;
+        assert_eq!(code, 403);
+
+        // Non-JSON content-type rejected.
+        let (code, _) = raw_http_call(
+            web_port,
+            &format!(
+                "POST /api/update/config HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        )
+        .await?;
+        assert_eq!(code, 415);
+
+        // Invalid mode rejected with 400.
+        let bad = r#"{"mode":"bogus"}"#;
+        let (code, _) = raw_http_call(
+            web_port,
+            &format!(
+                "POST /api/update/config HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad}",
+                bad.len()
+            ),
+        )
+        .await?;
+        assert_eq!(code, 400);
+
+        // Valid loopback JSON accepted.
+        let (code, body) = raw_http_call(
+            web_port,
+            &format!(
+                "POST /api/update/config HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        )
+        .await?;
+        assert_eq!(code, 200);
+        let updated: Value = serde_json::from_str(&body)?;
+        assert_eq!(updated["mode"], "manual");
+
+        // Valid loopback POST /api/update/open in manual mode -> no-op 200.
+        let (code, body) = raw_http_call(
+            web_port,
+            &format!(
+                "POST /api/update/open HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        )
+        .await?;
+        assert_eq!(code, 200);
+        let open_resp: Value = serde_json::from_str(&body)?;
+        assert_eq!(open_resp["state"], "idle");
+
+        // Cross-site POST /api/update/cancel rejected.
+        let (code, _) = raw_http_call(
+            web_port,
+            &format!(
+                "POST /api/update/cancel HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        )
+        .await?;
+        assert_eq!(code, 403);
+
+        // Valid loopback POST /api/update/cancel sets cancelled: true.
+        let (code, body) = raw_http_call(
+            web_port,
+            &format!(
+                "POST /api/update/cancel HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        )
+        .await?;
+        assert_eq!(code, 200);
+        let cancel_resp: Value = serde_json::from_str(&body)?;
+        assert_eq!(cancel_resp["cancelled"], true);
+
+        // Install rejected in dry-run mode (never executes installer).
+        let (code, body) = raw_http_call(
+            web_port,
+            &format!(
+                "POST /api/update/install HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        )
+        .await?;
+        assert_eq!(code, 409);
+        let install_resp: Value = serde_json::from_str(&body)?;
+        assert!(install_resp["error"].as_str().is_some());
 
         srv.close().await;
         Ok(())

@@ -37,6 +37,12 @@ enum class GamepadLayoutPreset(val label: String) {
     CUSTOM("Custom"),
 }
 
+enum class UpdateMode(val label: String) {
+    AUTO_INSTALL("Auto install"),
+    NOTIFY_ONLY("Notify only"),
+    MANUAL("Manual"),
+}
+
 data class FlipPadSettings(
     val targetOs: TargetOs = TargetOs.WINDOWS,
     val descriptorProfile: HidDescriptorProfile = HidDescriptorProfile.COMBO_ALL,
@@ -62,6 +68,8 @@ data class FlipPadSettings(
     val wifiPort: Int = DiscoveredHost.DEFAULT_WIRE_PORT,
     val usbPort: Int = DiscoveredHost.DEFAULT_WIRE_PORT,
     val imeQuickBarKeys: List<String> = DEFAULT_IME_QUICK_BAR_KEYS,
+    val updateMode: UpdateMode = UpdateMode.NOTIFY_ONLY,
+    val lastUpdateCheckMs: Long = 0L,
 ) {
     companion object {
         val DEFAULT_IME_QUICK_BAR_KEYS: List<String> = listOf(
@@ -437,6 +445,7 @@ class FlipPadPrefs(context: Context) {
         wifiPort = s.wifiPort.coerceIn(1, 65535),
         usbPort = s.usbPort.coerceIn(1, 65535),
         imeQuickBarKeys = s.imeQuickBarKeys.ifEmpty { FlipPadSettings.DEFAULT_IME_QUICK_BAR_KEYS },
+        lastUpdateCheckMs = s.lastUpdateCheckMs.coerceAtLeast(0L),
     )
 
     private fun encodeSettings(s: FlipPadSettings): JSONObject {
@@ -467,6 +476,8 @@ class FlipPadPrefs(context: Context) {
         val keysArr = JSONArray()
         for (k in s.imeQuickBarKeys) keysArr.put(k)
         obj.put("imeQuickBarKeys", keysArr)
+        obj.put("updateMode", s.updateMode.name)
+        obj.put("lastUpdateCheckMs", s.lastUpdateCheckMs)
         return obj
     }
 
@@ -510,6 +521,8 @@ class FlipPadPrefs(context: Context) {
                 wifiPort = obj.optInt("wifiPort", defaults.wifiPort),
                 usbPort = obj.optInt("usbPort", defaults.usbPort),
                 imeQuickBarKeys = quickKeys,
+                updateMode = enumOrDefault(obj.optString("updateMode"), defaults.updateMode),
+                lastUpdateCheckMs = obj.optLong("lastUpdateCheckMs", defaults.lastUpdateCheckMs),
             )
         )
     }

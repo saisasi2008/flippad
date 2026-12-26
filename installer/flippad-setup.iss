@@ -6,7 +6,7 @@
   #ifdef MyAppVersion
     #define AppVersion MyAppVersion
   #else
-    #define AppVersion "1.0.3"
+    #define AppVersion "1.0.4"
   #endif
 #endif
 #ifndef StageDir
@@ -76,6 +76,7 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""F
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""FlipPad Companion HTTPS/WSS Public (37286)"""; Flags: runhidden waituntilterminated; Tasks: firewallpublic
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""FlipPad Companion HTTPS/WSS Public (37286)"" dir=in action=allow protocol=TCP localport=37286 profile=public"; Flags: runhidden waituntilterminated; Tasks: firewallpublic
 Filename: "{app}\FlipPad.exe"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\FlipPad.exe"; Parameters: "--minimized"; Flags: nowait runasoriginaluser; Check: ShouldRelaunchAfterUpdate
 
 [UninstallRun]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""FlipPad Companion UDP (37284)"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFirewallUDP"
@@ -84,3 +85,9 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""FlipPad Companion UDP Public (37284)"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFirewallUDPPublic"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""FlipPad Companion Web/WS Public (37285)"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFirewallTCPPublic"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""FlipPad Companion HTTPS/WSS Public (37286)"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFirewallHTTPSPublic"
+
+[Code]
+function ShouldRelaunchAfterUpdate(): Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;

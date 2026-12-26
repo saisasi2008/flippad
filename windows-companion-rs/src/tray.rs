@@ -77,6 +77,7 @@ mod platform {
     const IDM_OPEN_CONTROL: usize = 1001;
     const IDM_OPEN_WEB: usize = 1002;
     const IDM_RELEASE_INPUTS: usize = 1003;
+    const IDM_CHECK_UPDATES: usize = 1006;
     const IDM_FIREWALL: usize = 1004;
     const IDM_QUIT: usize = 1005;
 
@@ -827,8 +828,26 @@ mod platform {
             return;
         }
 
-        // SAFETY: `menu.0` is a valid popup menu and all item label pointers are static
-        // NUL-terminated UTF-16 literals.
+        let (update_label, update_ready_or_avail) = state
+            .server_weak
+            .upgrade()
+            .map(|srv| {
+                let snap = srv.updater().status_snapshot();
+                let is_actionable = matches!(
+                    snap.state,
+                    crate::updater::UpdateState::Available | crate::updater::UpdateState::Ready
+                );
+                if is_actionable && let Some(ver) = snap.latest_version {
+                    (format!("Update to v{ver}"), true)
+                } else {
+                    (String::from("Check for Updates"), false)
+                }
+            })
+            .unwrap_or_else(|| (String::from("Check for Updates"), false));
+        let wide_update_label = to_wide_nul(&update_label);
+
+        // SAFETY: `menu.0` is a valid popup menu, all static item label pointers are
+        // NUL-terminated UTF-16 literals, and `wide_update_label` stays alive across `AppendMenuW`.
         unsafe {
             let _ = AppendMenuW(
                 menu.0,
@@ -850,6 +869,12 @@ mod platform {
                 w!("Release Stuck Keys / Inputs"),
             );
             let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, ptr::null());
+            let _ = AppendMenuW(
+                menu.0,
+                MF_STRING,
+                IDM_CHECK_UPDATES,
+                wide_update_label.as_ptr(),
+            );
             let _ = AppendMenuW(
                 menu.0,
                 MF_STRING,
@@ -894,6 +919,16 @@ mod platform {
                         "Released all held keys, mouse buttons, and gamepad controls.",
                         false,
                     );
+                }
+            }
+            IDM_CHECK_UPDATES => {
+                if let Some(srv) = state.server_weak.upgrade() {
+                    if update_ready_or_avail {
+                        let _ = srv.updater().trigger_install();
+                    } else {
+                        let _ = srv.updater().trigger_check();
+                    }
+                    open_control_window(state.web_port);
                 }
             }
             IDM_FIREWALL => run_firewall_setup(),
@@ -1160,6 +1195,26 @@ mod platform {
                 }
             }
         });
+
+        let pending_balloon = Arc::clone(&state.pending_balloon);
+        let notify_hwnd_slot = Arc::clone(&hwnd_slot);
+        server
+            .updater()
+            .set_notify_callback(Arc::new(move |title, body| {
+                *pending_balloon.lock().unwrap_or_else(|e| e.into_inner()) = Some(BalloonMessage {
+                    title,
+                    body,
+                    warning: false,
+                });
+                let raw_hwnd = notify_hwnd_slot.load(Ordering::SeqCst);
+                if raw_hwnd != 0 {
+                    // SAFETY: `raw_hwnd` is either 0 (cleared on `WM_DESTROY`) or a tray window
+                    // HWND; `PostMessageW` is thread-safe and safely returns FALSE if destroyed.
+                    unsafe {
+                        let _ = PostMessageW(raw_hwnd as HWND, WM_APP_BALLOON, 0, 0);
+                    }
+                }
+            }));
 
         // Release strong `Arc<FlipPadServer>` inside `run_tray_loop_with_shutdown` so only
         // `main()` holds a strong count during teardown (unless a worker temporarily upgrades).
