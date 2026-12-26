@@ -196,7 +196,7 @@ async fn udp_server_discover_hello_ping_input_battery_and_close_release() -> Tes
         assert_eq!(welcome["t"], "welcome");
         assert_eq!(welcome["pinOk"], true);
         assert_eq!(welcome["os"], "windows");
-        assert_eq!(welcome["version"], "1.0.1");
+        assert_eq!(welcome["version"], "1.0.2");
         assert!(welcome["vigem"].is_boolean());
 
         // ping -> pong
@@ -469,7 +469,7 @@ async fn http_web_ui_traversal_guard_api_info_and_ws_upgrade() -> TestResult {
                 .get("content-type")
                 .is_some_and(|ct| ct.contains("text/html"))
         );
-        assert!(home.body.contains("FLIPPAD"));
+        assert!(home.body.contains("FLIP-PAD"));
 
         let css = http_get(ports.web, "/style.css").await?;
         assert_eq!(css.status, 200);

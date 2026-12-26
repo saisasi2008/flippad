@@ -1,277 +1,229 @@
 (() => {
   'use strict';
 
-  const STORAGE_PIN = 'flippad_web_pin';
-  const STORAGE_STEAM = 'flippad_web_steam_layout';
+  const STORAGE = {
+    pin: 'flippad_web_pin',
+    layout: 'flippad_web_layout_v2',
+    customLayouts: 'flippad_web_custom_layouts_v2',
+    glyph: 'flippad_web_glyph',
+    macros: 'flippad_web_macros_v2',
+    quickChips: 'flippad_web_quick_chips_v2',
+    settings: 'flippad_web_settings_v2',
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function svgEl(tag, attrs) {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      node.setAttribute(k, String(v));
+    }
+    return node;
+  }
+
+  function loadJson(storage, key, fallback) {
+    try {
+      const raw = storage.getItem(key);
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw);
+      return parsed ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function saveJson(storage, key, val) {
+    try { storage.setItem(key, JSON.stringify(val)); } catch {}
+  }
+
+  // ===== Settings & Feedback =====
+  const defaultSettings = { sens: 1.6, scrollSens: 1.0, haptics: true, sound: 'off' };
+  const settings = Object.assign({}, defaultSettings, loadJson(localStorage, STORAGE.settings, {}));
+  function persistSettings() { saveJson(localStorage, STORAGE.settings, settings); }
+
+  let audioCtx = null;
+  function playKeySound(profile) {
+    const mode = profile || settings.sound;
+    if (!mode || mode === 'off') return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!audioCtx) audioCtx = new AC();
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      const cfg = {
+        blue:  { type: 'square',   f0: 2100, f1: 680, dur: 0.022, vol: 0.06 },
+        brown: { type: 'triangle', f0: 950,  f1: 310, dur: 0.028, vol: 0.07 },
+        red:   { type: 'sine',     f0: 420,  f1: 160, dur: 0.025, vol: 0.05 },
+        thock: { type: 'triangle', f0: 360,  f1: 110, dur: 0.042, vol: 0.11 },
+      }[mode] || { type: 'triangle', f0: 600, f1: 200, dur: 0.025, vol: 0.05 };
+      osc.type = cfg.type;
+      osc.frequency.setValueAtTime(cfg.f0, now);
+      osc.frequency.exponentialRampToValueAtTime(cfg.f1, now + cfg.dur);
+      gain.gain.setValueAtTime(cfg.vol, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + cfg.dur);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + cfg.dur + 0.005);
+    } catch {}
+  }
+
+  function tick(withSound) {
+    if (settings.haptics && navigator.vibrate) {
+      try { navigator.vibrate(10); } catch {}
+    }
+    if (withSound) playKeySound();
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const t = $('toast');
+    if (!t) return;
+    t.textContent = msg;
+    t.classList.remove('hidden');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.add('hidden'), 2200);
+  }
+
+  // ===== Diagnostics Log =====
+  const diagLines = [];
+  function logDiag(tag, msg) {
+    const d = new Date();
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    diagLines.push(`${hh}:${mm}:${ss} [${tag}] ${msg}`);
+    if (diagLines.length > 80) diagLines.shift();
+    const box = $('diagLog');
+    if (box) {
+      box.textContent = diagLines.join('\n');
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  // ===== Connection & State =====
   let ws = null;
   let reconnectTimer = null;
   let pingTimer = null;
   let pendingCountdownTimer = null;
   let pendingExpiresAt = 0;
-  let pinRequired = false;
   let authenticated = false;
   let eventCount = 0;
+  let activeHostInfo = null;
+  let activeForegroundApp = '';
 
-  // Input state
   let mouseButtons = 0;
   let latchedMod = 0;
+  let keyTapSeq = 0;
+  let gpSeq = 0;
   let gpState = { lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, dx: 0, dy: 0, btn: 0 };
   let gpTimer = null;
-  let sens = 1.6;
-  const activePaddleKeys = new Map(); // paddleId -> { hid, mod }
+  const activePaddleKeys = new Map();
+  const activeDpadPointers = new Map();
+  const activeRemapKeys = new Map();
 
-  // Steam Pad default layout (normalized x/y %, scale, mode, paddle keys)
-  const PADDLE_KEY_MAP = {
-    SPACE: { hid: 0x2C, mod: 0, short: 'SPC' },
-    SHIFT: { hid: 0, mod: 2, short: 'SHF' },
-    CTRL: { hid: 0, mod: 1, short: 'CTL' },
-    E: { hid: 0x08, mod: 0, short: 'E' },
-    R: { hid: 0x15, mod: 0, short: 'R' },
-    Q: { hid: 0x14, mod: 0, short: 'Q' },
-    F: { hid: 0x09, mod: 0, short: 'F' },
-    C: { hid: 0x06, mod: 0, short: 'C' },
-    TAB: { hid: 0x2B, mod: 0, short: 'TAB' },
-    ESC: { hid: 0x29, mod: 0, short: 'ESC' },
-  };
-
-  function defaultSteamLayout() {
-    return {
-      mode: 'steam',
-      slots: {
-        dpad: { x: 19, y: 14, s: 1 },
-        abxy: { x: 81, y: 14, s: 1 },
-        lstick: { x: 22, y: 42, s: 0.9 },
-        rstick: { x: 78, y: 42, s: 0.9 },
-        lpad: { x: 24, y: 71, s: 1, padMode: 'scroll' },
-        rpad: { x: 76, y: 71, s: 1, padMode: 'look' },
-        l4: { x: 14, y: 92, s: 1, key: 'SPACE' },
-        l5: { x: 36, y: 92, s: 1, key: 'SHIFT' },
-        r5: { x: 64, y: 92, s: 1, key: 'R' },
-        r4: { x: 86, y: 92, s: 1, key: 'E' },
-      },
-    };
-  }
-
-  const hasPaddleKey = (k) => typeof k === 'string' && Object.prototype.hasOwnProperty.call(PADDLE_KEY_MAP, k);
-
-  function loadSteamLayout() {
-    const def = defaultSteamLayout();
+  function send(obj) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     try {
-      const raw = localStorage.getItem(STORAGE_STEAM);
-      if (!raw) return def;
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== 'object') return def;
-      const out = defaultSteamLayout();
-      if (parsed.mode === 'std' || parsed.mode === 'steam') out.mode = parsed.mode;
-      if (parsed.slots && typeof parsed.slots === 'object') {
-        for (const [id, base] of Object.entries(out.slots)) {
-          const saved = parsed.slots[id];
-          if (!saved || typeof saved !== 'object') continue;
-          if (Number.isFinite(saved.x)) base.x = Math.max(8, Math.min(92, saved.x));
-          if (Number.isFinite(saved.y)) base.y = Math.max(6, Math.min(95, saved.y));
-          if (Number.isFinite(saved.s)) base.s = Math.max(0.6, Math.min(1.5, saved.s));
-          if (base.padMode && (saved.padMode === 'scroll' || saved.padMode === 'look' || saved.padMode === 'dpad')) {
-            base.padMode = saved.padMode;
-          }
-          if (base.key && hasPaddleKey(saved.key)) {
-            base.key = saved.key;
-          }
-        }
+      ws.send(JSON.stringify(obj));
+      if (obj.t !== 'ping' && obj.t !== 'telemetry') {
+        eventCount += 1;
+        const ev = $('infoEvents');
+        if (ev) ev.textContent = String(eventCount);
       }
-      return out;
+      return true;
     } catch {
-      return def;
+      return false;
     }
   }
-
-  let steamLayout = loadSteamLayout();
-  let steamEditing = false;
-  let selectedSlot = null;
-
-  function saveSteamLayout() {
-    try { localStorage.setItem(STORAGE_STEAM, JSON.stringify(steamLayout)); } catch {}
-  }
-
-  const $ = (id) => document.getElementById(id);
-  const connDot = $('connDot');
-  const hostBadge = $('hostBadge');
-  const rttBadge = $('rttBadge');
-  const authBanner = $('authBanner');
-  const pendingBanner = $('pendingBanner');
-  const pendingCode = $('pendingCode');
-  const pendingMsg = $('pendingMsg');
-  const alertBanner = $('alertBanner');
-  const alertText = $('alertText');
-  const pinInput = $('pinInput');
-  const quickPinInput = $('quickPinInput');
-  const pairStatus = $('pairStatus');
-  const infoEvents = $('infoEvents');
-
-  try {
-    const saved = sessionStorage.getItem(STORAGE_PIN) || '';
-    pinInput.value = saved;
-    quickPinInput.value = saved;
-  } catch {}
 
   function setStatus(state, text) {
-    connDot.className = 'dot' + (state === 'ok' ? ' ok' : state === 'warn' ? ' warn' : '');
-    hostBadge.textContent = text;
+    const pill = $('transportPill');
+    const badge = $('hostBadge');
+    const linkBadge = $('linkStateBadge');
+    if (pill) pill.className = 'transport-pill' + (state === 'ok' ? ' ok' : state === 'warn' ? ' warn' : ' err');
+    if (badge) badge.textContent = state === 'ok' ? 'WEB' : text;
+    if (linkBadge) {
+      linkBadge.textContent = state === 'ok' ? 'CONNECTED' : text;
+      linkBadge.className = 'micro-badge ' + (state === 'ok' ? 'green' : state === 'warn' ? 'amber' : '');
+    }
   }
 
-  function showAlert(message) {
-    alertText.textContent = message;
-    alertBanner.classList.remove('hidden');
+  function showAlert(msg) {
+    const b = $('alertBanner');
+    const t = $('alertText');
+    if (t) t.textContent = msg;
+    if (b) b.classList.remove('hidden');
   }
-
   function clearAlert() {
-    alertBanner.classList.add('hidden');
-    alertText.textContent = '';
+    const b = $('alertBanner');
+    if (b) b.classList.add('hidden');
   }
+  $('alertClose')?.addEventListener('click', clearAlert);
 
   function clearPending() {
-    if (pendingCountdownTimer) {
-      clearInterval(pendingCountdownTimer);
-      pendingCountdownTimer = null;
-    }
-    pendingExpiresAt = 0;
-    pendingBanner.classList.add('hidden');
-    pendingCode.textContent = '----';
+    if (pendingCountdownTimer) { clearInterval(pendingCountdownTimer); pendingCountdownTimer = null; }
+    $('pendingBanner')?.classList.add('hidden');
   }
 
   function showPending(code, timeoutSec) {
     clearAlert();
-    authBanner.classList.add('hidden');
-    const cleanCode = code || '----';
-    pendingCode.textContent = cleanCode;
-    pendingBanner.classList.remove('hidden');
-    setStatus('warn', 'APPROVAL');
-
-    if (pendingCountdownTimer) {
-      clearInterval(pendingCountdownTimer);
-      pendingCountdownTimer = null;
-    }
-
-    const sec = Number.isFinite(timeoutSec) && timeoutSec > 0 ? Math.round(timeoutSec) : 0;
-    if (sec > 0) {
-      pendingExpiresAt = Date.now() + sec * 1000;
-      const updateText = () => {
-        const left = Math.max(0, Math.ceil((pendingExpiresAt - Date.now()) / 1000));
-        if (left > 0) {
-          const txt = `Match ${cleanCode} on your PC and click Allow (${left}s left).`;
-          pendingMsg.textContent = txt;
-          pairStatus.textContent = txt;
-        } else {
-          pendingMsg.textContent = 'Approval window expired. Tap Connect to try again.';
-          pairStatus.textContent = 'Approval window expired. Tap Connect to try again.';
-          clearInterval(pendingCountdownTimer);
-          pendingCountdownTimer = null;
-        }
-      };
-      updateText();
-      pendingCountdownTimer = setInterval(updateText, 1000);
-    } else {
-      const txt = `Match ${cleanCode} on your PC and click Allow.`;
-      pendingMsg.textContent = txt;
-      pairStatus.textContent = txt;
-    }
+    $('authBanner')?.classList.add('hidden');
+    $('pendingBanner')?.classList.remove('hidden');
+    if ($('pendingCode')) $('pendingCode').textContent = code || '----';
+    pendingExpiresAt = Date.now() + ((typeof timeoutSec === 'number' && timeoutSec > 0 ? timeoutSec : 30) * 1000);
+    const update = () => {
+      const rem = Math.max(0, Math.ceil((pendingExpiresAt - Date.now()) / 1000));
+      const msg = $('pendingMsg');
+      if (msg) msg.textContent = rem > 0 ? `Match this code on your PC and click Allow (${rem}s left).` : 'Waiting for approval…';
+    };
+    update();
+    if (pendingCountdownTimer) clearInterval(pendingCountdownTimer);
+    pendingCountdownTimer = setInterval(update, 1000);
+    setStatus('warn', 'APPROVE');
+    if ($('pairStatus')) $('pairStatus').textContent = `Verify code ${code || '----'} on your PC and click Allow.`;
+    logDiag('PAIR', `Pending approval code ${code || '----'}`);
   }
 
   function rejectedMessage(reason) {
-    switch (String(reason || '').toLowerCase()) {
-      case 'blocked':
-        return 'This device is blocked on your PC. Open FlipPad on the PC to unblock it.';
-      case 'revoked':
-        return 'Access for this device was revoked on your PC. Re-pair from the PC to continue.';
-      default:
-        return 'Pairing request was denied on your PC. Tap Connect to try again.';
-    }
+    if (reason === 'blocked') return 'This browser is blocked on the PC. Unblock it in the PC Control Window.';
+    if (reason === 'revoked') return 'Access was revoked on the PC. Re-pair to reconnect.';
+    if (reason === 'timeout') return 'Pairing request expired. Tap Connect to try again.';
+    return 'Pairing request was denied on the PC.';
   }
 
-  let activeTab = 'pad';
-  let gpSeq = 0;
-  function send(msg) {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-    ws.send(JSON.stringify(msg));
-    if (msg.t !== 'ping' && msg.t !== 'hello') {
-      eventCount++;
-      if (activeTab === 'link') infoEvents.textContent = String(eventCount);
-    }
-    return true;
-  }
-
-  function sendHello(pinVal) {
-    const pin = (pinVal !== undefined ? pinVal : pinInput.value).trim();
-    try { sessionStorage.setItem(STORAGE_PIN, pin); } catch {}
-    pinInput.value = pin;
-    quickPinInput.value = pin;
+  function sendHello(pinOverride) {
+    const pin = (pinOverride !== undefined ? pinOverride : ($('pinInput')?.value || '')).trim();
+    try { sessionStorage.setItem(STORAGE.pin, pin); } catch {}
+    if ($('pinInput')) $('pinInput').value = pin;
+    if ($('quickPinInput')) $('quickPinInput').value = pin;
     clearAlert();
-    send({ t: 'hello', name: 'FlipPad Web', proto: 1, pin });
-  }
-
-  function emitPaddleKeyState() {
-    let mod = 0;
-    const keys = [];
-    for (const k of activePaddleKeys.values()) {
-      mod |= k.mod;
-      if (k.hid && !keys.includes(k.hid) && keys.length < 6) keys.push(k.hid);
-    }
-    // Combine any active user latch while a paddle is pressed without clearing latchedMod on release
-    if (keys.length > 0 || mod !== 0) {
-      mod |= latchedMod;
-    }
-    send({ t: 'key', mod, keys });
-  }
-
-  const activeDpadPointers = new Map();
-  let clipDirty = false;
-  let clipOverwriteConfirm = false;
-
-  function releaseAllInputs() {
-    if (gpTimer) {
-      clearInterval(gpTimer);
-      gpTimer = null;
-    }
-    activeDpadPointers.clear();
-    if (mouseButtons !== 0) {
-      mouseButtons = 0;
-      send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: 0 });
-    }
-    document.querySelectorAll('.mbtn.pressed').forEach((b) => b.classList.remove('pressed'));
-    if (activePaddleKeys.size > 0 || latchedMod !== 0) {
-      activePaddleKeys.clear();
-      latchedMod = 0;
-      send({ t: 'key', mod: 0, keys: [] });
-    }
-    document.querySelectorAll('.kbtn.mod').forEach((m) => {
-      m.classList.remove('active');
-      m.setAttribute('aria-pressed', 'false');
-    });
-    document.querySelectorAll('.paddle-btn.pressed').forEach((b) => b.classList.remove('pressed'));
-    if (gpState.btn || gpState.lx || gpState.ly || gpState.rx || gpState.ry || gpState.lt || gpState.rt || gpState.dx || gpState.dy) {
-      gpState = { lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, dx: 0, dy: 0, btn: 0 };
-      gpSeq += 1;
-      send({ t: 'gamepad', seq: gpSeq, ...gpState });
-    }
-    document.querySelectorAll('.gbtn.pressed').forEach((b) => b.classList.remove('pressed'));
-    document.querySelectorAll('.stick-knob').forEach((k) => { k.style.transform = ''; });
+    const payload = { t: 'hello', name: 'FlipPad Web', proto: 1 };
+    if (pin) payload.pin = pin;
+    send(payload);
   }
 
   function connect() {
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-      ws.close();
-    }
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) ws.close();
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${location.host}/ws`;
-    setStatus('warn', 'CONNECTING');
-    clearPending();
-    pairStatus.textContent = 'Connecting to PC…';
-
-    const myWs = new WebSocket(url);
+    const myWs = new WebSocket(`${proto}//${location.host}/ws`);
     ws = myWs;
+    setStatus('warn', 'WAIT');
+    clearPending();
+    if ($('pairStatus')) $('pairStatus').textContent = 'Connecting to PC…';
+    logDiag('WS', `Connecting ${proto}//${location.host}/ws`);
+
     myWs.onopen = () => {
       if (ws !== myWs) return;
       clearAlert();
@@ -290,18 +242,19 @@
 
       if (msg.t === 'welcome') {
         authenticated = Boolean(msg.pinOk);
-        pinRequired = !authenticated;
         clearPending();
         if (msg.pinOk) {
           clearAlert();
-          setStatus('ok', msg.hostName || 'ONLINE');
-          authBanner.classList.add('hidden');
-          pairStatus.textContent = `Connected to ${msg.hostName || 'PC'} (${msg.os || 'windows'} v${msg.version || '1.0.0'})`;
+          setStatus('ok', 'WEB');
+          $('authBanner')?.classList.add('hidden');
+          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.2'})`;
+          if ($('pairStatus')) $('pairStatus').textContent = status;
+          logDiag('WS', status);
           send({ t: 'telemetry' });
         } else {
-          setStatus('warn', 'CODE NEEDED');
-          authBanner.classList.remove('hidden');
-          pairStatus.textContent = 'Enter the 4-digit pairing code shown on your PC.';
+          setStatus('warn', 'PIN');
+          $('authBanner')?.classList.remove('hidden');
+          if ($('pairStatus')) $('pairStatus').textContent = 'Enter the 4-digit pairing code shown on your PC.';
         }
         refreshInfo();
       } else if (msg.t === 'pair_pending') {
@@ -310,70 +263,42 @@
       } else if (msg.t === 'pair_rejected') {
         authenticated = false;
         clearPending();
-        authBanner.classList.add('hidden');
-        const reasonText = rejectedMessage(msg.reason);
-        setStatus('err', msg.reason === 'blocked' ? 'BLOCKED' : msg.reason === 'revoked' ? 'REVOKED' : 'DENIED');
-        pairStatus.textContent = reasonText;
-        showAlert(reasonText);
+        $('authBanner')?.classList.add('hidden');
+        const txt = rejectedMessage(msg.reason);
+        setStatus('err', msg.reason === 'blocked' ? 'BLOCKED' : 'DENIED');
+        if ($('pairStatus')) $('pairStatus').textContent = txt;
+        showAlert(txt);
+        logDiag('PAIR', txt);
       } else if (msg.t === 'pong' && typeof msg.ts === 'number') {
         const rtt = Math.max(0, Date.now() - msg.ts);
-        rttBadge.textContent = `${rtt} ms`;
+        if ($('rttBadge')) $('rttBadge').textContent = `${rtt}ms`;
       } else if (msg.t === 'telemetry') {
-        const cpuRam = $('infoCpuRam');
-        const pcBat = $('infoPcBat');
-        const activeApp = $('infoActiveApp');
-        if (cpuRam) cpuRam.textContent = `${msg.cpu ?? '-'}% CPU / ${msg.ram ?? '-'}% RAM`;
-        if (pcBat) pcBat.textContent = msg.bat >= 0 ? `${msg.bat}%${msg.ac ? ' (AC)' : ''}` : 'Desktop (AC)';
-        if (activeApp) {
-          const elevTag = msg.elevated ? ' (Elevated window)' : '';
-          activeApp.textContent = (msg.app || '-') + elevTag;
+        if ($('infoCpuRam')) $('infoCpuRam').textContent = `${msg.cpu ?? '-'}% CPU / ${msg.ram ?? '-'}% RAM`;
+        if ($('infoPcBat')) $('infoPcBat').textContent = msg.bat >= 0 ? `${msg.bat}%${msg.ac ? ' (AC)' : ''}` : 'Desktop (AC)';
+        if ($('infoActiveApp')) $('infoActiveApp').textContent = (msg.app || '-') + (msg.elevated ? ' (Elevated)' : '');
+        const appName = (msg.app || '').trim();
+        if (appName !== activeForegroundApp) {
+          activeForegroundApp = appName;
+          renderAppProfiles();
         }
       } else if (msg.t === 'clipboard') {
-        const clipInput = $('clipInput');
-        const clipStatus = $('clipStatus');
-        const incoming = msg.text || '';
-        if (clipInput && clipDirty && clipInput.value && clipInput.value !== incoming && !clipOverwriteConfirm) {
-          clipOverwriteConfirm = true;
-          if (clipStatus) clipStatus.textContent = 'Unsaved text in box — tap Pull again to overwrite';
-        } else {
-          if (clipInput) clipInput.value = incoming;
-          clipDirty = false;
-          clipOverwriteConfirm = false;
-          if (clipStatus) clipStatus.textContent = incoming ? `Pulled ${incoming.length} chars from PC` : 'PC clipboard is empty';
-        }
+        handleIncomingClipboard(msg.text || '');
       } else if (msg.t === 'clip_ack') {
-        const clipStatus = $('clipStatus');
-        if (clipStatus) clipStatus.textContent = msg.ok ? 'Pushed to PC clipboard' : 'Clipboard write blocked';
+        if ($('clipStatus')) $('clipStatus').textContent = msg.ok ? 'Pushed to PC clipboard' : 'Clipboard write blocked';
+        showToast(msg.ok ? 'Pushed to PC clipboard' : 'Clipboard write blocked');
       } else if (msg.t === 'error') {
         if (msg.code === 'AUTH_REQUIRED') {
           clearPending();
-          authBanner.classList.remove('hidden');
-          setStatus('warn', 'CODE NEEDED');
-          const txt = 'Enter the 4-digit pairing code shown on your PC.';
-          pairStatus.textContent = txt;
-          showAlert(txt);
+          $('authBanner')?.classList.remove('hidden');
+          setStatus('warn', 'PIN');
+          showAlert('Enter the 4-digit pairing code shown on your PC.');
         } else if (msg.code === 'RATE_LIMITED') {
-          const txt = 'Too many incorrect codes. Wait a moment before trying again.';
-          setStatus('warn', 'RATE LIMITED');
-          pairStatus.textContent = txt;
-          showAlert(txt);
-        } else if (msg.code === 'ECDH_FAILED') {
-          authenticated = false;
-          clearPending();
-          const txt = 'Secure handshake failed. Refresh this page or restart FlipPad on your PC.';
-          setStatus('err', 'HANDSHAKE ERR');
-          pairStatus.textContent = txt;
-          showAlert(txt);
-        } else if (msg.code === 'ENC_REQUIRED' || msg.code === 'ENC_INVALID' || msg.code === 'ENC_NOT_READY') {
-          const txt = 'Session security error. Refresh this page to reconnect.';
-          setStatus('err', 'SESSION ERR');
-          pairStatus.textContent = txt;
-          showAlert(txt);
+          setStatus('warn', 'WAIT');
+          showAlert('Too many wrong codes. Wait a moment and try again.');
         } else if (msg.msg || msg.code) {
-          const txt = msg.msg || `Request rejected (${msg.code}).`;
-          pairStatus.textContent = txt;
-          showAlert(txt);
+          showAlert(msg.msg || `Request rejected (${msg.code}).`);
         }
+        logDiag('ERR', msg.code || msg.msg || 'error');
       }
     };
 
@@ -382,19 +307,16 @@
       authenticated = false;
       releaseAllInputs();
       clearPending();
-      if (pingTimer) {
-        clearInterval(pingTimer);
-        pingTimer = null;
-      }
-      setStatus('err', 'OFFLINE');
-      rttBadge.textContent = '-- ms';
-      pairStatus.textContent = 'Disconnected. Reconnecting…';
+      if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+      setStatus('err', 'OFF');
+      if ($('rttBadge')) $('rttBadge').textContent = '--ms';
+      if ($('pairStatus')) $('pairStatus').textContent = 'Disconnected. Reconnecting…';
       reconnectTimer = setTimeout(connect, 2000);
     };
 
     myWs.onerror = () => {
       if (ws !== myWs) return;
-      setStatus('err', 'ERROR');
+      setStatus('err', 'ERR');
     };
   }
 
@@ -403,314 +325,1018 @@
       const res = await fetch('/api/info');
       if (!res.ok) return;
       const info = await res.json();
-      $('infoHost').textContent = info.hostName || '-';
-      $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.0'}`;
-      $('infoLan').textContent = (info.lanIps && info.lanIps.length) ? info.lanIps.join(', ') : '-';
-      $('infoTs').textContent = info.tailscaleIp || 'Not detected';
-      $('infoGamepad').textContent = info.vigem
-        ? `ViGEmBus (${info.gamepadMode})`
-        : `Keyboard mapping (${info.gamepadMode})`;
-      $('gameNote').textContent = info.vigem
-        ? 'ViGEmBus ready.'
-        : 'Keyboard mapping active when ViGEmBus is not installed.';
+      activeHostInfo = info;
+      if ($('infoHost')) $('infoHost').textContent = info.hostName || '-';
+      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.2'}`;
+      if ($('infoLan')) $('infoLan').textContent = (info.lanIps && info.lanIps.length) ? info.lanIps.join(', ') : '-';
+      if ($('infoTs')) $('infoTs').textContent = info.tailscaleIp || 'Not detected';
+      if ($('infoGamepad')) $('infoGamepad').textContent = info.vigem ? `ViGEmBus (${info.gamepadMode})` : `Keyboard (${info.gamepadMode})`;
+      if ($('gameNote')) $('gameNote').textContent = info.vigem ? 'ViGEmBus ready.' : 'Keyboard mapping active when ViGEmBus is not installed.';
     } catch {}
   }
 
-  // Clipboard buttons (bound immediately on init so they always work even before /api/info returns)
-  const clipInputEl = $('clipInput');
-  const clipPushBtn = $('clipPushBtn');
-  const clipPullBtn = $('clipPullBtn');
-  if (clipInputEl) {
-    clipInputEl.addEventListener('input', () => {
-      clipDirty = true;
-      clipOverwriteConfirm = false;
-    });
-  }
-  if (clipPushBtn) {
-    clipPushBtn.addEventListener('click', () => {
-      const val = (clipInputEl && clipInputEl.value) || '';
-      clipDirty = false;
-      clipOverwriteConfirm = false;
-      send({ t: 'clip_set', text: val });
-    });
-  }
-  if (clipPullBtn) {
-    clipPullBtn.addEventListener('click', () => {
-      send({ t: 'clip_get' });
-    });
+  // ===== Safety Release-All =====
+  function emitHeldKeys() {
+    let mod = 0;
+    const keys = [];
+    for (const k of [...activePaddleKeys.values(), ...activeRemapKeys.values()]) {
+      mod |= k.mod || 0;
+      if (k.hid && !keys.includes(k.hid) && keys.length < 6) keys.push(k.hid);
+    }
+    if (keys.length > 0 || mod !== 0) mod |= latchedMod;
+    send({ t: 'key', mod, keys });
   }
 
-  // Tabs
-  document.querySelectorAll('.tab').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const target = btn.dataset.tab;
-      if (target !== activeTab) releaseAllInputs();
-      activeTab = target;
-      document.querySelectorAll('.tab').forEach((t) => {
-        const on = t === btn;
-        t.classList.toggle('active', on);
-        t.setAttribute('aria-selected', on ? 'true' : 'false');
-      });
-      document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${target}`));
-      if (target === 'link') {
-        infoEvents.textContent = String(eventCount);
-        refreshInfo();
+  function releaseAllInputs() {
+    if (gpTimer) { clearInterval(gpTimer); gpTimer = null; }
+    activeDpadPointers.clear();
+    if (mouseButtons !== 0) {
+      mouseButtons = 0;
+      send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: 0 });
+    }
+    document.querySelectorAll('.hold-btn.pressed').forEach((b) => b.classList.remove('pressed'));
+    if (activePaddleKeys.size > 0 || activeRemapKeys.size > 0 || latchedMod !== 0) {
+      activePaddleKeys.clear();
+      activeRemapKeys.clear();
+      latchedMod = 0;
+      send({ t: 'key', mod: 0, keys: [] });
+    }
+    syncModButtons();
+    if (gpState.btn || gpState.lx || gpState.ly || gpState.rx || gpState.ry || gpState.lt || gpState.rt || gpState.dx || gpState.dy) {
+      gpState = { lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, dx: 0, dy: 0, btn: 0 };
+      gpSeq += 1;
+      send({ t: 'gamepad', seq: gpSeq, ...gpState });
+    }
+    document.querySelectorAll('.pressed').forEach((b) => b.classList.remove('pressed'));
+    document.querySelectorAll('.stick-knob').forEach((k) => { k.style.transform = ''; });
+  }
+
+  // ===== Tab Navigation =====
+  function switchTab(name) {
+    releaseAllInputs();
+    document.querySelectorAll('.tab').forEach((t) => {
+      const on = t.dataset.tab === name;
+      t.classList.toggle('active', on);
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    document.querySelectorAll('.panel').forEach((p) => {
+      p.classList.toggle('active', p.id === `panel-${name}`);
+    });
+    tick(false);
+  }
+  document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => switchTab(t.dataset.tab)));
+  $('transportPill')?.addEventListener('click', () => switchTab('link'));
+  $('brandBadge')?.addEventListener('click', () => switchTab('pad'));
+
+  // ===== OLED Dim & Battery =====
+  function toggleOled(force) {
+    const scrim = $('oledScrim');
+    const btn = $('oledBtn');
+    const active = force !== undefined ? force : scrim.classList.contains('hidden');
+    scrim.classList.toggle('hidden', !active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+  $('oledBtn')?.addEventListener('click', () => toggleOled());
+  $('oledScrim')?.addEventListener('click', () => toggleOled(false));
+  $('oledScrim')?.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') toggleOled(false); });
+
+  if (navigator.getBattery) {
+    navigator.getBattery().then((bat) => {
+      const upd = () => {
+        const pct = Math.round(bat.level * 100);
+        const pill = $('battPill');
+        if ($('battText')) $('battText').textContent = `${pct}%`;
+        if (pill) {
+          pill.classList.toggle('low', pct <= 15);
+          pill.classList.toggle('mid', pct > 15 && pct <= 35);
+        }
+      };
+      upd();
+      bat.addEventListener('levelchange', upd);
+      bat.addEventListener('chargingchange', upd);
+    }).catch(() => {});
+  }
+
+  // ===== Reusable Modal Sheet =====
+  function openModal(title, bodyBuilder, footButtons) {
+    $('modalTitle').textContent = title;
+    const body = $('modalBody');
+    const foot = $('modalFoot');
+    body.replaceChildren();
+    foot.replaceChildren();
+    bodyBuilder(body);
+    for (const btn of footButtons) {
+      const b = el('button', `hw-btn sm ${btn.cls || ''}`, btn.label);
+      b.type = 'button';
+      b.addEventListener('click', btn.onClick);
+      foot.appendChild(b);
+    }
+    $('modalBackdrop').classList.remove('hidden');
+  }
+  function closeModal() { $('modalBackdrop').classList.add('hidden'); }
+  $('modalCloseBtn')?.addEventListener('click', closeModal);
+  $('modalBackdrop')?.addEventListener('click', (e) => {
+    if (e.target === $('modalBackdrop')) closeModal();
+  });
+
+  // ===== Key / Chord Helpers (Matches Android HidCharMap + ActionSequenceParser) =====
+  const NAMED_KEYS = {
+    esc: 0x29, escape: 0x29, enter: 0x28, return: 0x28, tab: 0x2B,
+    backspace: 0x2A, bksp: 0x2A, space: 0x2C, spc: 0x2C, del: 0x4C, delete: 0x4C,
+    insert: 0x49, ins: 0x49, home: 0x4A, end: 0x4D, pgup: 0x4B, pageup: 0x4B,
+    pgdn: 0x4E, pagedown: 0x4E, right: 0x4F, left: 0x50, down: 0x51, up: 0x52,
+    prtscr: 0x46, printscreen: 0x46, psc: 0x46,
+    '-': 0x2D, '=': 0x2E, '[': 0x2F, ']': 0x30, '\\': 0x31, ';': 0x33, "'": 0x34,
+    '`': 0x35, ',': 0x36, '.': 0x37, '/': 0x38,
+  };
+  for (let i = 0; i < 26; i++) NAMED_KEYS[String.fromCharCode(97 + i)] = 0x04 + i;
+  for (let i = 1; i <= 9; i++) NAMED_KEYS[String(i)] = 0x1E + (i - 1);
+  NAMED_KEYS['0'] = 0x27;
+  for (let i = 1; i <= 12; i++) NAMED_KEYS[`f${i}`] = 0x3A + (i - 1);
+
+  const MOD_NAMES = { ctrl: 1, control: 1, lctrl: 1, mod: 1, shift: 2, shf: 2, lshift: 2, alt: 4, lalt: 4, win: 8, super: 8, meta: 8, gui: 8, cmd: 8 };
+  const CONSUMER_MAP = {
+    MUTE: 226, VOL_MUTE: 226, VOL_DOWN: 234, VOLUME_DOWN: 234, VOLDN: 234,
+    VOL_UP: 233, VOLUME_UP: 233, VOLUP: 233, PREV: 182, PREV_TRACK: 182,
+    PLAY_PAUSE: 205, PLAYPAUSE: 205, PLAY: 205, NEXT: 181, NEXT_TRACK: 181,
+    BRIGHT_DOWN: 112, BRIGHTNESS_DOWN: 112, BRIGHT_UP: 111, BRIGHTNESS_UP: 111,
+  };
+  const MOUSE_ALIAS = { CLICK_LEFT: 1, LCLICK: 1, CLICK_RIGHT: 2, RCLICK: 2, CLICK_MIDDLE: 4, MCLICK: 4, CLICK_BACK: 8, CLICK_FWD: 16 };
+
+  function tapHidKey(hid, mod, keepLatch) {
+    const useMod = (mod || 0) | latchedMod;
+    const seq = ++keyTapSeq;
+    send({ t: 'key', mod: useMod, keys: hid ? [hid] : [] });
+    setTimeout(() => {
+      if (seq === keyTapSeq && activePaddleKeys.size === 0 && activeRemapKeys.size === 0) {
+        send({ t: 'key', mod: 0, keys: [] });
       }
-    });
-  });
-
-  // Pairing buttons & Enter-key submit
-  const submitPair = () => {
-    if (ws && ws.readyState === WebSocket.OPEN) sendHello(pinInput.value);
-    else connect();
-  };
-  $('pairBtn').addEventListener('click', submitPair);
-  pinInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      submitPair();
+    }, 32);
+    if (!keepLatch && latchedMod !== 0) {
+      latchedMod = 0;
+      syncModButtons();
     }
-  });
+    tick(true);
+  }
 
-  const submitQuickPair = () => {
-    if (ws && ws.readyState === WebSocket.OPEN) sendHello(quickPinInput.value);
-    else {
-      pinInput.value = quickPinInput.value;
-      connect();
+  function parseToken(raw) {
+    const t = raw.trim();
+    if (!t) return null;
+    const dm = /^(?:(?:delay|wait):)?(\d+)(ms|s)$/i.exec(t);
+    if (dm) return { kind: 'delay', ms: Math.min(60000, Number(dm[1]) * (dm[2].toLowerCase() === 's' ? 1000 : 1)) };
+    const up = t.toUpperCase().replace(/[-\s]+/g, '_');
+    if (up === 'SLEEP') return { kind: 'system', cmd: 'sleep' };
+    if (CONSUMER_MAP[up]) return { kind: 'consumer', code: CONSUMER_MAP[up] };
+    if (MOUSE_ALIAS[up]) return { kind: 'click', btn: MOUSE_ALIAS[up] };
+
+    const parts = t === '+' ? ['+'] : t.split('+').map((s) => s.trim()).filter(Boolean);
+    let mod = 0;
+    const keys = [];
+    for (const p of parts) {
+      const low = p.toLowerCase();
+      if (MOD_NAMES[low]) { mod |= MOD_NAMES[low]; continue; }
+      const h = NAMED_KEYS[low];
+      if (h !== undefined) {
+        if (!keys.includes(h) && keys.length < 6) keys.push(h);
+      } else {
+        return null;
+      }
     }
-  };
-  $('quickPinBtn').addEventListener('click', submitQuickPair);
-  quickPinInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      submitQuickPair();
+    if (!mod && keys.length === 0) return null;
+    return { kind: 'key', mod, keys };
+  }
+
+  function parseMacroSequence(raw) {
+    const steps = [];
+    let buf = '';
+    const flush = () => { if (buf) { steps.push({ kind: 'text', text: buf }); buf = ''; } };
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (ch === '{') {
+        if (raw[i + 1] === '{') { buf += '{'; i++; continue; }
+        const close = raw.indexOf('}', i + 1);
+        if (close === -1) { buf += raw.slice(i); break; }
+        const tok = raw.slice(i + 1, close);
+        const step = parseToken(tok);
+        if (step) { flush(); steps.push(step); }
+        else buf += `{${tok}}`;
+        i = close;
+      } else if (ch === '}' && raw[i + 1] === '}') {
+        buf += '}'; i++;
+      } else {
+        buf += ch;
+      }
     }
-  });
+    flush();
+    return steps;
+  }
 
-  // Sensitivity
-  const sensSlider = $('sensSlider');
-  const sensVal = $('sensVal');
-  sensSlider.addEventListener('input', () => {
-    sens = parseFloat(sensSlider.value) || 1.6;
-    sensVal.textContent = `${sens.toFixed(1)}×`;
-  });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function runMacroSequence(raw, label) {
+    const steps = parseMacroSequence(raw);
+    if (steps.length === 0) return;
+    tick(false);
+    logDiag('MACRO', `${label || 'Run'}: ${raw}`);
+    for (const s of steps) {
+      if (s.kind === 'text') send({ t: 'text', s: s.text });
+      else if (s.kind === 'system') send({ t: 'system', cmd: s.cmd });
+      else if (s.kind === 'consumer') send({ t: 'consumer', code: s.code });
+      else if (s.kind === 'click') {
+        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons | s.btn });
+        await sleep(30);
+        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
+      } else if (s.kind === 'key') {
+        send({ t: 'key', mod: s.mod, keys: s.keys });
+        await sleep(45);
+        send({ t: 'key', mod: 0, keys: [] });
+        await sleep(25);
+      } else if (s.kind === 'delay') {
+        await sleep(Math.min(5000, s.ms));
+      }
+    }
+  }
 
-  // Touchpad (1-finger move + tap LMB, 2-finger scroll + tap RMB)
+  function runChipToken(chip) {
+    const wrapped = chip.startsWith('{') ? chip : `{${chip}}`;
+    runMacroSequence(wrapped, chip);
+  }
+
+  // ===== 1. PAD TAB (TouchpadScreen.kt) =====
   const touchpad = $('touchpad');
-  const touches = new Map();
-  let accX = 0;
-  let accY = 0;
-  let accScrollY = 0;
-  let accScrollX = 0;
-  let gestureStartTime = 0;
-  let maxFingers = 0;
-  let movedDist = 0;
+  const gestureBadge = $('gestureBadge');
+  const pointerBadge = $('pointerBadge');
+  const reticleLayer = $('reticleLayer');
+  const padHint = $('padHint');
+
+  function updatePadHud(label, count) {
+    if (gestureBadge) gestureBadge.textContent = label;
+    if (pointerBadge) {
+      pointerBadge.textContent = `${count}F`;
+      pointerBadge.classList.toggle('hidden', count === 0);
+    }
+    if (padHint) padHint.style.opacity = count > 0 ? '0.18' : '1';
+  }
+
+  const padPointers = new Map();
+  let padMaxFingers = 0;
+  let padStartTime = 0;
+  let padTravel = 0;
+  let padAccX = 0, padAccY = 0, padScrollX = 0, padScrollY = 0, padPinch = 0;
+  let padPrevPinch = null;
+  let padDragLock = false;
+  let padLastTapTime = 0;
+  let padLastTapPos = { x: 0, y: 0 };
+  let pad3Dx = 0, pad3Dy = 0, pad3Fired = false;
+  let padMomentumTimer = null;
+  let padLastVelY = 0, padLastScrollTs = 0;
+
+  function renderReticles() {
+    if (!reticleLayer) return;
+    reticleLayer.replaceChildren();
+    const rect = touchpad.getBoundingClientRect();
+    for (const p of padPointers.values()) {
+      const ring = el('div', 'touch-reticle');
+      ring.style.left = `${p.x - rect.left}px`;
+      ring.style.top = `${p.y - rect.top}px`;
+      reticleLayer.appendChild(ring);
+    }
+  }
+
+  function stopMomentum() {
+    if (padMomentumTimer) { clearInterval(padMomentumTimer); padMomentumTimer = null; }
+  }
 
   touchpad.addEventListener('pointerdown', (e) => {
+    stopMomentum();
     touchpad.setPointerCapture(e.pointerId);
-    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (touches.size === 1) {
-      gestureStartTime = Date.now();
-      maxFingers = 1;
-      movedDist = 0;
-    } else if (touches.size > maxFingers) {
-      maxFingers = touches.size;
+    const now = Date.now();
+    if (padPointers.size === 0) {
+      padMaxFingers = 1;
+      padStartTime = now;
+      padTravel = 0;
+      padAccX = padAccY = padScrollX = padScrollY = padPinch = pad3Dx = pad3Dy = 0;
+      padPrevPinch = null;
+      pad3Fired = false;
+      padLastVelY = 0;
+      if (now - padLastTapTime < 260 && Math.hypot(e.clientX - padLastTapPos.x, e.clientY - padLastTapPos.y) < 42) {
+        padDragLock = true;
+        mouseButtons |= 1;
+        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
+        touchpad.classList.add('drag');
+        updatePadHud('DRAG HOLD', 1);
+        tick(false);
+      } else {
+        updatePadHud('1F MOVE', 1);
+      }
+    } else {
+      padMaxFingers = Math.max(padMaxFingers, padPointers.size + 1);
+      if (padDragLock) {
+        padDragLock = false;
+        mouseButtons &= ~1;
+        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
+        touchpad.classList.remove('drag');
+      }
+      padPrevPinch = null;
+      updatePadHud(padMaxFingers >= 3 ? '3F SWIPE' : '2F SCROLL', padPointers.size + 1);
     }
+    padPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    touchpad.classList.add('active');
+    renderReticles();
   });
 
   touchpad.addEventListener('pointermove', (e) => {
-    const prev = touches.get(e.pointerId);
+    const prev = padPointers.get(e.pointerId);
     if (!prev) return;
     const rawDx = e.clientX - prev.x;
     const rawDy = e.clientY - prev.y;
-    prev.x = e.clientX;
-    prev.y = e.clientY;
-    movedDist += Math.hypot(rawDx, rawDy);
+    padPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const count = padPointers.size;
 
-    if (touches.size === 1) {
-      accX += rawDx * sens;
-      accY += rawDy * sens;
-      const dx = Math.trunc(accX);
-      const dy = Math.trunc(accY);
-      if (dx !== 0 || dy !== 0) {
-        accX -= dx;
-        accY -= dy;
+    if (count === 1 && padMaxFingers < 3) {
+      padTravel += Math.hypot(rawDx, rawDy);
+      padAccX += rawDx * settings.sens * 1.15;
+      padAccY += rawDy * settings.sens * 1.15;
+      const dx = Math.trunc(padAccX);
+      const dy = Math.trunc(padAccY);
+      if (dx || dy) {
+        padAccX -= dx; padAccY -= dy;
         send({ t: 'mouse', dx, dy, wheel: 0, pan: 0, btn: mouseButtons });
       }
-    } else if (touches.size >= 2) {
-      accScrollY += (-rawDy) / 28;
-      accScrollX += rawDx / 32;
-      const wheel = Math.trunc(accScrollY);
-      const pan = Math.trunc(accScrollX);
-      if (wheel !== 0 || pan !== 0) {
-        accScrollY -= wheel;
-        accScrollX -= pan;
+    } else if (count >= 3) {
+      pad3Dx += rawDx / count;
+      pad3Dy += rawDy / count;
+      if (!pad3Fired && Math.hypot(pad3Dx, pad3Dy) > 56) {
+        pad3Fired = true;
+        if (Math.abs(pad3Dy) > Math.abs(pad3Dx)) {
+          runMacroSequence(pad3Dy < 0 ? '{Win+Tab}' : '{Win+D}', pad3Dy < 0 ? 'Task View' : 'Desktop');
+        } else {
+          runMacroSequence(pad3Dx < 0 ? '{Ctrl+Win+Right}' : '{Ctrl+Win+Left}', 'Switch Desktop');
+        }
+        updatePadHud('3F SWIPE', count);
+      }
+    } else if (count === 2) {
+      const pts = [...padPointers.values()];
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      if (padPrevPinch !== null) {
+        const dDist = dist - padPrevPinch;
+        if (Math.abs(dDist) > 1.5) {
+          padPinch += dDist * 0.04;
+          const step = Math.trunc(padPinch);
+          if (step) {
+            padPinch -= step;
+            send({ t: 'key', mod: 1 | latchedMod, keys: [] });
+            send({ t: 'mouse', dx: 0, dy: 0, wheel: step, pan: 0, btn: mouseButtons });
+            setTimeout(() => { if (activePaddleKeys.size === 0 && activeRemapKeys.size === 0) send({ t: 'key', mod: latchedMod, keys: [] }); }, 20);
+            updatePadHud('PINCH ZOOM', 2);
+          }
+        }
+      }
+      padPrevPinch = dist;
+      padScrollY += (-rawDy) * settings.scrollSens * 0.06;
+      padScrollX += (rawDx) * settings.scrollSens * 0.05;
+      const wheel = Math.trunc(padScrollY);
+      const pan = Math.trunc(padScrollX);
+      if (wheel || pan) {
+        padScrollY -= wheel; padScrollX -= pan;
         send({ t: 'mouse', dx: 0, dy: 0, wheel, pan, btn: mouseButtons });
+        padLastVelY = wheel;
+        padLastScrollTs = Date.now();
+        updatePadHud('2F SCROLL', 2);
       }
     }
+    renderReticles();
   });
 
-  const endTouch = (e) => {
-    if (!touches.has(e.pointerId)) return;
-    touches.delete(e.pointerId);
-    if (touches.size === 0) {
-      const elapsed = Date.now() - gestureStartTime;
-      if (e.type === 'pointerup' && elapsed < 260 && movedDist < 12) {
-        const bit = maxFingers >= 2 ? 2 : 1;
-        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons | bit });
-        setTimeout(() => {
-          send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
-        }, 25);
-      }
-      accX = accY = accScrollX = accScrollY = 0;
-    }
-  };
-  touchpad.addEventListener('pointerup', endTouch);
-  touchpad.addEventListener('pointercancel', endTouch);
-  touchpad.addEventListener('lostpointercapture', endTouch);
+  function endPadPointer(e) {
+    if (!padPointers.has(e.pointerId)) return;
+    padPointers.delete(e.pointerId);
+    renderReticles();
+    if (padPointers.size > 0) return;
 
-  // Scroll strip
+    touchpad.classList.remove('active');
+    const dur = Date.now() - padStartTime;
+    if (padDragLock) {
+      padDragLock = false;
+      mouseButtons &= ~1;
+      send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
+      touchpad.classList.remove('drag');
+    } else if (e.type === 'pointerup' && dur < 220 && padTravel < 12) {
+      if (padMaxFingers === 2) {
+        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons | 2 });
+        setTimeout(() => send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons }), 28);
+        tick(false);
+      } else if (padMaxFingers === 1) {
+        padLastTapTime = Date.now();
+        padLastTapPos = { x: e.clientX, y: e.clientY };
+        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons | 1 });
+        setTimeout(() => send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons }), 28);
+      }
+    } else if (padMaxFingers === 2 && Math.abs(padLastVelY) >= 1 && Date.now() - padLastScrollTs < 120) {
+      let vel = padLastVelY * 0.9;
+      padMomentumTimer = setInterval(() => {
+        if (Math.abs(vel) < 0.35) { stopMomentum(); return; }
+        const step = Math.round(vel);
+        if (step !== 0) send({ t: 'mouse', dx: 0, dy: 0, wheel: step, pan: 0, btn: mouseButtons });
+        vel *= 0.82;
+      }, 32);
+    }
+    updatePadHud(gyroAirActive ? 'GYRO AIR' : 'READY', 0);
+  }
+  touchpad.addEventListener('pointerup', endPadPointer);
+  touchpad.addEventListener('pointercancel', endPadPointer);
+  touchpad.addEventListener('lostpointercapture', endPadPointer);
+
+  // Right-edge scroll strip
   const scrollStrip = $('scrollStrip');
-  let stripLastY = null;
-  let stripAcc = 0;
+  const scrollThumb = $('scrollThumb');
+  let edgePid = null, edgePrevY = 0, edgeAcc = 0;
   scrollStrip.addEventListener('pointerdown', (e) => {
+    edgePid = e.pointerId;
+    edgePrevY = e.clientY;
+    edgeAcc = 0;
     scrollStrip.setPointerCapture(e.pointerId);
-    stripLastY = e.clientY;
-    stripAcc = 0;
+    scrollStrip.classList.add('active');
+    scrollThumb.classList.remove('hidden');
+    const r = scrollStrip.getBoundingClientRect();
+    scrollThumb.style.top = `${Math.max(4, Math.min(r.height - 28, e.clientY - r.top - 12))}px`;
+    updatePadHud('EDGE SCROLL', 1);
+    tick(false);
   });
   scrollStrip.addEventListener('pointermove', (e) => {
-    if (stripLastY === null) return;
-    const dy = e.clientY - stripLastY;
-    stripLastY = e.clientY;
-    stripAcc += (-dy) / 18;
-    const wheel = Math.trunc(stripAcc);
-    if (wheel !== 0) {
-      stripAcc -= wheel;
+    if (e.pointerId !== edgePid) return;
+    const dy = edgePrevY - e.clientY;
+    edgePrevY = e.clientY;
+    const r = scrollStrip.getBoundingClientRect();
+    scrollThumb.style.top = `${Math.max(4, Math.min(r.height - 28, e.clientY - r.top - 12))}px`;
+    edgeAcc += dy * settings.scrollSens * 0.08;
+    const wheel = Math.trunc(edgeAcc);
+    if (wheel) {
+      edgeAcc -= wheel;
       send({ t: 'mouse', dx: 0, dy: 0, wheel, pan: 0, btn: mouseButtons });
     }
   });
-  scrollStrip.addEventListener('pointerup', () => { stripLastY = null; });
-  scrollStrip.addEventListener('pointercancel', () => { stripLastY = null; });
-  scrollStrip.addEventListener('lostpointercapture', () => { stripLastY = null; });
-
-  // Mouse buttons
-  document.querySelectorAll('.mbtn').forEach((btn) => {
-    const bit = parseInt(btn.dataset.btn, 10);
-    const press = (e) => {
-      e.preventDefault();
-      btn.setPointerCapture(e.pointerId);
-      mouseButtons |= bit;
-      btn.classList.add('pressed');
-      send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
-    };
-    const release = () => {
-      if ((mouseButtons & bit) === 0) return;
-      mouseButtons &= ~bit;
-      btn.classList.remove('pressed');
-      send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
-    };
-    btn.addEventListener('pointerdown', press);
-    btn.addEventListener('pointerup', release);
-    btn.addEventListener('pointercancel', release);
-    btn.addEventListener('lostpointercapture', release);
-  });
-
-  // Keyboard
-  const textInput = $('textInput');
-  const sendText = () => {
-    let s = textInput.value.slice(0, 4096);
-    if (s.length === 4096) {
-      const lastCode = s.charCodeAt(s.length - 1);
-      if (lastCode >= 0xD800 && lastCode <= 0xDBFF) {
-        s = s.slice(0, -1);
-      }
-    }
-    if (!s) return;
-    send({ t: 'text', s });
-    textInput.value = '';
+  const endEdge = (e) => {
+    if (e.pointerId !== edgePid) return;
+    edgePid = null;
+    scrollStrip.classList.remove('active');
+    scrollThumb.classList.add('hidden');
+    updatePadHud(gyroAirActive ? 'GYRO AIR' : 'READY', 0);
   };
-  $('sendTextBtn').addEventListener('click', sendText);
-  textInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      sendText();
+  scrollStrip.addEventListener('pointerup', endEdge);
+  scrollStrip.addEventListener('pointercancel', endEdge);
+  scrollStrip.addEventListener('lostpointercapture', endEdge);
+
+  // Primary hold mouse buttons [L][M][R]
+  document.querySelectorAll('.hold-btn[data-btn]').forEach((btn) => {
+    const bit = Number(btn.dataset.btn);
+    let pid = null;
+    btn.addEventListener('pointerdown', (e) => {
+      pid = e.pointerId;
+      btn.setPointerCapture(e.pointerId);
+      btn.classList.add('pressed');
+      mouseButtons |= bit;
+      send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
+      tick(false);
+    });
+    const rel = (e) => {
+      if (e.pointerId !== pid) return;
+      pid = null;
+      btn.classList.remove('pressed');
+      mouseButtons &= ~bit;
+      send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
+    };
+    btn.addEventListener('pointerup', rel);
+    btn.addEventListener('pointercancel', rel);
+    btn.addEventListener('lostpointercapture', rel);
+  });
+
+  document.querySelectorAll('[data-quick-btn]').forEach((btn) => {
+    const bit = Number(btn.dataset.quickBtn);
+    btn.addEventListener('click', () => {
+      send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons | bit });
+      setTimeout(() => send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons }), 28);
+      tick(false);
+    });
+  });
+
+  // Sensitivity controls synced between PAD and LINK tabs
+  function applySensUI() {
+    if ($('sensSlider')) $('sensSlider').value = String(settings.sens);
+    if ($('sensVal')) $('sensVal').textContent = `${settings.sens.toFixed(1)}×`;
+    if ($('linkSensSlider')) $('linkSensSlider').value = String(settings.sens);
+    if ($('linkSensVal')) $('linkSensVal').textContent = `${settings.sens.toFixed(1)}×`;
+    if ($('scrollSensSlider')) $('scrollSensSlider').value = String(settings.scrollSens);
+    if ($('scrollSensVal')) $('scrollSensVal').textContent = `${settings.scrollSens.toFixed(1)}×`;
+  }
+  applySensUI();
+  ['sensSlider', 'linkSensSlider'].forEach((id) => {
+    $(id)?.addEventListener('input', (e) => {
+      settings.sens = Number(e.target.value);
+      applySensUI();
+      persistSettings();
+    });
+  });
+  $('scrollSensSlider')?.addEventListener('input', (e) => {
+    settings.scrollSens = Number(e.target.value);
+    applySensUI();
+    persistSettings();
+  });
+  $('padSensToggle')?.addEventListener('click', () => {
+    const d = $('padSensDrawer');
+    const open = d.classList.toggle('hidden');
+    $('padSensToggle').setAttribute('aria-expanded', open ? 'false' : 'true');
+  });
+
+  // Gyro Air-Mouse & Tilt Steering (graceful fallback on non-HTTPS HTTP LAN)
+  let gyroAirActive = false, gyroBiasB = 0, gyroBiasG = 0, gyroCalNext = false, gyroAccX = 0, gyroAccY = 0;
+  let tiltActive = false, tiltZero = 0, tiltHasZero = false;
+
+  function onMotionEvent(ev) {
+    const rr = ev.rotationRate;
+    if (!gyroAirActive || !rr) return;
+    const rawX = rr.gamma || 0;
+    const rawY = rr.alpha || rr.beta || 0;
+    if (gyroCalNext) { gyroBiasG = rawX; gyroBiasB = rawY; gyroCalNext = false; return; }
+    const dxF = (rawX - gyroBiasG) * 0.08 * settings.sens;
+    const dyF = -(rawY - gyroBiasB) * 0.08 * settings.sens;
+    if (Math.abs(dxF) < 0.08 && Math.abs(dyF) < 0.08) return;
+    gyroAccX += dxF; gyroAccY += dyF;
+    const dx = Math.trunc(gyroAccX), dy = Math.trunc(gyroAccY);
+    if (dx || dy) {
+      gyroAccX -= dx; gyroAccY -= dy;
+      send({ t: 'mouse', dx, dy, wheel: 0, pan: 0, btn: mouseButtons });
+    }
+  }
+
+  function onOrientEvent(ev) {
+    if (!tiltActive || ev.beta === null) return;
+    if (!tiltHasZero) { tiltZero = ev.beta; tiltHasZero = true; }
+    const deg = Math.max(-40, Math.min(40, ev.beta - tiltZero));
+    const norm = Math.abs(deg) < 2.5 ? 0 : Math.max(-1, Math.min(1, deg / 36));
+    if ($('tiltAngleText')) $('tiltAngleText').textContent = `STEER ${Math.round(deg)}°`;
+    gpState.lx = norm;
+    pushGamepad();
+    ensureGamepadLoop();
+  }
+
+  async function requestMotionPerm() {
+    if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+      const r = await DeviceMotionEvent.requestPermission();
+      return r === 'granted';
+    }
+    return true;
+  }
+
+  $('padGyroBtn')?.addEventListener('click', async () => {
+    if (!window.isSecureContext && !('ondevicemotion' in window)) {
+      showToast('Gyro requires HTTPS or motion sensor support in this browser.');
+      return;
+    }
+    if (!gyroAirActive) {
+      const ok = await requestMotionPerm().catch(() => false);
+      if (!ok) { showToast('Motion permission denied.'); return; }
+      gyroAirActive = true;
+      gyroCalNext = true;
+      window.addEventListener('devicemotion', onMotionEvent);
+      touchpad.classList.add('gyro');
+      $('padGyroBtn').setAttribute('aria-pressed', 'true');
+      $('padGyroLabel').textContent = 'AIR ON';
+      $('padGyroLed').classList.remove('hidden');
+      $('padGyroCalBtn').classList.remove('hidden');
+      updatePadHud('GYRO AIR', 0);
+      showToast(window.isSecureContext ? 'Gyro air-mouse enabled.' : 'Note: some mobile browsers block gyro on plain HTTP.');
+    } else {
+      gyroAirActive = false;
+      window.removeEventListener('devicemotion', onMotionEvent);
+      touchpad.classList.remove('gyro');
+      $('padGyroBtn').setAttribute('aria-pressed', 'false');
+      $('padGyroLabel').textContent = 'GYRO AIR';
+      $('padGyroLed').classList.add('hidden');
+      $('padGyroCalBtn').classList.add('hidden');
+      updatePadHud('READY', 0);
+    }
+  });
+  $('padGyroCalBtn')?.addEventListener('click', () => { gyroCalNext = true; showToast('Gyro recentered.'); });
+
+  $('gameGyroBtn')?.addEventListener('click', async () => {
+    if (!tiltActive) {
+      const ok = await requestMotionPerm().catch(() => false);
+      if (!ok) { showToast('Motion permission denied.'); return; }
+      tiltActive = true;
+      tiltHasZero = false;
+      window.addEventListener('deviceorientation', onOrientEvent);
+      $('gameGyroBtn').setAttribute('aria-pressed', 'true');
+      $('tiltHud').classList.remove('hidden');
+    } else {
+      tiltActive = false;
+      window.removeEventListener('deviceorientation', onOrientEvent);
+      $('gameGyroBtn').setAttribute('aria-pressed', 'false');
+      $('tiltHud').classList.add('hidden');
+      gpState.lx = 0;
+      pushGamepad();
+    }
+  });
+  $('tiltCalBtn')?.addEventListener('click', () => { tiltHasZero = false; showToast('Tilt centered.'); });
+
+  // ===== 2. GAME TAB (GamepadScreen.kt) =====
+  const REMAP_OPTS = [
+    { label: 'Default', kind: 'def', value: '' },
+    { label: 'Space', kind: 'key', value: 'Space', hid: 0x2C, mod: 0, short: 'SPC' },
+    { label: 'Shift', kind: 'key', value: 'Shift', hid: 0, mod: 2, short: 'SHF' },
+    { label: 'Ctrl', kind: 'key', value: 'Ctrl', hid: 0, mod: 1, short: 'CTL' },
+    { label: 'E', kind: 'key', value: 'E', hid: 0x08, mod: 0, short: 'E' },
+    { label: 'R', kind: 'key', value: 'R', hid: 0x15, mod: 0, short: 'R' },
+    { label: 'Q', kind: 'key', value: 'Q', hid: 0x14, mod: 0, short: 'Q' },
+    { label: 'F', kind: 'key', value: 'F', hid: 0x09, mod: 0, short: 'F' },
+    { label: 'C', kind: 'key', value: 'C', hid: 0x06, mod: 0, short: 'C' },
+    { label: 'Tab', kind: 'key', value: 'Tab', hid: 0x2B, mod: 0, short: 'TAB' },
+    { label: 'Esc', kind: 'key', value: 'Esc', hid: 0x29, mod: 0, short: 'ESC' },
+    { label: 'F5', kind: 'key', value: 'F5', hid: 0x3E, mod: 0, short: 'F5' },
+    { label: 'LMB', kind: 'mouse', value: 'LMB', btn: 1, short: 'LMB' },
+    { label: 'RMB', kind: 'mouse', value: 'RMB', btn: 2, short: 'RMB' },
+    { label: 'MMB', kind: 'mouse', value: 'MMB', btn: 4, short: 'MMB' },
+  ];
+
+  const PADDLE_DEFAULTS = { l4: 'Space', l5: 'Shift', r5: 'R', r4: 'E' };
+
+  function makePreset(id) {
+    const base = {
+      l2: { x: 12, y: 6.5, s: 0.94, v: true },
+      l1: { x: 31, y: 6.5, s: 0.94, v: true },
+      r1: { x: 69, y: 6.5, s: 0.94, v: true },
+      r2: { x: 88, y: 6.5, s: 0.94, v: true },
+      back: { x: 24, y: 15, s: 0.9, v: true },
+      home: { x: 43, y: 15, s: 0.92, v: true },
+      start: { x: 61, y: 15, s: 0.9, v: true },
+      quick: { x: 78, y: 15, s: 0.9, v: true },
+      dpad: { x: 19, y: 31, s: 0.96, v: true },
+      abxy: { x: 81, y: 31, s: 0.96, v: true },
+      lstick: { x: 22, y: 53, s: 0.92, v: true },
+      rstick: { x: 78, y: 53, s: 0.92, v: true },
+      lpad: { x: 24, y: 75, s: 0.9, v: true, padMode: 'scroll' },
+      rpad: { x: 76, y: 75, s: 0.9, v: true, padMode: 'look' },
+      l4: { x: 14, y: 92.5, s: 0.92, v: true, remap: 'Space' },
+      l5: { x: 36, y: 92.5, s: 0.92, v: true, remap: 'Shift' },
+      r5: { x: 64, y: 92.5, s: 0.92, v: true, remap: 'R' },
+      r4: { x: 86, y: 92.5, s: 0.92, v: true, remap: 'E' },
+    };
+    if (id === 'standard') {
+      base.lpad.v = false; base.rpad.v = false;
+      base.l4.v = false; base.l5.v = false; base.r4.v = false; base.r5.v = false; base.quick.v = false;
+      base.lstick.y = 36; base.dpad.y = 66;
+      base.abxy.y = 36; base.rstick.y = 66;
+    } else if (id === 'racing') {
+      base.lpad.v = false; base.rpad.v = false; base.rstick.v = false;
+      base.lstick.x = 24; base.lstick.y = 58; base.lstick.s = 1.25;
+      base.dpad.x = 20; base.dpad.y = 26;
+      base.abxy.x = 80; base.abxy.y = 56; base.abxy.s = 1.1;
+      base.l2.x = 16; base.l2.y = 84; base.l2.s = 1.25;
+      base.r2.x = 84; base.r2.y = 84; base.r2.s = 1.25;
+    } else if (id === 'fps') {
+      base.lpad.v = false;
+      base.rpad.x = 76; base.rpad.y = 54; base.rpad.s = 1.2; base.rpad.padMode = 'look';
+      base.rstick.v = false;
+      base.lstick.x = 22; base.lstick.y = 54; base.lstick.s = 1.1;
+      base.dpad.x = 20; base.dpad.y = 26;
+      base.abxy.x = 80; base.abxy.y = 26;
+    } else if (id === 'minimal') {
+      base.lpad.v = false; base.rpad.v = false; base.dpad.v = false;
+      base.l4.v = false; base.l5.v = false; base.r4.v = false; base.r5.v = false;
+      base.l1.v = false; base.r1.v = false; base.quick.v = false;
+      base.lstick.x = 24; base.lstick.y = 58; base.lstick.s = 1.15;
+      base.abxy.x = 76; base.abxy.y = 58; base.abxy.s = 1.15;
+    }
+    return { preset: id, snap: true, slots: base };
+  }
+
+  let gameLayout = loadJson(localStorage, STORAGE.layout, null) || makePreset('steam');
+  let customLayouts = loadJson(localStorage, STORAGE.customLayouts, []);
+  let glyphStyle = loadJson(localStorage, STORAGE.glyph, 'xbox');
+  let editMode = false;
+  let selectedCtrl = null;
+
+  function saveGameLayout() { saveJson(localStorage, STORAGE.layout, gameLayout); }
+
+  function renderGlyphs() {
+    $('glyphBtn').textContent = glyphStyle.toUpperCase();
+    const specs = {
+      xbox: { Y: ['Y', 'c-yellow'], X: ['X', 'c-cyan'], B: ['B', 'c-red'], A: ['A', 'c-green'] },
+      switch: { Y: ['X', 'c-amber'], X: ['Y', 'c-amber'], B: ['A', 'c-orange'], A: ['B', 'c-orange'] },
+      ps: { Y: ['tri', 'c-green'], X: ['sq', 'c-pink'], B: ['cir', 'c-red'], A: ['crs', 'c-cyan'] },
+    }[glyphStyle] || {};
+    document.querySelectorAll('.face[data-face]').forEach((btn) => {
+      const f = btn.dataset.face;
+      const [label, cls] = specs[f] || [f, 'c-green'];
+      btn.className = `gbtn face ${cls}`;
+      btn.replaceChildren();
+      if (glyphStyle === 'ps') {
+        const svg = svgEl('svg', { viewBox: '0 0 24 24', width: 15, height: 15, fill: 'none', stroke: 'currentColor', 'stroke-width': 2.5 });
+        if (label === 'tri') svg.appendChild(svgEl('polygon', { points: '12,4 20,19 4,19' }));
+        else if (label === 'sq') svg.appendChild(svgEl('rect', { x: 5, y: 5, width: 14, height: 14, rx: 1 }));
+        else if (label === 'cir') svg.appendChild(svgEl('circle', { cx: 12, cy: 12, r: 7 }));
+        else {
+          svg.appendChild(svgEl('path', { d: 'M6 6l12 12M18 6L6 18' }));
+        }
+        btn.appendChild(svg);
+      } else {
+        btn.textContent = label;
+      }
+    });
+  }
+
+  function applyGameLayout() {
+    document.querySelectorAll('.chip[data-preset]').forEach((c) => {
+      c.classList.toggle('active', c.dataset.preset === gameLayout.preset);
+    });
+    document.querySelectorAll('.ctrl-slot[data-ctrl]').forEach((slot) => {
+      const id = slot.dataset.ctrl;
+      const cfg = gameLayout.slots[id];
+      if (!cfg) return;
+      slot.style.left = `${cfg.x}%`;
+      slot.style.top = `${cfg.y}%`;
+      slot.style.setProperty('--s', String(cfg.s || 1));
+      slot.classList.toggle('hidden-ctrl', cfg.v === false);
+      slot.classList.toggle('selected', editMode && selectedCtrl === id);
+      if (id === 'lpad' && $('leftTpModeLabel')) $('leftTpModeLabel').textContent = (cfg.padMode || 'scroll').toUpperCase();
+      if (id === 'rpad' && $('rightTpModeLabel')) $('rightTpModeLabel').textContent = (cfg.padMode || 'look').toUpperCase();
+      if (['l4', 'l5', 'r4', 'r5'].includes(id)) {
+        const opt = REMAP_OPTS.find((o) => o.value === (cfg.remap || PADDLE_DEFAULTS[id])) || REMAP_OPTS[1];
+        const lbl = $(`keyLabel-${id}`);
+        if (lbl) lbl.textContent = opt.short || opt.label;
+      }
+    });
+    $('editSnapBtn').setAttribute('aria-pressed', gameLayout.snap ? 'true' : 'false');
+    renderCustomLayoutBar();
+    updateEditInspector();
+  }
+
+  function updateEditInspector() {
+    const selLbl = $('editSelLabel');
+    const slider = $('editScaleSlider');
+    const valLbl = $('editScaleVal');
+    const remapSel = $('editRemapSelect');
+    const padSel = $('editPadModeSelect');
+    const hideBtn = $('editHideBtn');
+    if (!selectedCtrl || !gameLayout.slots[selectedCtrl]) {
+      selLbl.textContent = 'TAP A CONTROL';
+      remapSel.classList.add('hidden');
+      padSel.classList.add('hidden');
+      hideBtn.textContent = 'HIDE';
+      return;
+    }
+    const cfg = gameLayout.slots[selectedCtrl];
+    const slot = document.querySelector(`.ctrl-slot[data-ctrl="${selectedCtrl}"]`);
+    selLbl.textContent = slot?.dataset.name || selectedCtrl.toUpperCase();
+    slider.value = String(cfg.s || 1);
+    valLbl.textContent = `${(cfg.s || 1).toFixed(2)}×`;
+    hideBtn.textContent = cfg.v === false ? 'SHOW' : 'HIDE';
+
+    if (['l4', 'l5', 'r4', 'r5'].includes(selectedCtrl)) {
+      remapSel.classList.remove('hidden');
+      remapSel.replaceChildren();
+      for (const opt of REMAP_OPTS.filter((o) => o.kind === 'key')) {
+        const o = el('option', '', opt.label);
+        o.value = opt.value;
+        remapSel.appendChild(o);
+      }
+      remapSel.value = cfg.remap || PADDLE_DEFAULTS[selectedCtrl];
+    } else {
+      remapSel.classList.add('hidden');
+    }
+
+    if (selectedCtrl === 'lpad' || selectedCtrl === 'rpad') {
+      padSel.classList.remove('hidden');
+      padSel.value = cfg.padMode || (selectedCtrl === 'lpad' ? 'scroll' : 'look');
+    } else {
+      padSel.classList.add('hidden');
+    }
+  }
+
+  function renderCustomLayoutBar() {
+    const bar = $('customLayoutBar');
+    bar.replaceChildren();
+    if (!editMode || !Array.isArray(customLayouts) || customLayouts.length === 0) {
+      bar.classList.add('hidden');
+      return;
+    }
+    bar.classList.remove('hidden');
+    customLayouts.forEach((cl, idx) => {
+      const wrap = el('div', 'inline-row');
+      const loadBtn = el('button', 'chip', cl.name);
+      loadBtn.type = 'button';
+      loadBtn.addEventListener('click', () => {
+        gameLayout = JSON.parse(JSON.stringify(cl.layout));
+        gameLayout.preset = 'custom';
+        saveGameLayout();
+        applyGameLayout();
+        showToast(`Loaded "${cl.name}"`);
+      });
+      const delBtn = el('button', 'text-action', '×');
+      delBtn.type = 'button';
+      delBtn.addEventListener('click', () => {
+        customLayouts.splice(idx, 1);
+        saveJson(localStorage, STORAGE.customLayouts, customLayouts);
+        renderCustomLayoutBar();
+      });
+      wrap.append(loadBtn, delBtn);
+      bar.appendChild(wrap);
+    });
+  }
+
+  document.querySelectorAll('.chip[data-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = btn.dataset.preset;
+      if (p === 'custom') {
+        if (customLayouts.length > 0) {
+          gameLayout = JSON.parse(JSON.stringify(customLayouts[0].layout));
+          gameLayout.preset = 'custom';
+          saveGameLayout();
+          applyGameLayout();
+        } else {
+          showToast('Use EDIT → SAVE to create a custom layout.');
+        }
+        return;
+      }
+      gameLayout = makePreset(p);
+      saveGameLayout();
+      applyGameLayout();
+      tick(false);
+    });
+  });
+
+  $('glyphBtn')?.addEventListener('click', () => {
+    const order = ['xbox', 'ps', 'switch'];
+    glyphStyle = order[(order.indexOf(glyphStyle) + 1) % order.length];
+    saveJson(localStorage, STORAGE.glyph, glyphStyle);
+    renderGlyphs();
+    tick(false);
+  });
+
+  $('gameFullBtn')?.addEventListener('click', async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+        if (screen.orientation && screen.orientation.lock) {
+          screen.orientation.lock('landscape').catch(() => {});
+        }
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      showToast('Fullscreen not supported on this browser.');
     }
   });
 
-  document.querySelectorAll('.kbtn.mod').forEach((btn) => {
-    const bit = parseInt(btn.dataset.mod, 10);
-    btn.addEventListener('click', () => {
-      latchedMod ^= bit;
-      const isOn = (latchedMod & bit) !== 0;
-      btn.classList.toggle('active', isOn);
-      btn.setAttribute('aria-pressed', isOn ? 'true' : 'false');
-    });
+  $('steamEditBtn')?.addEventListener('click', () => {
+    editMode = !editMode;
+    $('steamEditBtn').setAttribute('aria-pressed', editMode ? 'true' : 'false');
+    $('gameCanvas').classList.toggle('editing', editMode);
+    $('steamEditBar').classList.toggle('hidden', !editMode);
+    $('editGridOverlay').classList.toggle('hidden', !editMode);
+    if (editMode) releaseAllInputs();
+    else selectedCtrl = null;
+    applyGameLayout();
   });
 
-  let keyTapSeq = 0;
-  document.querySelectorAll('.kbtn[data-hid]').forEach((btn) => {
-    const hid = parseInt(btn.dataset.hid, 10);
-    btn.addEventListener('click', () => {
-      const seq = ++keyTapSeq;
-      send({ t: 'key', mod: latchedMod, keys: [hid] });
-      setTimeout(() => {
-        if (seq !== keyTapSeq) return;
-        if (activePaddleKeys.size > 0) {
-          emitPaddleKeyState();
-        } else {
-          send({ t: 'key', mod: 0, keys: [] });
-        }
-        latchedMod = 0;
-        document.querySelectorAll('.kbtn.mod').forEach((m) => {
-          m.classList.remove('active');
-          m.setAttribute('aria-pressed', 'false');
-        });
-      }, 28);
-    });
+  $('editSnapBtn')?.addEventListener('click', () => { gameLayout.snap = !gameLayout.snap; saveGameLayout(); applyGameLayout(); });
+  $('editMirrorBtn')?.addEventListener('click', () => {
+    const pairs = [['l1', 'r1'], ['l2', 'r2'], ['l4', 'r4'], ['l5', 'r5'], ['lstick', 'rstick'], ['lpad', 'rpad'], ['dpad', 'abxy'], ['back', 'start']];
+    for (const [a, b] of pairs) {
+      const ca = gameLayout.slots[a], cb = gameLayout.slots[b];
+      if (!ca || !cb) continue;
+      const ax = ca.x, ay = ca.y;
+      ca.x = 100 - cb.x; ca.y = cb.y;
+      cb.x = 100 - ax; cb.y = ay;
+    }
+    saveGameLayout();
+    applyGameLayout();
+    showToast('Layout mirrored horizontally.');
+  });
+  $('editHideBtn')?.addEventListener('click', () => {
+    if (!selectedCtrl) return;
+    gameLayout.slots[selectedCtrl].v = gameLayout.slots[selectedCtrl].v === false;
+    saveGameLayout();
+    applyGameLayout();
+  });
+  $('editScaleSlider')?.addEventListener('input', (e) => {
+    if (!selectedCtrl) return;
+    gameLayout.slots[selectedCtrl].s = Number(e.target.value);
+    saveGameLayout();
+    applyGameLayout();
+  });
+  $('editRemapSelect')?.addEventListener('change', (e) => {
+    if (!selectedCtrl) return;
+    gameLayout.slots[selectedCtrl].remap = e.target.value;
+    saveGameLayout();
+    applyGameLayout();
+  });
+  $('editPadModeSelect')?.addEventListener('change', (e) => {
+    if (!selectedCtrl) return;
+    gameLayout.slots[selectedCtrl].padMode = e.target.value;
+    saveGameLayout();
+    applyGameLayout();
+  });
+  $('editResetBtn')?.addEventListener('click', () => {
+    const keep = gameLayout.preset === 'custom' ? 'steam' : gameLayout.preset;
+    gameLayout = makePreset(keep);
+    saveGameLayout();
+    applyGameLayout();
+    showToast('Layout reset.');
+  });
+  $('editSaveBtn')?.addEventListener('click', () => {
+    const inp = el('input', '', '');
+    inp.placeholder = 'Layout name (e.g. Elden Ring)';
+    openModal('SAVE CUSTOM LAYOUT', (body) => { body.appendChild(inp); }, [
+      { label: 'CANCEL', onClick: closeModal },
+      { label: 'SAVE', cls: 'primary', onClick: () => {
+        const name = inp.value.trim();
+        if (!name) return;
+        customLayouts.unshift({ name, layout: JSON.parse(JSON.stringify(gameLayout)) });
+        if (customLayouts.length > 8) customLayouts.pop();
+        saveJson(localStorage, STORAGE.customLayouts, customLayouts);
+        gameLayout.preset = 'custom';
+        saveGameLayout();
+        applyGameLayout();
+        closeModal();
+        showToast(`Saved "${name}"`);
+      }},
+    ]);
   });
 
-  // Deck actions
-  document.querySelectorAll('.dbtn-tile[data-sys]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      send({ t: 'system', cmd: btn.dataset.sys });
+  // Drag-to-move in Edit Mode
+  document.querySelectorAll('.ctrl-slot[data-ctrl]').forEach((slot) => {
+    const id = slot.dataset.ctrl;
+    let dragging = false, dPid = null, rect = null;
+    slot.addEventListener('pointerdown', (e) => {
+      if (!editMode) return;
+      e.stopPropagation();
+      e.preventDefault();
+      selectedCtrl = id;
+      dragging = true;
+      dPid = e.pointerId;
+      rect = $('gameCanvas').getBoundingClientRect();
+      slot.setPointerCapture(e.pointerId);
+      applyGameLayout();
     });
-  });
-  document.querySelectorAll('.dbtn-tile[data-consumer]').forEach((btn) => {
-    const id = parseInt(btn.dataset.consumer, 10);
-    btn.addEventListener('click', () => {
-      send({ t: 'consumer', id });
+    slot.addEventListener('pointermove', (e) => {
+      if (!dragging || e.pointerId !== dPid || !rect) return;
+      let px = ((e.clientX - rect.left) / rect.width) * 100;
+      let py = ((e.clientY - rect.top) / rect.height) * 100;
+      if (gameLayout.snap) { px = Math.round(px / 2) * 2; py = Math.round(py / 2) * 2; }
+      gameLayout.slots[id].x = Math.max(7, Math.min(93, px));
+      gameLayout.slots[id].y = Math.max(6, Math.min(94, py));
+      applyGameLayout();
     });
+    const endDrag = (e) => {
+      if (!dragging || e.pointerId !== dPid) return;
+      dragging = false; dPid = null; rect = null;
+      saveGameLayout();
+    };
+    slot.addEventListener('pointerup', endDrag);
+    slot.addEventListener('pointercancel', endDrag);
+    slot.addEventListener('lostpointercapture', endDrag);
   });
 
-  // Gamepad
   function pushGamepad() {
     gpSeq += 1;
     send({ t: 'gamepad', seq: gpSeq, ...gpState });
   }
+  function isGpActive() {
+    return gpState.btn !== 0 || gpState.lx !== 0 || gpState.ly !== 0 || gpState.rx !== 0 || gpState.ry !== 0 ||
+           gpState.lt !== 0 || gpState.rt !== 0 || gpState.dx !== 0 || gpState.dy !== 0;
+  }
   function ensureGamepadLoop() {
-    const active = gpState.lx || gpState.ly || gpState.rx || gpState.ry || gpState.lt || gpState.rt || gpState.dx || gpState.dy || gpState.btn;
-    if (active && !gpTimer) {
-      gpTimer = setInterval(pushGamepad, 16);
-    } else if (!active && gpTimer) {
+    if (isGpActive()) {
+      if (!gpTimer) gpTimer = setInterval(pushGamepad, 16);
+    } else if (gpTimer) {
       clearInterval(gpTimer);
       gpTimer = null;
     }
   }
 
-  document.querySelectorAll('.gbtn[data-gbtn]').forEach((btn) => {
-    const bit = parseInt(btn.dataset.gbtn, 10);
+  document.querySelectorAll('[data-gbtn]').forEach((btn) => {
+    const bit = Number(btn.dataset.gbtn);
+    const trig = btn.dataset.trigger;
+    let pid = null;
     btn.addEventListener('pointerdown', (e) => {
-      e.preventDefault();
+      if (editMode) return;
+      pid = e.pointerId;
       btn.setPointerCapture(e.pointerId);
-      gpState.btn |= bit;
       btn.classList.add('pressed');
+      gpState.btn |= bit;
+      if (trig === 'lt') gpState.lt = 1;
+      if (trig === 'rt') gpState.rt = 1;
       pushGamepad();
       ensureGamepadLoop();
+      tick(false);
     });
-    const rel = () => {
-      if ((gpState.btn & bit) === 0) return;
-      gpState.btn &= ~bit;
+    const rel = (e) => {
+      if (e.pointerId !== pid) return;
+      pid = null;
       btn.classList.remove('pressed');
+      gpState.btn &= ~bit;
+      if (trig === 'lt') gpState.lt = 0;
+      if (trig === 'rt') gpState.rt = 0;
       pushGamepad();
       ensureGamepadLoop();
     };
@@ -719,36 +1345,74 @@
     btn.addEventListener('lostpointercapture', rel);
   });
 
-  function recomputeDpadState() {
-    let dx = 0;
-    let dy = 0;
-    for (const entry of activeDpadPointers.values()) {
-      if (entry.dx !== 0) dx = entry.dx;
-      if (entry.dy !== 0) dy = entry.dy;
-    }
-    gpState.dx = dx;
-    gpState.dy = dy;
-  }
+  $('quickMenuBtn')?.addEventListener('click', () => {
+    if (editMode) return;
+    openModal('QUICK MENU', (body) => {
+      const mk = (lbl, fn) => {
+        const b = el('button', 'hw-btn sm', lbl);
+        b.type = 'button';
+        b.addEventListener('click', () => { closeModal(); fn(); });
+        body.appendChild(b);
+      };
+      mk('Show Desktop (Win+D)', () => send({ t: 'system', cmd: 'desktop' }));
+      mk('Task Manager', () => send({ t: 'system', cmd: 'taskmgr' }));
+      mk('Screenshot (Snip)', () => send({ t: 'system', cmd: 'screenshot' }));
+      mk('Reset Stuck Inputs', () => { releaseAllInputs(); showToast('Inputs reset.'); });
+      mk('Toggle OLED Dim', () => toggleOled());
+    }, [{ label: 'CLOSE', onClick: closeModal }]);
+  });
 
-  document.querySelectorAll('.gbtn[data-dpad]').forEach((btn) => {
+  function updateDpadState() {
+    gpState.dx = Math.max(-1, Math.min(1, [...activeDpadPointers.values()].reduce((a, b) => a + b.x, 0)));
+    gpState.dy = Math.max(-1, Math.min(1, [...activeDpadPointers.values()].reduce((a, b) => a + b.y, 0)));
+    pushGamepad();
+    ensureGamepadLoop();
+  }
+  document.querySelectorAll('.dbtn[data-dpad]').forEach((btn) => {
     const [dx, dy] = btn.dataset.dpad.split(',').map(Number);
+    let pid = null;
     btn.addEventListener('pointerdown', (e) => {
-      e.preventDefault();
+      if (editMode) return;
+      pid = e.pointerId;
       btn.setPointerCapture(e.pointerId);
-      activeDpadPointers.set(e.pointerId, { dx, dy, btn });
-      recomputeDpadState();
       btn.classList.add('pressed');
-      pushGamepad();
-      ensureGamepadLoop();
+      activeDpadPointers.set(pid, { x: dx, y: dy });
+      updateDpadState();
+      tick(false);
     });
     const rel = (e) => {
-      if (!activeDpadPointers.has(e.pointerId)) return;
-      activeDpadPointers.delete(e.pointerId);
-      recomputeDpadState();
-      const stillPressed = Array.from(activeDpadPointers.values()).some((entry) => entry.btn === btn);
-      if (!stillPressed) btn.classList.remove('pressed');
-      pushGamepad();
-      ensureGamepadLoop();
+      if (e.pointerId !== pid) return;
+      activeDpadPointers.delete(pid);
+      pid = null;
+      btn.classList.remove('pressed');
+      updateDpadState();
+    };
+    btn.addEventListener('pointerup', rel);
+    btn.addEventListener('pointercancel', rel);
+    btn.addEventListener('lostpointercapture', rel);
+  });
+
+  document.querySelectorAll('.paddle-btn[data-paddle]').forEach((btn) => {
+    const id = btn.dataset.paddle;
+    let pid = null;
+    btn.addEventListener('pointerdown', (e) => {
+      if (editMode) return;
+      pid = e.pointerId;
+      btn.setPointerCapture(e.pointerId);
+      btn.classList.add('pressed');
+      const keyName = gameLayout.slots[id]?.remap || PADDLE_DEFAULTS[id];
+      const opt = REMAP_OPTS.find((o) => o.value === keyName);
+      if (opt && opt.kind === 'key') {
+        activePaddleKeys.set(id, { hid: opt.hid, mod: opt.mod });
+        emitHeldKeys();
+      }
+      tick(false);
+    });
+    const rel = (e) => {
+      if (e.pointerId !== pid) return;
+      pid = null;
+      btn.classList.remove('pressed');
+      if (activePaddleKeys.delete(id)) emitHeldKeys();
     };
     btn.addEventListener('pointerup', rel);
     btn.addEventListener('pointercancel', rel);
@@ -756,387 +1420,620 @@
   });
 
   function bindStick(padId, knobId, axisX, axisY) {
-    const pad = $(padId);
-    const knob = $(knobId);
+    const pad = $(padId), knob = $(knobId);
     let pid = null;
-    let cachedRect = null;
-    const update = (e, sendNow) => {
-      const rect = cachedRect || pad.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      const maxR = rect.width * 0.36;
-      let ox = e.clientX - cx;
-      let oy = e.clientY - cy;
-      const d = Math.hypot(ox, oy);
-      if (d > maxR) {
-        ox = (ox / d) * maxR;
-        oy = (oy / d) * maxR;
-      }
-      knob.style.transform = `translate(${ox}px, ${oy}px)`;
-      gpState[axisX] = Number((ox / maxR).toFixed(2));
-      gpState[axisY] = Number((oy / maxR).toFixed(2));
-      if (sendNow || !gpTimer) pushGamepad();
-      ensureGamepadLoop();
-    };
-    pad.addEventListener('pointerdown', (e) => {
-      pid = e.pointerId;
-      cachedRect = pad.getBoundingClientRect();
-      pad.setPointerCapture(pid);
-      update(e, true);
-    });
-    pad.addEventListener('pointermove', (e) => {
-      if (e.pointerId !== pid) return;
-      update(e, false);
-    });
-    const rel = (e) => {
-      if (e.pointerId !== pid) return;
-      pid = null;
-      cachedRect = null;
-      knob.style.transform = '';
-      gpState[axisX] = 0;
-      gpState[axisY] = 0;
+    const move = (e) => {
+      const r = pad.getBoundingClientRect();
+      const maxR = r.width * 0.34;
+      let dx = e.clientX - (r.left + r.width / 2);
+      let dy = e.clientY - (r.top + r.height / 2);
+      const dist = Math.hypot(dx, dy);
+      if (dist > maxR) { dx = (dx / dist) * maxR; dy = (dy / dist) * maxR; }
+      knob.style.transform = `translate(${dx}px, ${dy}px)`;
+      gpState[axisX] = +(dx / maxR).toFixed(3);
+      gpState[axisY] = +(dy / maxR).toFixed(3);
       pushGamepad();
       ensureGamepadLoop();
     };
-    pad.addEventListener('pointerup', rel);
-    pad.addEventListener('pointercancel', rel);
-    pad.addEventListener('lostpointercapture', rel);
-  }
-
-  bindStick('leftStick', 'leftKnob', 'lx', 'ly');
-  bindStick('rightStick', 'rightKnob', 'rx', 'ry');
-  bindStick('steamLeftStick', 'steamLeftKnob', 'lx', 'ly');
-  bindStick('steamRightStick', 'steamRightKnob', 'rx', 'ry');
-
-  // Steam Pad layout renderer, mode switcher, and drag-to-edit inspector
-  const gameSteamView = $('gameSteamView');
-  const gameClassicView = $('gameClassicView');
-  const modeSteamBtn = $('modeSteamBtn');
-  const modeStdBtn = $('modeStdBtn');
-  const steamEditBtn = $('steamEditBtn');
-  const steamResetBtn = $('steamResetBtn');
-  const steamEditBar = $('steamEditBar');
-  const editSelLabel = $('editSelLabel');
-  const editScaleSlider = $('editScaleSlider');
-  const editScaleVal = $('editScaleVal');
-  const editPaddleRow = $('editPaddleRow');
-  const editPaddleKey = $('editPaddleKey');
-  const editPadModeRow = $('editPadModeRow');
-  const editPadMode = $('editPadMode');
-
-  function padModeShort(m) {
-    if (m === 'scroll') return 'SCROLL';
-    if (m === 'dpad') return 'DPAD';
-    return 'LOOK';
-  }
-
-  function applySteamLayout() {
-    const isSteam = steamLayout.mode === 'steam';
-    modeSteamBtn.classList.toggle('active', isSteam);
-    modeStdBtn.classList.toggle('active', !isSteam);
-    gameSteamView.classList.toggle('hidden', !isSteam);
-    gameClassicView.classList.toggle('hidden', isSteam);
-    steamEditBtn.classList.toggle('hidden', !isSteam);
-    steamResetBtn.classList.toggle('hidden', !isSteam || !steamEditing);
-    steamEditBar.classList.toggle('hidden', !isSteam || !steamEditing);
-    gameSteamView.classList.toggle('editing', isSteam && steamEditing);
-    steamEditBtn.classList.toggle('active', steamEditing);
-    steamEditBtn.textContent = steamEditing ? 'DONE' : 'EDIT';
-
-    document.querySelectorAll('.steam-slot').forEach((el) => {
-      const id = el.dataset.slot;
-      const cfg = steamLayout.slots[id];
-      if (!cfg) return;
-      el.style.left = `${cfg.x}%`;
-      el.style.top = `${cfg.y}%`;
-      el.style.setProperty('--slot-scale', String(cfg.s));
-      el.classList.toggle('selected', steamEditing && selectedSlot === id);
-      if (cfg.key && hasPaddleKey(cfg.key)) {
-        const lbl = $(`keyLabel-${id}`);
-        if (lbl) lbl.textContent = PADDLE_KEY_MAP[cfg.key].short;
-      }
-    });
-
-    $('leftTpModeLabel').textContent = padModeShort(steamLayout.slots.lpad.padMode);
-    $('rightTpModeLabel').textContent = padModeShort(steamLayout.slots.rpad.padMode);
-
-    if (steamEditing && selectedSlot && steamLayout.slots[selectedSlot]) {
-      const cfg = steamLayout.slots[selectedSlot];
-      const slotEl = document.querySelector(`.steam-slot[data-slot="${selectedSlot}"]`);
-      editSelLabel.textContent = slotEl ? slotEl.dataset.label : selectedSlot.toUpperCase();
-      editScaleSlider.disabled = false;
-      editScaleSlider.value = String(cfg.s);
-      editScaleVal.textContent = `${cfg.s.toFixed(2)}×`;
-      const isPaddle = Boolean(cfg.key);
-      const isPad = Boolean(cfg.padMode);
-      editPaddleRow.classList.toggle('hidden', !isPaddle);
-      if (isPaddle) editPaddleKey.value = cfg.key;
-      editPadModeRow.classList.toggle('hidden', !isPad);
-      if (isPad) editPadMode.value = cfg.padMode;
-    } else if (steamEditing) {
-      editSelLabel.textContent = 'SELECT CONTROL';
-      editScaleSlider.disabled = true;
-      editScaleVal.textContent = '1.0×';
-      editPaddleRow.classList.add('hidden');
-      editPadModeRow.classList.add('hidden');
-    }
-  }
-
-  modeSteamBtn.addEventListener('click', () => {
-    steamLayout.mode = 'steam';
-    saveSteamLayout();
-    applySteamLayout();
-  });
-  modeStdBtn.addEventListener('click', () => {
-    steamLayout.mode = 'std';
-    steamEditing = false;
-    selectedSlot = null;
-    saveSteamLayout();
-    applySteamLayout();
-  });
-  steamEditBtn.addEventListener('click', () => {
-    releaseAllInputs();
-    steamEditing = !steamEditing;
-    if (!steamEditing) selectedSlot = null;
-    applySteamLayout();
-  });
-  steamResetBtn.addEventListener('click', () => {
-    const mode = steamLayout.mode;
-    steamLayout = defaultSteamLayout();
-    steamLayout.mode = mode;
-    selectedSlot = null;
-    saveSteamLayout();
-    applySteamLayout();
-  });
-
-  editScaleSlider.addEventListener('input', () => {
-    if (!selectedSlot || !steamLayout.slots[selectedSlot]) return;
-    const val = Math.max(0.6, Math.min(1.5, parseFloat(editScaleSlider.value) || 1));
-    steamLayout.slots[selectedSlot].s = Number(val.toFixed(2));
-    saveSteamLayout();
-    applySteamLayout();
-  });
-
-  editPaddleKey.addEventListener('change', () => {
-    if (!selectedSlot || !steamLayout.slots[selectedSlot] || !steamLayout.slots[selectedSlot].key) return;
-    steamLayout.slots[selectedSlot].key = editPaddleKey.value;
-    saveSteamLayout();
-    applySteamLayout();
-  });
-
-  editPadMode.addEventListener('change', () => {
-    if (!selectedSlot || !steamLayout.slots[selectedSlot] || !steamLayout.slots[selectedSlot].padMode) return;
-    steamLayout.slots[selectedSlot].padMode = editPadMode.value;
-    saveSteamLayout();
-    applySteamLayout();
-  });
-
-  // Drag-to-reposition slots when in EDIT mode
-  document.querySelectorAll('.steam-slot').forEach((el) => {
-    const id = el.dataset.slot;
-    let dragging = false;
-    let pid = null;
-    el.addEventListener('pointerdown', (e) => {
-      if (!steamEditing) return;
-      e.preventDefault();
-      e.stopPropagation();
-      selectedSlot = id;
-      dragging = true;
-      pid = e.pointerId;
-      el.setPointerCapture(pid);
-      applySteamLayout();
-    });
-    el.addEventListener('pointermove', (e) => {
-      if (!steamEditing || !dragging || e.pointerId !== pid) return;
-      const rect = gameSteamView.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      const xPct = ((e.clientX - rect.left) / rect.width) * 100;
-      const yPct = ((e.clientY - rect.top) / rect.height) * 100;
-      const sx = Math.round(xPct / 2) * 2;
-      const sy = Math.round(yPct / 2) * 2;
-      steamLayout.slots[id].x = Math.max(8, Math.min(92, sx));
-      steamLayout.slots[id].y = Math.max(6, Math.min(95, sy));
-      applySteamLayout();
-    });
-    const endDrag = (e) => {
-      if (!dragging || e.pointerId !== pid) return;
-      dragging = false;
-      pid = null;
-      saveSteamLayout();
-    };
-    el.addEventListener('pointerup', endDrag);
-    el.addEventListener('pointercancel', endDrag);
-    el.addEventListener('lostpointercapture', endDrag);
-  });
-
-  // Grip paddle buttons (L4, L5, R4, R5) -> keyboard key messages
-  document.querySelectorAll('.paddle-btn[data-paddle]').forEach((btn) => {
-    const id = btn.dataset.paddle;
-    const press = (e) => {
-      if (steamEditing) return;
-      e.preventDefault();
-      btn.setPointerCapture(e.pointerId);
-      const keyName = (steamLayout.slots[id] && steamLayout.slots[id].key) || 'SPACE';
-      const mapped = hasPaddleKey(keyName) ? PADDLE_KEY_MAP[keyName] : PADDLE_KEY_MAP.SPACE;
-      activePaddleKeys.set(id, { hid: mapped.hid, mod: mapped.mod });
-      btn.classList.add('pressed');
-      emitPaddleKeyState();
-    };
-    const rel = () => {
-      if (!activePaddleKeys.has(id)) return;
-      activePaddleKeys.delete(id);
-      btn.classList.remove('pressed');
-      emitPaddleKeyState();
-    };
-    btn.addEventListener('pointerdown', press);
-    btn.addEventListener('pointerup', rel);
-    btn.addEventListener('pointercancel', rel);
-    btn.addEventListener('lostpointercapture', rel);
-  });
-
-  // Dual grooved Steam trackpads (SCROLL / MOUSE LOOK / DPAD)
-  function bindSteamTrackpad(padElId, glowElId, slotId) {
-    const pad = $(padElId);
-    const glow = $(glowElId);
-    let pid = null;
-    let lastX = 0;
-    let lastY = 0;
-    let startX = 0;
-    let startY = 0;
-    let startTime = 0;
-    let moved = 0;
-    let accX = 0;
-    let accY = 0;
-    let lastDpadX = 0;
-    let lastDpadY = 0;
-
-    const showGlow = (e) => {
-      const rect = pad.getBoundingClientRect();
-      glow.style.left = `${e.clientX - rect.left}px`;
-      glow.style.top = `${e.clientY - rect.top}px`;
-      glow.style.opacity = '1';
-    };
-
     pad.addEventListener('pointerdown', (e) => {
-      if (steamEditing) return;
-      e.preventDefault();
+      if (editMode) return;
       pid = e.pointerId;
-      pad.setPointerCapture(pid);
-      pad.classList.add('active');
-      lastX = startX = e.clientX;
-      lastY = startY = e.clientY;
-      startTime = Date.now();
-      moved = 0;
-      accX = accY = 0;
-      showGlow(e);
+      pad.setPointerCapture(e.pointerId);
+      move(e);
     });
-
-    pad.addEventListener('pointermove', (e) => {
-      if (e.pointerId !== pid) return;
-      const mode = steamLayout.slots[slotId].padMode;
-      const rawDx = e.clientX - lastX;
-      const rawDy = e.clientY - lastY;
-      lastX = e.clientX;
-      lastY = e.clientY;
-      moved += Math.hypot(rawDx, rawDy);
-      showGlow(e);
-
-      if (mode === 'look') {
-        accX += rawDx * sens;
-        accY += rawDy * sens;
-        const dx = Math.trunc(accX);
-        const dy = Math.trunc(accY);
-        if (dx !== 0 || dy !== 0) {
-          accX -= dx;
-          accY -= dy;
-          send({ t: 'mouse', dx, dy, wheel: 0, pan: 0, btn: mouseButtons });
-        }
-      } else if (mode === 'scroll') {
-        accY += (-rawDy) / 18;
-        accX += rawDx / 24;
-        const wheel = Math.trunc(accY);
-        const pan = Math.trunc(accX);
-        if (wheel !== 0 || pan !== 0) {
-          accY -= wheel;
-          accX -= pan;
-          send({ t: 'mouse', dx: 0, dy: 0, wheel, pan, btn: mouseButtons });
-        }
-      } else if (mode === 'dpad') {
-        const ox = e.clientX - startX;
-        const oy = e.clientY - startY;
-        const nx = ox > 14 ? 1 : ox < -14 ? -1 : 0;
-        const ny = oy > 14 ? 1 : oy < -14 ? -1 : 0;
-        if (nx !== lastDpadX || ny !== lastDpadY) {
-          lastDpadX = nx;
-          lastDpadY = ny;
-          gpState.dx = nx;
-          gpState.dy = ny;
-          pushGamepad();
-          ensureGamepadLoop();
-        }
-      }
-    });
-
+    pad.addEventListener('pointermove', (e) => { if (e.pointerId === pid) move(e); });
     const end = (e) => {
       if (e.pointerId !== pid) return;
-      const mode = steamLayout.slots[slotId].padMode;
       pid = null;
-      pad.classList.remove('active');
-      glow.style.opacity = '0';
-      if (e.type === 'pointerup' && mode === 'look' && Date.now() - startTime < 220 && moved < 10) {
-        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons | 1 });
-        setTimeout(() => send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons }), 25);
-      } else if (mode === 'dpad' && (lastDpadX !== 0 || lastDpadY !== 0)) {
-        lastDpadX = 0;
-        lastDpadY = 0;
-        gpState.dx = 0;
-        gpState.dy = 0;
-        pushGamepad();
-        ensureGamepadLoop();
-      }
-      accX = accY = 0;
+      knob.style.transform = '';
+      gpState[axisX] = 0; gpState[axisY] = 0;
+      pushGamepad();
+      ensureGamepadLoop();
     };
     pad.addEventListener('pointerup', end);
     pad.addEventListener('pointercancel', end);
     pad.addEventListener('lostpointercapture', end);
   }
+  bindStick('leftStick', 'leftKnob', 'lx', 'ly');
+  bindStick('rightStick', 'rightKnob', 'rx', 'ry');
 
-  bindSteamTrackpad('leftTrackpad', 'leftTpGlow', 'lpad');
-  bindSteamTrackpad('rightTrackpad', 'rightTpGlow', 'rpad');
-  applySteamLayout();
+  function bindSteamPad(padId, glowId, slotId) {
+    const pad = $(padId), glow = $(glowId);
+    let pid = null, lx = 0, ly = 0, sx = 0, sy = 0, st = 0, moved = 0, ax = 0, ay = 0, dx0 = 0, dy0 = 0;
+    pad.addEventListener('pointerdown', (e) => {
+      if (editMode) return;
+      pid = e.pointerId;
+      sx = lx = e.clientX; sy = ly = e.clientY;
+      st = Date.now(); moved = ax = ay = dx0 = dy0 = 0;
+      pad.setPointerCapture(e.pointerId);
+      pad.classList.add('active');
+      glow.style.opacity = '1';
+    });
+    pad.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== pid) return;
+      const r = pad.getBoundingClientRect();
+      glow.style.left = `${e.clientX - r.left}px`;
+      glow.style.top = `${e.clientY - r.top}px`;
+      const rdx = e.clientX - lx, rdy = e.clientY - ly;
+      lx = e.clientX; ly = e.clientY;
+      moved += Math.hypot(rdx, rdy);
+      const mode = gameLayout.slots[slotId].padMode || 'look';
+      if (mode === 'look') {
+        ax += rdx * settings.sens * 1.1; ay += rdy * settings.sens * 1.1;
+        const dx = Math.trunc(ax), dy = Math.trunc(ay);
+        if (dx || dy) { ax -= dx; ay -= dy; send({ t: 'mouse', dx, dy, wheel: 0, pan: 0, btn: mouseButtons }); }
+      } else if (mode === 'scroll') {
+        ay += (-rdy) * settings.scrollSens / 18; ax += rdx * settings.scrollSens / 24;
+        const wheel = Math.trunc(ay), pan = Math.trunc(ax);
+        if (wheel || pan) { ay -= wheel; ax -= pan; send({ t: 'mouse', dx: 0, dy: 0, wheel, pan, btn: mouseButtons }); }
+      } else if (mode === 'dpad') {
+        const ox = e.clientX - sx, oy = e.clientY - sy;
+        const nx = ox > 14 ? 1 : ox < -14 ? -1 : 0;
+        const ny = oy > 14 ? 1 : oy < -14 ? -1 : 0;
+        if (nx !== dx0 || ny !== dy0) {
+          dx0 = nx; dy0 = ny; gpState.dx = nx; gpState.dy = ny;
+          pushGamepad(); ensureGamepadLoop();
+        }
+      }
+    });
+    const end = (e) => {
+      if (e.pointerId !== pid) return;
+      const mode = gameLayout.slots[slotId].padMode || 'look';
+      pid = null;
+      pad.classList.remove('active');
+      glow.style.opacity = '0';
+      if (e.type === 'pointerup' && mode === 'look' && Date.now() - st < 220 && moved < 10) {
+        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons | 1 });
+        setTimeout(() => send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons }), 25);
+      } else if (mode === 'dpad' && (dx0 || dy0)) {
+        dx0 = dy0 = 0; gpState.dx = 0; gpState.dy = 0; pushGamepad(); ensureGamepadLoop();
+      }
+    };
+    pad.addEventListener('pointerup', end);
+    pad.addEventListener('pointercancel', end);
+    pad.addEventListener('lostpointercapture', end);
+  }
+  bindSteamPad('leftTrackpad', 'leftTpGlow', 'lpad');
+  bindSteamPad('rightTrackpad', 'rightTpGlow', 'rpad');
+  renderGlyphs();
+  applyGameLayout();
 
-  window.addEventListener('blur', releaseAllInputs);
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) releaseAllInputs();
+  // ===== 3. KEY TAB (65% | IME | NUM) =====
+  document.querySelectorAll('.seg-tab[data-kmode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const m = btn.dataset.kmode;
+      document.querySelectorAll('.seg-tab[data-kmode]').forEach((b) => {
+        const on = b.dataset.kmode === m;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      document.querySelectorAll('.kview').forEach((v) => v.classList.toggle('active', v.id === `kview-${m}`));
+      tick(false);
+    });
   });
 
-  // 1-tap fullscreen PWA install prompt when supported by mobile Chrome/Edge
-  let deferredInstallPrompt = null;
-  const pwaInstallBtn = $('pwaInstallBtn');
-  window.addEventListener('beforeinstallprompt', (e) => {
-    e.preventDefault();
-    deferredInstallPrompt = e;
-    if (pwaInstallBtn) pwaInstallBtn.classList.remove('hidden');
-  });
-  if (pwaInstallBtn) {
-    pwaInstallBtn.addEventListener('click', async () => {
-      if (!deferredInstallPrompt) return;
-      deferredInstallPrompt.prompt();
-      try { await deferredInstallPrompt.userChoice; } catch {}
-      deferredInstallPrompt = null;
-      pwaInstallBtn.classList.add('hidden');
+  function syncModButtons() {
+    document.querySelectorAll('.kbtn.mod[data-mod]').forEach((b) => {
+      const bit = Number(b.dataset.mod);
+      b.setAttribute('aria-pressed', (latchedMod & bit) !== 0 ? 'true' : 'false');
+    });
+    const shiftOn = (latchedMod & 2) !== 0;
+    document.querySelectorAll('[data-base][data-shift]').forEach((b) => {
+      const main = b.querySelector('.main');
+      if (main) main.textContent = shiftOn ? b.dataset.shift : b.dataset.base;
     });
   }
-  window.addEventListener('appinstalled', () => {
-    deferredInstallPrompt = null;
-    if (pwaInstallBtn) pwaInstallBtn.classList.add('hidden');
+
+  function buildKeyRow(container, keys) {
+    container.replaceChildren();
+    for (const [base, shifted, hid] of keys) {
+      const btn = el('button', 'kbtn');
+      btn.type = 'button';
+      btn.dataset.hid = String(hid);
+      btn.dataset.base = base;
+      btn.dataset.shift = shifted;
+      if (shifted && shifted !== base && shifted !== base.toUpperCase()) {
+        btn.appendChild(el('span', 'sub', shifted));
+      }
+      btn.appendChild(el('span', 'main', base));
+      btn.addEventListener('click', () => tapHidKey(hid, 0));
+      container.appendChild(btn);
+    }
+  }
+
+  buildKeyRow($('kbNumRow'), [
+    ['1', '!', 0x1E], ['2', '@', 0x1F], ['3', '#', 0x20], ['4', '$', 0x21], ['5', '%', 0x22],
+    ['6', '^', 0x23], ['7', '&', 0x24], ['8', '*', 0x25], ['9', '(', 0x26], ['0', ')', 0x27],
+  ]);
+  buildKeyRow($('kbQwertyRow'), [
+    ['q', 'Q', 0x14], ['w', 'W', 0x1A], ['e', 'E', 0x08], ['r', 'R', 0x15], ['t', 'T', 0x17],
+    ['y', 'Y', 0x1C], ['u', 'U', 0x18], ['i', 'I', 0x0C], ['o', 'O', 0x12], ['p', 'P', 0x13],
+  ]);
+  buildKeyRow($('kbHomeRow'), [
+    ['a', 'A', 0x04], ['s', 'S', 0x16], ['d', 'D', 0x07], ['f', 'F', 0x09], ['g', 'G', 0x0A],
+    ['h', 'H', 0x0B], ['j', 'J', 0x0D], ['k', 'K', 0x0E], ['l', 'L', 0x0F], [';', ':', 0x33],
+  ]);
+  buildKeyRow($('kbBottomRow'), [
+    ['z', 'Z', 0x1D], ['x', 'X', 0x1B], ['c', 'C', 0x06], ['v', 'V', 0x19], ['b', 'B', 0x05],
+    ['n', 'N', 0x11], ['m', 'M', 0x10], [',', '<', 0x36], ['.', '>', 0x37], ['/', '?', 0x38],
+  ]);
+  buildKeyRow($('kbSymRow'), [
+    ['`', '~', 0x35], ['-', '_', 0x2D], ['=', '+', 0x2E], ['[', '{', 0x2F], [']', '}', 0x30],
+    ['\\', '|', 0x31], ["'", '"', 0x34], ['INS', 'INS', 0x49], ['PSC', 'PSC', 0x46],
+  ]);
+  const fKeys = Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, `F${i + 1}`, 0x3A + i]);
+  buildKeyRow($('kbFRow'), fKeys);
+  buildKeyRow($('imeFRow'), fKeys);
+
+  document.querySelectorAll('.kbtn[data-hid]').forEach((btn) => {
+    btn.addEventListener('click', () => tapHidKey(Number(btn.dataset.hid), 0));
   });
+  document.querySelectorAll('.kbtn.mod[data-mod]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      latchedMod ^= Number(btn.dataset.mod);
+      syncModButtons();
+      tick(true);
+    });
+  });
+  $('toggleFRow')?.addEventListener('click', () => {
+    const on = !$('kbFRow').classList.toggle('hidden');
+    $('toggleFRow').setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  $('toggleSymRow')?.addEventListener('click', () => {
+    const on = !$('kbSymRow').classList.toggle('hidden');
+    $('toggleSymRow').setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+
+  // IME Stream Mode
+  let liveIme = false, lastImeVal = '';
+  const textInput = $('textInput');
+  $('imeLiveBtn')?.addEventListener('click', () => {
+    liveIme = !liveIme;
+    lastImeVal = textInput.value;
+    $('imeLiveBtn').setAttribute('aria-pressed', liveIme ? 'true' : 'false');
+    $('imeModeBadge').textContent = liveIme ? 'LIVE' : 'BATCH';
+    $('imeModeBadge').className = liveIme ? 'micro-badge green' : 'micro-badge';
+  });
+  textInput?.addEventListener('input', () => {
+    if (!liveIme) return;
+    const cur = textInput.value;
+    if (cur.startsWith(lastImeVal)) {
+      const added = cur.slice(lastImeVal.length);
+      if (added) send({ t: 'text', s: added });
+    } else {
+      let i = 0;
+      while (i < cur.length && i < lastImeVal.length && cur[i] === lastImeVal[i]) i++;
+      for (let b = 0; b < lastImeVal.length - i; b++) tapHidKey(0x2A, 0, true);
+      const added = cur.slice(i);
+      if (added) send({ t: 'text', s: added });
+    }
+    lastImeVal = cur;
+  });
+  $('sendTextBtn')?.addEventListener('click', () => {
+    const val = textInput.value;
+    if (!val) return;
+    send({ t: 'text', s: val });
+    $('imeLastSent').textContent = `LAST: ${val.slice(0, 40)}`;
+    textInput.value = '';
+    lastImeVal = '';
+    tick(true);
+  });
+  textInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !liveIme) { e.preventDefault(); $('sendTextBtn').click(); }
+  });
+  $('imeClearBtn')?.addEventListener('click', () => { textInput.value = ''; lastImeVal = ''; });
+
+  const defaultQuickChips = ['Ctrl+C', 'Ctrl+V', 'Ctrl+Z', 'Alt+Tab', 'Win+D', 'Ctrl+Shift+Esc', 'Tab', 'Esc', 'Enter', 'Win+L'];
+  let quickChips = loadJson(localStorage, STORAGE.quickChips, defaultQuickChips);
+  function renderQuickChips() {
+    const bar = $('imeChipBar');
+    bar.replaceChildren();
+    quickChips.forEach((chip, idx) => {
+      const b = el('button', 'chip', chip);
+      b.type = 'button';
+      b.addEventListener('click', () => runChipToken(chip));
+      b.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        quickChips.splice(idx, 1);
+        saveJson(localStorage, STORAGE.quickChips, quickChips);
+        renderQuickChips();
+      });
+      bar.appendChild(b);
+    });
+  }
+  renderQuickChips();
+  $('addChipBtn')?.addEventListener('click', () => {
+    const inp = el('input');
+    inp.placeholder = 'e.g. Ctrl+Shift+T or Win+E';
+    openModal('ADD SHORTCUT CHIP', (body) => body.appendChild(inp), [
+      { label: 'CANCEL', onClick: closeModal },
+      { label: 'ADD', cls: 'primary', onClick: () => {
+        const val = inp.value.trim();
+        if (val && !quickChips.includes(val)) {
+          quickChips.push(val);
+          saveJson(localStorage, STORAGE.quickChips, quickChips);
+          renderQuickChips();
+        }
+        closeModal();
+      }},
+    ]);
+  });
+
+  // ===== 4. DECK TAB (DeckScreen.kt) =====
+  const DECK_TILES = [
+    { label: 'VOL-', color: 'orange', svg: '<path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 9.5a4 4 0 0 1 0 5"/>', run: () => send({ t: 'consumer', code: 234 }) },
+    { label: 'VOL+', color: 'orange', svg: '<path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 9.5a4 4 0 0 1 0 5"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/>', run: () => send({ t: 'consumer', code: 233 }) },
+    { label: 'MUTE', color: 'amber', svg: '<path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M16 9l5 6M21 9l-5 6"/>', run: () => send({ t: 'consumer', code: 226 }) },
+    { label: 'PREV', color: 'orange', svg: '<path d="M6 6v12M18 6l-9 6 9 6V6z"/>', run: () => send({ t: 'consumer', code: 182 }) },
+    { label: 'PLAY', color: 'green', svg: '<path d="M6 6l8 6-8 6V6zM17 6v12"/>', run: () => send({ t: 'consumer', code: 205 }) },
+    { label: 'NEXT', color: 'orange', svg: '<path d="M18 6v12M6 6l9 6-9 6V6z"/>', run: () => send({ t: 'consumer', code: 181 }) },
+    { label: 'BRI-', color: 'orange', svg: '<circle cx="12" cy="12" r="4"/><path d="M12 4v1.5M12 18.5V20M4 12h1.5M18.5 12H20"/>', run: () => send({ t: 'consumer', code: 112 }) },
+    { label: 'BRI+', color: 'orange', svg: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5"/>', run: () => send({ t: 'consumer', code: 111 }) },
+    { label: 'LOCK', color: 'red', svg: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>', run: () => send({ t: 'system', cmd: 'lock' }) },
+    { label: 'DESK', color: 'orange', svg: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>', run: () => send({ t: 'system', cmd: 'desktop' }) },
+    { label: 'TASK', color: 'orange', svg: '<path d="M3 12h4l2.5-6 4 12 2.5-6H21"/>', run: () => send({ t: 'system', cmd: 'taskmgr' }) },
+    { label: 'ALT+TB', color: 'orange', svg: '<path d="M7 7h12l-3-3M17 17H5l3 3"/>', run: () => send({ t: 'system', cmd: 'alttab' }) },
+    { label: 'SHOT', color: 'cyan', svg: '<path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><rect x="8" y="8" width="8" height="8" rx="1"/>', run: () => send({ t: 'system', cmd: 'screenshot' }) },
+    { label: 'CLOSE', color: 'amber', svg: '<path d="M18 6L6 18M6 6l12 12"/>', run: () => runMacroSequence('{Ctrl+W}', 'Close Tab') },
+    { label: 'NEWTAB', color: 'orange', svg: '<path d="M12 5v14M5 12h14"/>', run: () => runMacroSequence('{Ctrl+T}', 'New Tab') },
+    { label: 'SLEEP', color: 'red', svg: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a7 7 0 1 0 10.5 10.5z"/>', run: () => send({ t: 'system', cmd: 'sleep' }) },
+  ];
+
+  const deckGrid = $('deckGrid');
+  for (const tile of DECK_TILES) {
+    const b = el('button', `deck-tile ${tile.color}`);
+    b.type = 'button';
+    const ico = svgEl('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.9, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
+    ico.innerHTML = tile.svg; // static hardcoded SVG literal only
+    b.append(ico, el('span', '', tile.label));
+    b.addEventListener('click', () => { tick(false); tile.run(); });
+    deckGrid.appendChild(b);
+  }
+
+  // Clipboard & Presenter
+  let clipDirty = false, clipOverwriteConfirm = false;
+  const clipInput = $('clipInput');
+  clipInput?.addEventListener('input', () => { clipDirty = true; clipOverwriteConfirm = false; });
+
+  function handleIncomingClipboard(incoming) {
+    if (clipInput && clipDirty && clipInput.value && clipInput.value !== incoming && !clipOverwriteConfirm) {
+      clipOverwriteConfirm = true;
+      $('clipStatus').textContent = 'Unsaved text in box — tap Pull again to overwrite';
+      return;
+    }
+    if (clipInput) clipInput.value = incoming;
+    clipDirty = false;
+    clipOverwriteConfirm = false;
+    $('clipStatus').textContent = incoming ? `Pulled ${incoming.length} chars from PC` : 'PC clipboard is empty';
+  }
+  $('clipPushBtn')?.addEventListener('click', () => {
+    send({ t: 'clip_set', text: clipInput.value });
+    clipDirty = false;
+    tick(false);
+  });
+  $('clipPullBtn')?.addEventListener('click', () => {
+    send({ t: 'clip_get' });
+    $('clipStatus').textContent = 'Requesting PC clipboard…';
+    tick(false);
+  });
+  $('typeClipBtn')?.addEventListener('click', async () => {
+    let text = clipInput.value;
+    if (!text && navigator.clipboard?.readText) {
+      text = await navigator.clipboard.readText().catch(() => '');
+    }
+    if (!text) { showToast('Paste text into clipboard box first.'); return; }
+    send({ t: 'text', s: text });
+    showToast(`Typed ${text.length} chars on PC.`);
+  });
+
+  document.querySelectorAll('[data-chip]').forEach((b) => {
+    b.addEventListener('click', () => runChipToken(b.dataset.chip));
+  });
+
+  let presenterTimer = null, presenterSecs = 0;
+  function updatePresenterBadge() {
+    const b = $('presenterBadge');
+    if (presenterSecs > 0) {
+      const m = String(Math.floor(presenterSecs / 60)).padStart(2, '0');
+      const s = String(presenterSecs % 60).padStart(2, '0');
+      b.textContent = `${m}:${s}`;
+      b.className = 'micro-badge green';
+    } else {
+      const open = !$('presenterBox').classList.contains('hidden');
+      b.textContent = open ? 'SLIDES ON' : 'PRO TOOLS';
+      b.className = 'micro-badge cyan';
+    }
+  }
+  $('presenterToggleBtn')?.addEventListener('click', () => {
+    const hidden = $('presenterBox').classList.toggle('hidden');
+    $('presenterToggleBtn').setAttribute('aria-pressed', hidden ? 'false' : 'true');
+    updatePresenterBadge();
+  });
+  document.querySelectorAll('[data-timer]').forEach((b) => {
+    b.addEventListener('click', () => {
+      if (presenterTimer) { clearInterval(presenterTimer); presenterTimer = null; }
+      presenterSecs = Number(b.dataset.timer);
+      updatePresenterBadge();
+      if (presenterSecs > 0) {
+        presenterTimer = setInterval(() => {
+          presenterSecs -= 1;
+          updatePresenterBadge();
+          if (presenterSecs <= 0) { clearInterval(presenterTimer); presenterTimer = null; showToast('Presenter timer finished!'); }
+        }, 1000);
+      }
+    });
+  });
+
+  // Per-App Profiles (exact match to PerAppMacroProfiles.kt)
+  const APP_PROFILES = [
+    { id: 'vscode', label: 'VS CODE', procs: ['code', 'code - insiders', 'cursor', 'windsurf'], macros: [
+      ['Command Palette', '{Ctrl+Shift+P}'], ['Toggle Terminal', '{Ctrl+`}'], ['Quick Open', '{Ctrl+P}'],
+      ['Format Doc', '{Shift+Alt+F}'], ['Save All', '{Ctrl+K}{S}'], ['Run / Debug', '{F5}'],
+    ]},
+    { id: 'browser', label: 'BROWSER', procs: ['chrome', 'msedge', 'firefox', 'brave', 'opera', 'arc'], macros: [
+      ['New Tab', '{Ctrl+T}'], ['Close Tab', '{Ctrl+W}'], ['Reopen Tab', '{Ctrl+Shift+T}'],
+      ['Next Tab', '{Ctrl+Tab}'], ['Address Bar', '{Ctrl+L}'], ['DevTools', '{Ctrl+Shift+I}'],
+    ]},
+    { id: 'presenter', label: 'SLIDES', procs: ['powerpnt', 'soffice.bin'], macros: [
+      ['Start Slides', '{F5}'], ['From Current', '{Shift+F5}'], ['Prev Slide', '{Left}'],
+      ['Next Slide', '{Right}'], ['Black Screen', '{B}'], ['End Show', '{Esc}'],
+    ]},
+    { id: 'media', label: 'MEDIA', procs: ['vlc', 'spotify', 'mpv', 'wmplayer'], macros: [
+      ['Play / Pause', '{PLAY_PAUSE}'], ['Prev Track', '{PREV_TRACK}'], ['Next Track', '{NEXT_TRACK}'],
+      ['Fullscreen', '{F}'], ['Mute', '{MUTE}'], ['Vol +', '{VOL_UP}'],
+    ]},
+  ];
+  let manualAppProfileId = null;
+
+  function renderAppProfiles() {
+    const norm = activeForegroundApp.toLowerCase().replace(/\.exe$/, '');
+    const auto = APP_PROFILES.find((p) => p.procs.includes(norm)) || null;
+    const shown = manualAppProfileId ? APP_PROFILES.find((p) => p.id === manualAppProfileId) : (auto || APP_PROFILES[0]);
+    $('appProfileBadge').textContent = manualAppProfileId ? 'MANUAL' : (auto ? `AUTO: ${auto.label}` : 'READY');
+
+    const tabs = $('appProfileTabs');
+    tabs.replaceChildren();
+    for (const p of APP_PROFILES) {
+      const c = el('button', `chip${shown.id === p.id ? ' active' : ''}`, p.label);
+      c.type = 'button';
+      c.addEventListener('click', () => { manualAppProfileId = p.id; renderAppProfiles(); });
+      tabs.appendChild(c);
+    }
+    const grid = $('appProfileMacros');
+    grid.replaceChildren();
+    for (const [name, seq] of shown.macros) {
+      const tile = el('button', 'macro-tile');
+      tile.type = 'button';
+      const meta = el('div', 'macro-meta');
+      meta.append(el('div', 'macro-name', name), el('div', 'macro-seq', seq));
+      tile.appendChild(meta);
+      tile.addEventListener('click', () => runMacroSequence(seq, name));
+      grid.appendChild(tile);
+    }
+  }
+  renderAppProfiles();
+
+  // Built-in & Custom Macro Studio (matches DefaultMacroPresets)
+  const BUILT_IN_MACROS = [
+    { name: 'Lock PC', seq: '{Win+L}' },
+    { name: 'Show Desktop', seq: '{Win+D}' },
+    { name: 'Task Manager', seq: '{Ctrl+Shift+Esc}' },
+    { name: 'Alt+Tab', seq: '{Alt+Tab}' },
+    { name: 'Screenshot', seq: '{Win+Shift+S}' },
+    { name: 'Close Tab', seq: '{mod+W}' },
+    { name: 'New Tab', seq: '{mod+T}' },
+    { name: 'Undo', seq: '{mod+Z}' },
+    { name: 'Copy', seq: '{mod+C}' },
+    { name: 'Paste', seq: '{mod+V}' },
+    { name: 'Terminal', seq: '{Win+R}{250ms}powershell{Enter}' },
+    { name: 'Sleep', seq: '{SLEEP}' },
+  ];
+  let customMacros = loadJson(localStorage, STORAGE.macros, []);
+
+  function renderMacros() {
+    const bi = $('builtInMacroGrid');
+    bi.replaceChildren();
+    for (const m of BUILT_IN_MACROS) {
+      const tile = el('button', 'macro-tile');
+      tile.type = 'button';
+      const meta = el('div', 'macro-meta');
+      meta.append(el('div', 'macro-name', m.name), el('div', 'macro-seq', m.seq));
+      tile.appendChild(meta);
+      tile.addEventListener('click', () => runMacroSequence(m.seq, m.name));
+      bi.appendChild(tile);
+    }
+    const cu = $('customMacroGrid');
+    cu.replaceChildren();
+    if (customMacros.length === 0) {
+      cu.appendChild(el('div', 'status-line', 'No custom macros yet. Tap + NEW to create one.'));
+      return;
+    }
+    customMacros.forEach((m, idx) => {
+      const tile = el('div', 'macro-tile');
+      const meta = el('div', 'macro-meta');
+      meta.append(el('div', 'macro-name', m.name), el('div', 'macro-seq', m.seq));
+      meta.style.cursor = 'pointer';
+      meta.addEventListener('click', () => runMacroSequence(m.seq, m.name));
+      const edit = el('button', 'macro-edit', 'EDIT');
+      edit.type = 'button';
+      edit.addEventListener('click', () => openMacroEditor(idx));
+      tile.append(meta, edit);
+      cu.appendChild(tile);
+    });
+  }
+  renderMacros();
+
+  const DSL_CHIPS = ['{Win+D}', '{Ctrl+Shift+Esc}', '{Alt+Tab}', '{mod+C}', '{mod+V}', '{Tab}', '{Enter}', '{Esc}', '{500ms}', '{VOL_UP}', '{MUTE}', '{PLAY_PAUSE}'];
+  function openMacroEditor(idx) {
+    const existing = idx >= 0 ? customMacros[idx] : { name: '', seq: '' };
+    const nameInp = el('input');
+    nameInp.placeholder = 'Macro name';
+    nameInp.value = existing.name;
+    const seqInp = el('textarea');
+    seqInp.rows = 3;
+    seqInp.placeholder = '{Win+R}{250ms}wt{Enter}';
+    seqInp.value = existing.seq;
+    const chipWrap = el('div', 'chip-wrap');
+    for (const c of DSL_CHIPS) {
+      const b = el('button', 'chip', c);
+      b.type = 'button';
+      b.addEventListener('click', () => { seqInp.value += c; seqInp.focus(); });
+      chipWrap.appendChild(b);
+    }
+    const buttons = [{ label: 'CANCEL', onClick: closeModal }];
+    if (idx >= 0) {
+      buttons.push({ label: 'DELETE', cls: 'danger', onClick: () => {
+        customMacros.splice(idx, 1);
+        saveJson(localStorage, STORAGE.macros, customMacros);
+        renderMacros();
+        closeModal();
+      }});
+    }
+    buttons.push({ label: 'SAVE', cls: 'primary', onClick: () => {
+      const name = nameInp.value.trim();
+      const seq = seqInp.value.trim();
+      if (!name || !seq) return;
+      if (idx >= 0) customMacros[idx] = { name, seq };
+      else customMacros.push({ name, seq });
+      saveJson(localStorage, STORAGE.macros, customMacros);
+      renderMacros();
+      closeModal();
+    }});
+    openModal(idx >= 0 ? 'EDIT MACRO' : 'NEW MACRO', (body) => {
+      body.append(nameInp, seqInp, chipWrap);
+    }, buttons);
+  }
+  $('newMacroBtn')?.addEventListener('click', () => openMacroEditor(-1));
+  $('exportMacrosBtn')?.addEventListener('click', () => {
+    const ta = el('textarea');
+    ta.rows = 6;
+    ta.value = JSON.stringify(customMacros, null, 2);
+    openModal('EXPORT MACROS JSON', (body) => body.appendChild(ta), [
+      { label: 'COPY', cls: 'primary', onClick: () => {
+        navigator.clipboard?.writeText(ta.value).then(() => showToast('Copied JSON.')).catch(() => {});
+      }},
+      { label: 'CLOSE', onClick: closeModal },
+    ]);
+  });
+  $('importMacrosBtn')?.addEventListener('click', () => {
+    const ta = el('textarea');
+    ta.rows = 6;
+    ta.placeholder = 'Paste exported JSON array here…';
+    openModal('IMPORT MACROS JSON', (body) => body.appendChild(ta), [
+      { label: 'CANCEL', onClick: closeModal },
+      { label: 'IMPORT', cls: 'primary', onClick: () => {
+        try {
+          const arr = JSON.parse(ta.value);
+          if (!Array.isArray(arr)) throw new Error('bad');
+          customMacros = arr.filter((x) => x && typeof x.name === 'string' && typeof x.seq === 'string').slice(0, 64);
+          saveJson(localStorage, STORAGE.macros, customMacros);
+          renderMacros();
+          closeModal();
+          showToast(`Imported ${customMacros.length} macros.`);
+        } catch {
+          showToast('Invalid JSON format.');
+        }
+      }},
+    ]);
+  });
+
+  // ===== 5. LINK TAB =====
+  try {
+    const saved = sessionStorage.getItem(STORAGE.pin) || '';
+    if ($('pinInput')) $('pinInput').value = saved;
+    if ($('quickPinInput')) $('quickPinInput').value = saved;
+  } catch {}
+  $('pairBtn')?.addEventListener('click', () => sendHello($('pinInput').value));
+  $('quickPinBtn')?.addEventListener('click', () => sendHello($('quickPinInput').value));
+  $('reconnectBtn')?.addEventListener('click', () => connect());
+  $('releaseInputsBtn')?.addEventListener('click', () => { releaseAllInputs(); showToast('All inputs reset.'); });
+
+  $('hapticsToggleBtn')?.addEventListener('click', () => {
+    settings.haptics = !settings.haptics;
+    persistSettings();
+    $('hapticsToggleBtn').textContent = settings.haptics ? 'ON' : 'OFF';
+    $('hapticsToggleBtn').setAttribute('aria-pressed', settings.haptics ? 'true' : 'false');
+    tick(false);
+  });
+  if ($('hapticsToggleBtn')) {
+    $('hapticsToggleBtn').textContent = settings.haptics ? 'ON' : 'OFF';
+    $('hapticsToggleBtn').setAttribute('aria-pressed', settings.haptics ? 'true' : 'false');
+  }
+
+  function applySoundUI() {
+    document.querySelectorAll('#soundProfileTabs .chip').forEach((c) => {
+      c.classList.toggle('active', c.dataset.sound === settings.sound);
+    });
+  }
+  applySoundUI();
+  document.querySelectorAll('#soundProfileTabs .chip').forEach((c) => {
+    c.addEventListener('click', () => {
+      settings.sound = c.dataset.sound;
+      persistSettings();
+      applySoundUI();
+      playKeySound(settings.sound);
+    });
+  });
+
+  $('copyLogBtn')?.addEventListener('click', () => {
+    navigator.clipboard?.writeText(diagLines.join('\n')).then(() => showToast('Log copied.')).catch(() => {});
+  });
+  $('clearLogBtn')?.addEventListener('click', () => { diagLines.length = 0; $('diagLog').textContent = ''; });
+
+  // PWA Install Prompt
+  let deferredInstall = null;
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstall = e;
+    $('pwaInstallBtn')?.classList.remove('hidden');
+    $('linkInstallBtn')?.classList.remove('hidden');
+    $('installCard')?.classList.remove('hidden');
+  });
+  async function triggerPwaInstall() {
+    if (!deferredInstall) return;
+    deferredInstall.prompt();
+    try { await deferredInstall.userChoice; } catch {}
+    deferredInstall = null;
+    $('pwaInstallBtn')?.classList.add('hidden');
+    $('linkInstallBtn')?.classList.add('hidden');
+    $('installCard')?.classList.add('hidden');
+  }
+  $('pwaInstallBtn')?.addEventListener('click', triggerPwaInstall);
+  $('linkInstallBtn')?.addEventListener('click', triggerPwaInstall);
+  window.addEventListener('appinstalled', () => {
+    deferredInstall = null;
+    $('pwaInstallBtn')?.classList.add('hidden');
+    $('installCard')?.classList.add('hidden');
+  });
+
+  window.addEventListener('blur', releaseAllInputs);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAllInputs(); });
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
 
+  logDiag('INIT', 'FlipPad Web Controller v1.0.2 ready');
   refreshInfo();
   connect();
 })();
