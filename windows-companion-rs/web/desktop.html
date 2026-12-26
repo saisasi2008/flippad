@@ -4,11 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#0B0B0D" />
-  <link rel="manifest" href="/desktop-manifest.json?v=1.0.2" />
-  <link rel="icon" href="/favicon.ico?v=1.0.2" sizes="any" />
-  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.2" />
-  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.2" />
-  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.2" />
+  <link rel="manifest" href="/desktop-manifest.json?v=1.0.3" />
+  <link rel="icon" href="/favicon.ico?v=1.0.3" sizes="any" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.3" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.3" />
+  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.3" />
   <title>FlipPad Companion</title>
   <style>
     :root {
@@ -176,7 +176,7 @@
       gap: 7px;
       padding: 5px 11px;
       border-radius: 999px;
-      font-size: 10.5px;
+      font-size: 11px;
       font-weight: 700;
       font-family: var(--mono);
       letter-spacing: 0.06em;
@@ -303,7 +303,7 @@
 
     .badge-chip {
       font-family: var(--mono);
-      font-size: 10px;
+      font-size: 11px;
       font-weight: 700;
       padding: 2px 8px;
       border-radius: 5px;
@@ -516,8 +516,8 @@
     }
 
     .qr-tab {
-      padding: 4px 8px;
-      font-size: 10px;
+      padding: 4px 7px;
+      font-size: 11px;
       font-weight: 700;
       font-family: var(--mono);
       border-radius: 5px;
@@ -532,6 +532,56 @@
       background: var(--orange-soft);
       color: var(--amber);
       border-color: var(--orange-border);
+    }
+
+    .qr-proto-toggle {
+      display: inline-flex;
+      gap: 3px;
+      padding: 2px;
+      border-radius: 7px;
+      background: var(--well);
+      border: 1px solid var(--border);
+    }
+
+    .qr-proto-toggle .qr-tab:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    .pending-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .pending-countdown {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--amber);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .dev-name-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .dup-badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--orange-soft);
+      border: 1px solid var(--orange-border);
+      color: var(--amber);
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
     .qr-error-text {
@@ -783,14 +833,19 @@
           <div class="qr-tabs" role="tablist" aria-label="QR code mode">
             <button type="button" class="qr-tab active" data-qr-mode="pair" role="tab" aria-selected="true">Pair</button>
             <button type="button" class="qr-tab" data-qr-mode="web" role="tab" aria-selected="false">Browser</button>
+            <button type="button" class="qr-tab" data-qr-mode="cert" role="tab" aria-selected="false">CA Cert</button>
             <button type="button" class="qr-tab" data-qr-mode="download" role="tab" aria-selected="false">Get APK</button>
           </div>
           <div class="qr-frame" id="qrFrame">
             <img id="qrImg" src="/api/qr" alt="FlipPad pairing QR code" loading="eager" />
             <div class="qr-error hidden" id="qrError" aria-live="polite">
-              <span class="qr-error-text">QR code could not load.</span>
+              <span class="qr-error-text" id="qrErrorText">QR code could not load.</span>
               <button type="button" class="btn-deny btn-sm" id="qrRetryBtn">Retry</button>
             </div>
+          </div>
+          <div class="qr-proto-toggle hidden" id="qrProtoToggle" role="group" aria-label="Browser URL protocol">
+            <button type="button" class="qr-tab active" id="qrTlsHttpsBtn" data-tls="1">HTTPS</button>
+            <button type="button" class="qr-tab" id="qrTlsHttpBtn" data-tls="0">HTTP</button>
           </div>
           <button type="button" class="qr-url-row hidden" id="qrUrlRow" title="Click to copy URL">
             <span class="qr-url-text" id="qrUrlText">—</span>
@@ -826,6 +881,16 @@
             <span class="kv-label">Fingerprint</span>
             <span class="kv-val-wrap">
               <span class="kv-val" id="fpText">—</span>
+              <svg class="copy-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="11" height="11" rx="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+            </span>
+          </button>
+          <button type="button" class="kv-row kv-copy hidden" id="caFpRow" title="Click to copy CA SHA-256 fingerprint" data-copy-val="caFpText">
+            <span class="kv-label">CA SHA-256</span>
+            <span class="kv-val-wrap">
+              <span class="kv-val" id="caFpText">—</span>
               <svg class="copy-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="9" y="9" width="11" height="11" rx="2"></rect>
                 <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
@@ -886,14 +951,52 @@
 
       let lastPendingSig = '';
       let lastDevSig = '';
+      let lastQrTargetKey = '';
       let currentPending = [];
       let prevMessagesReceived = null;
       let lastTrafficAt = 0;
       let refreshSeq = 0;
       let refreshInFlight = false;
+      let escInFlight = false;
+      let pendingTickTimer = null;
+      const pendingExpiresMap = new Map();
 
       const copyTimers = new WeakMap();
       const copyValues = new Map();
+
+      async function fetchWithTimeout(url, opts = {}, timeoutMs = 4000) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+          return await fetch(url, { ...opts, signal: ctrl.signal });
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      async function copyText(text) {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          try {
+            await navigator.clipboard.writeText(text);
+            return true;
+          } catch {}
+        }
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.left = '-9999px';
+          document.body.appendChild(ta);
+          ta.select();
+          ta.setSelectionRange(0, text.length);
+          const ok = document.execCommand('copy');
+          ta.remove();
+          return ok;
+        } catch {
+          return false;
+        }
+      }
 
       const actionError = document.getElementById('actionError');
       const actionErrorText = document.getElementById('actionErrorText');
@@ -915,9 +1018,13 @@
       const qrFrame = document.getElementById('qrFrame');
       const qrImg = document.getElementById('qrImg');
       const qrError = document.getElementById('qrError');
+      const qrErrorText = document.getElementById('qrErrorText');
       const qrRetryBtn = document.getElementById('qrRetryBtn');
+      const qrProtoToggle = document.getElementById('qrProtoToggle');
+      const qrTlsHttpsBtn = document.getElementById('qrTlsHttpsBtn');
+      const qrTlsHttpBtn = document.getElementById('qrTlsHttpBtn');
 
-      function setQrState(state) {
+      function setQrState(state, message, showRetry = true) {
         if (state === 'ok') {
           qrFrame.classList.remove('loading');
           qrError.classList.add('hidden');
@@ -926,6 +1033,8 @@
         } else if (state === 'error') {
           qrFrame.classList.remove('loading');
           qrImg.classList.add('hidden');
+          if (qrErrorText) qrErrorText.textContent = message || 'QR code could not load.';
+          qrRetryBtn.classList.toggle('hidden', !showRetry);
           qrError.classList.remove('hidden');
           qrRetryBtn.disabled = false;
         } else {
@@ -937,12 +1046,13 @@
       }
 
       qrImg.addEventListener('load', () => setQrState('ok'));
-      qrImg.addEventListener('error', () => setQrState('error'));
+      qrImg.addEventListener('error', () => setQrState('error', 'QR code could not load.', true));
       if (qrImg.complete) {
         setQrState(qrImg.naturalWidth > 0 ? 'ok' : 'error');
       }
 
       let currentQrMode = 'pair';
+      let webTlsPref = 'auto'; // 'auto' | 'https' | 'http'
       let lastInfo = null;
       const qrModeHint = document.getElementById('qrModeHint');
       const qrUrlRow = document.getElementById('qrUrlRow');
@@ -950,34 +1060,112 @@
       const qrUrlAction = document.getElementById('qrUrlAction');
       let qrUrlCopyTimer = null;
 
-      function updateQrUrlDisplay() {
-        if (!qrUrlRow || !qrUrlText) return;
-        if (currentQrMode === 'web' && lastInfo) {
-          const host = lastInfo.primaryIp || '127.0.0.1';
-          const port = lastInfo.webPort || 37285;
-          const url = `http://${host}:${port}/`;
-          qrUrlText.textContent = url;
-          qrUrlText.title = url;
-          qrUrlRow.dataset.url = url;
-          qrUrlRow.classList.remove('hidden');
-        } else if (currentQrMode === 'download' && lastInfo && lastInfo.repoUrl) {
-          const url = `${lastInfo.repoUrl}/releases/latest`;
-          qrUrlText.textContent = url;
-          qrUrlText.title = url;
-          qrUrlRow.dataset.url = url;
-          qrUrlRow.classList.remove('hidden');
-        } else {
-          qrUrlRow.classList.add('hidden');
-          qrUrlRow.dataset.url = '';
+      function isWebTlsActive() {
+        if (!lastInfo || !lastInfo.httpsEnabled) return false;
+        return webTlsPref !== 'http';
+      }
+
+      function computeQrSpec() {
+        const ip = (lastInfo && lastInfo.primaryIp) ? String(lastInfo.primaryIp).trim() : '';
+        const webPort = (lastInfo && lastInfo.webPort) || 37285;
+        const httpsEnabled = Boolean(lastInfo && lastInfo.httpsEnabled);
+        const httpsPort = (lastInfo && lastInfo.httpsPort) || 37286;
+        const useTls = isWebTlsActive();
+
+        if (currentQrMode === 'web') {
+          if (!ip) {
+            return { key: 'web:no-ip', src: '', url: '', noIp: true };
+          }
+          const url = useTls ? `https://${ip}:${httpsPort}/` : `http://${ip}:${webPort}/`;
+          const tlsParam = useTls ? '1' : '0';
+          return { key: `web:${tlsParam}:${url}`, src: `/api/qr?mode=web&tls=${tlsParam}`, url, noIp: false };
         }
+        if (currentQrMode === 'cert') {
+          if (!ip) {
+            return { key: 'cert:no-ip', src: '', url: '', noIp: true };
+          }
+          const url = `http://${ip}:${webPort}/cert`;
+          return { key: `cert:${url}`, src: `/api/qr?mode=cert`, url, noIp: false };
+        }
+        if (currentQrMode === 'download') {
+          const url = (lastInfo && lastInfo.repoUrl) ? `${lastInfo.repoUrl}/releases/latest` : '';
+          return { key: `download:${url}`, src: `/api/qr?mode=download`, url, noIp: false };
+        }
+        return {
+          key: `pair:${ip}:${(lastInfo && lastInfo.port) || 37284}:${httpsEnabled ? httpsPort : 0}`,
+          src: `/api/qr?mode=pair`,
+          url: '',
+          noIp: false,
+        };
+      }
+
+      function syncQrProtoToggle() {
+        if (!qrProtoToggle || !qrTlsHttpsBtn || !qrTlsHttpBtn) return;
+        const show = currentQrMode === 'web';
+        qrProtoToggle.classList.toggle('hidden', !show);
+        const httpsEnabled = Boolean(lastInfo && lastInfo.httpsEnabled);
+        const useTls = isWebTlsActive();
+        qrTlsHttpsBtn.disabled = !httpsEnabled;
+        qrTlsHttpsBtn.title = httpsEnabled ? 'Use HTTPS (recommended for Gyro & Wake Lock)' : 'HTTPS is not running on this PC';
+        qrTlsHttpsBtn.classList.toggle('active', useTls);
+        qrTlsHttpBtn.classList.toggle('active', !useTls);
+      }
+
+      function syncQrHint() {
+        if (!qrModeHint) return;
+        if (currentQrMode === 'web') {
+          if (isWebTlsActive()) {
+            qrModeHint.textContent = 'HTTPS enables Gyro Air-Mouse, Tilt Steering, Clipboard, and Wake Lock. Install CA Cert once for trusted lock.';
+          } else {
+            qrModeHint.textContent = 'HTTP works without a certificate, but phones block Gyro and Wake Lock. Switch to HTTPS for full features.';
+          }
+        } else if (currentQrMode === 'cert') {
+          qrModeHint.textContent = 'Scan to open the CA setup page on your phone and match the CA SHA-256 fingerprint above.';
+        } else if (currentQrMode === 'download') {
+          qrModeHint.textContent = 'Scan to download the latest FlipPad Android APK from GitHub Releases.';
+        } else {
+          qrModeHint.textContent = 'Or scan the Pair QR code to connect directly.';
+        }
+      }
+
+      function refreshQrIfNeeded(forceReload = false) {
+        syncQrProtoToggle();
+        syncQrHint();
+        const spec = computeQrSpec();
+        if (qrUrlRow && qrUrlText) {
+          if (spec.noIp) {
+            qrUrlText.textContent = 'No Wi-Fi/LAN IP detected';
+            qrUrlText.title = 'No Wi-Fi/LAN IP detected';
+            qrUrlRow.dataset.url = '';
+            qrUrlRow.classList.remove('hidden');
+          } else if (spec.url) {
+            qrUrlText.textContent = spec.url;
+            qrUrlText.title = spec.url;
+            qrUrlRow.dataset.url = spec.url;
+            qrUrlRow.classList.remove('hidden');
+          } else {
+            qrUrlRow.classList.add('hidden');
+            qrUrlRow.dataset.url = '';
+          }
+        }
+        if (spec.noIp) {
+          lastQrTargetKey = spec.key;
+          qrImg.removeAttribute('src');
+          setQrState('error', 'No Wi-Fi/LAN IP detected', false);
+          return;
+        }
+        if (!forceReload && spec.key === lastQrTargetKey) return;
+        lastQrTargetKey = spec.key;
+        setQrState('loading');
+        qrImg.src = `${spec.src}${spec.src.includes('?') ? '&' : '?'}t=${Date.now()}`;
       }
 
       if (qrUrlRow) {
         qrUrlRow.addEventListener('click', async () => {
           const url = qrUrlRow.dataset.url || '';
           if (!url) return;
-          try {
-            await navigator.clipboard.writeText(url);
+          const ok = await copyText(url);
+          if (ok) {
             qrUrlRow.classList.add('copied');
             if (qrUrlAction) qrUrlAction.textContent = 'Copied';
             if (qrUrlCopyTimer) clearTimeout(qrUrlCopyTimer);
@@ -985,7 +1173,7 @@
               qrUrlRow.classList.remove('copied');
               if (qrUrlAction) qrUrlAction.textContent = 'Copy';
             }, 1100);
-          } catch {
+          } else {
             showActionError('Clipboard access was blocked. Copy the address manually.');
           }
         });
@@ -998,27 +1186,25 @@
           btn.classList.toggle('active', active);
           btn.setAttribute('aria-selected', active ? 'true' : 'false');
         });
-        if (qrModeHint) {
-          if (mode === 'web') {
-            qrModeHint.textContent = 'Scan with any phone camera (Wi-Fi must be Private; if unreachable, check router AP isolation or use Tailscale).';
-          } else if (mode === 'download') {
-            qrModeHint.textContent = 'Scan to download the latest FlipPad Android APK from GitHub Releases.';
-          } else {
-            qrModeHint.textContent = 'Or scan the Pair QR code to connect directly.';
-          }
-        }
-        updateQrUrlDisplay();
-        setQrState('loading');
-        qrImg.src = `/api/qr?mode=${encodeURIComponent(mode)}&t=${Date.now()}`;
+        refreshQrIfNeeded(true);
       }
 
       document.querySelectorAll('.qr-tab[data-qr-mode]').forEach((btn) => {
         btn.addEventListener('click', () => setQrMode(btn.dataset.qrMode));
       });
 
+      qrTlsHttpsBtn?.addEventListener('click', () => {
+        if (!lastInfo || !lastInfo.httpsEnabled) return;
+        webTlsPref = 'https';
+        refreshQrIfNeeded(true);
+      });
+      qrTlsHttpBtn?.addEventListener('click', () => {
+        webTlsPref = 'http';
+        refreshQrIfNeeded(true);
+      });
+
       function retryQr() {
-        setQrState('loading');
-        qrImg.src = `/api/qr?mode=${encodeURIComponent(currentQrMode)}&t=${Date.now()}`;
+        refreshQrIfNeeded(true);
       }
       qrRetryBtn.addEventListener('click', retryQr);
 
@@ -1040,8 +1226,8 @@
           const val = copyValues.get(valId) || '';
           const elNode = document.getElementById(valId);
           if (!val || val === '—' || !elNode) return;
-          try {
-            await navigator.clipboard.writeText(val);
+          const ok = await copyText(val);
+          if (ok) {
             row.classList.add('copied');
             elNode.textContent = 'Copied';
             const prevTimer = copyTimers.get(row);
@@ -1052,18 +1238,18 @@
               copyTimers.delete(row);
             }, 1100);
             copyTimers.set(row, timer);
-          } catch {
+          } else {
             showActionError('Clipboard access was blocked. Select the value and press Ctrl+C.');
           }
         });
       });
 
       async function postJson(url, payload) {
-        const res = await fetch(url, {
+        const res = await fetchWithTimeout(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
-        });
+        }, 4000);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();
       }
@@ -1127,6 +1313,78 @@
         }
       }
 
+      function formatRelativeTime(raw) {
+        if (!raw) return '';
+        const ms = typeof raw === 'number'
+          ? (raw < 1e12 ? raw * 1000 : raw)
+          : Date.parse(String(raw));
+        if (!Number.isFinite(ms)) return '';
+        const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+        if (sec < 10) return 'just now';
+        if (sec < 60) return `${sec}s ago`;
+        const min = Math.floor(sec / 60);
+        if (min < 60) return `${min}m ago`;
+        const hr = Math.floor(min / 60);
+        if (hr < 24) return `${hr}h ago`;
+        const days = Math.floor(hr / 24);
+        return `${days}d ago`;
+      }
+
+      function shortDeviceTag(id) {
+        const s = String(id || '').trim();
+        if (!s) return 'unknown';
+        if (s.startsWith('web-') && s.length > 10) return s.slice(0, 10);
+        if (s.startsWith('anon-')) {
+          const parts = s.split('-');
+          return parts.length >= 2 ? `anon-${parts[1]}` : s.slice(0, 14);
+        }
+        if (/^\d+\.\d+\.\d+\.\d+:\d+$/.test(s)) return s;
+        return s.length > 14 ? `${s.slice(0, 14)}…` : s;
+      }
+
+      function formatDeviceIdentity(d) {
+        const fp = d.fingerprint ? String(d.fingerprint).trim() : '';
+        const id = String(d.deviceId || '').trim();
+        const isFakeFp =
+          !fp ||
+          fp === id ||
+          /^\d+\.\d+\.\d+\.\d+:\d+$/.test(fp) ||
+          /^(web|anon)-/i.test(fp);
+        if (isFakeFp) {
+          return `Web • ${shortDeviceTag(id)}`;
+        }
+        return `E2E • ${fp}`;
+      }
+
+      function updatePendingCountdowns() {
+        const nodes = document.querySelectorAll('.pending-countdown[data-exp]');
+        nodes.forEach((n) => {
+          const exp = Number(n.dataset.exp || 0);
+          if (!exp) return;
+          const rem = Math.max(0, Math.ceil((exp - Date.now()) / 1000));
+          n.textContent = rem > 0 ? `${rem}s left` : 'expiring…';
+        });
+      }
+
+      function syncPendingTimer() {
+        if (currentPending.length > 0) {
+          if (!pendingTickTimer) pendingTickTimer = setInterval(updatePendingCountdowns, 1000);
+          updatePendingCountdowns();
+        } else if (pendingTickTimer) {
+          clearInterval(pendingTickTimer);
+          pendingTickTimer = null;
+        }
+      }
+
+      function refreshDeviceRelativeLabels() {
+        document.querySelectorAll('.dev-sub[data-base][data-seen]').forEach((node) => {
+          const base = node.dataset.base || '';
+          const rel = formatRelativeTime(node.dataset.seen || '');
+          const text = rel ? `${base} • ${rel}` : base;
+          if (node.textContent !== text) node.textContent = text;
+        });
+      }
+
       function updateStatusPill(info) {
         const pill = document.getElementById('statusPill');
         const statusText = document.getElementById('statusText');
@@ -1141,7 +1399,7 @@
 
         const isActive =
           info.connected === true ||
-          (lastTrafficAt > 0 && now - lastTrafficAt < 12000);
+          (info.connected !== false && lastTrafficAt > 0 && now - lastTrafficAt < 12000);
         const bat = info.battery != null ? ` • Battery ${info.battery}%` : '';
 
         const clients = typeof info.activeClients === 'number' && info.activeClients > 1
@@ -1170,13 +1428,14 @@
 
       async function refreshAll(force = false) {
         if (refreshInFlight && !force) return;
+        if (!force && document.hidden) return;
         const seq = ++refreshSeq;
         refreshInFlight = true;
         try {
           const [infoRes, pendRes, devRes] = await Promise.all([
-            fetch('/api/info'),
-            fetch('/api/pair/pending'),
-            fetch('/api/devices'),
+            fetchWithTimeout('/api/info', {}, 4000),
+            fetchWithTimeout('/api/pair/pending', {}, 4000),
+            fetchWithTimeout('/api/devices', {}, 4000),
           ]);
           if (!infoRes.ok || !pendRes.ok || !devRes.ok) throw new Error('API error');
           const info = await infoRes.json();
@@ -1184,19 +1443,30 @@
           const devs = await devRes.json();
           if (seq !== refreshSeq) return;
 
-          const version = info.version || '1.0.2';
+          const version = info.version || '1.0.3';
           const port = info.port || 37284;
           lastInfo = info;
           document.getElementById('hostSub').textContent = `v${version} • UDP ${port}`;
           document.getElementById('pcName').textContent = info.hostName || 'PC';
-          setRowValue('lanRow', 'lanIp', info.primaryIp || '127.0.0.1');
+          const lanIpVal = (info.primaryIp && String(info.primaryIp).trim()) ? String(info.primaryIp).trim() : '';
+          setRowValue('lanRow', 'lanIp', lanIpVal || 'No Wi-Fi/LAN IP detected');
           setRowValue('fpRow', 'fpText', info.fingerprint || '—');
+
+          const caFpRow = document.getElementById('caFpRow');
+          if (caFpRow) {
+            if (info.caFingerprint) {
+              caFpRow.classList.remove('hidden');
+              setRowValue('caFpRow', 'caFpText', info.caFingerprint);
+            } else {
+              caFpRow.classList.add('hidden');
+            }
+          }
 
           const wifiBanner = document.getElementById('publicWifiBanner');
           if (wifiBanner) {
             wifiBanner.classList.toggle('hidden', info.lanFirewallWarning !== true);
           }
-          updateQrUrlDisplay();
+          refreshQrIfNeeded(false);
 
           const tsLine = document.getElementById('tsLine');
           if (info.tailscaleIp) {
@@ -1211,7 +1481,22 @@
 
           const pendingArr = Array.isArray(pend.pending) ? pend.pending : [];
           currentPending = pendingArr;
-          const pSig = JSON.stringify(pendingArr.map((p) => [p.deviceId, p.verifyCode, p.name, p.ip]));
+          const activePendKeys = new Set();
+          for (const p of pendingArr) {
+            const k = `${p.deviceId}:${p.verifyCode}`;
+            activePendKeys.add(k);
+            if (!pendingExpiresMap.has(k)) {
+              const exp = (typeof p.expiresAt === 'number' && p.expiresAt > 0)
+                ? p.expiresAt
+                : Date.now() + 30000;
+              pendingExpiresMap.set(k, exp);
+            }
+          }
+          for (const k of [...pendingExpiresMap.keys()]) {
+            if (!activePendKeys.has(k)) pendingExpiresMap.delete(k);
+          }
+
+          const pSig = JSON.stringify(pendingArr.map((p) => [p.deviceId, p.verifyCode, p.name, p.ip, p.expiresAt || 0]));
           if (pSig !== lastPendingSig) {
             lastPendingSig = pSig;
             const pSec = document.getElementById('pendingSection');
@@ -1220,9 +1505,16 @@
             if (pendingArr.length > 0) {
               pSec.classList.remove('hidden');
               for (const p of pendingArr) {
+                const k = `${p.deviceId}:${p.verifyCode}`;
+                const exp = pendingExpiresMap.get(k) || (Date.now() + 30000);
                 const item = el('div', 'pending-item');
                 const header = el('div');
-                header.appendChild(el('div', 'pending-name', `"${p.name || 'Phone'}" wants to connect`));
+                const topRow = el('div', 'pending-top');
+                topRow.appendChild(el('div', 'pending-name', `"${p.name || 'Phone'}" wants to connect`));
+                const cd = el('span', 'pending-countdown', '');
+                cd.dataset.exp = String(exp);
+                topRow.appendChild(cd);
+                header.appendChild(topRow);
                 header.appendChild(
                   el('div', 'pending-meta', `From ${p.ip || 'local network'} • Confirm this code matches your phone:`)
                 );
@@ -1253,11 +1545,18 @@
               pSec.classList.add('hidden');
             }
           }
+          syncPendingTimer();
 
           const allDevs = Array.isArray(devs.devices) ? devs.devices : [];
           const activeDevs = allDevs.filter((d) => !d.revoked && !d.blocked);
           const inactiveDevs = allDevs.filter((d) => d.revoked || d.blocked);
-          const dSig = JSON.stringify(allDevs.map((d) => [d.deviceId, d.name, d.fingerprint, d.revoked, d.blocked]));
+          const nameCounts = new Map();
+          for (const d of activeDevs) {
+            const key = String(d.name || 'FlipPad Phone').trim().toLowerCase();
+            nameCounts.set(key, (nameCounts.get(key) || 0) + 1);
+          }
+
+          const dSig = JSON.stringify(allDevs.map((d) => [d.deviceId, d.name, d.fingerprint, d.revoked, d.blocked, d.lastSeenAt || '']));
           if (dSig !== lastDevSig) {
             lastDevSig = dSig;
             document.getElementById('devCount').textContent = String(activeDevs.length);
@@ -1270,12 +1569,24 @@
                 const row = el('div', 'dev-row');
                 const meta = el('div', 'dev-meta');
                 const name = d.name || 'FlipPad Phone';
-                const idText = d.fingerprint || d.deviceId || 'Unknown device';
+                const isDup = (nameCounts.get(String(name).trim().toLowerCase()) || 0) > 1;
+                const nameRow = el('div', 'dev-name-row');
                 const nameEl = el('div', 'dev-name', name);
                 nameEl.title = name;
-                const subEl = el('div', 'dev-sub', idText);
-                subEl.title = idText;
-                meta.append(nameEl, subEl);
+                nameRow.appendChild(nameEl);
+                if (isDup) {
+                  const dupTag = el('span', 'dup-badge', 'Duplicate');
+                  dupTag.title = 'Multiple paired entries share this name';
+                  nameRow.appendChild(dupTag);
+                }
+                const baseSub = formatDeviceIdentity(d);
+                const rel = formatRelativeTime(d.lastSeenAt);
+                const subText = rel ? `${baseSub} • ${rel}` : baseSub;
+                const subEl = el('div', 'dev-sub', subText);
+                subEl.dataset.base = baseSub;
+                subEl.dataset.seen = d.lastSeenAt || '';
+                subEl.title = `${d.deviceId || ''}${d.fingerprint ? ' • ' + d.fingerprint : ''}${d.lastSeenAt ? ' • Last seen: ' + d.lastSeenAt : ''}`;
+                meta.append(nameRow, subEl);
                 const bRevoke = el('button', 'btn-block btn-sm', 'Revoke');
                 bRevoke.type = 'button';
                 bRevoke.addEventListener('click', () =>
@@ -1299,11 +1610,14 @@
                 const meta = el('div', 'dev-meta');
                 const stateLabel = d.blocked ? 'Blocked' : 'Revoked';
                 const name = d.name || 'FlipPad Phone';
-                const idText = d.fingerprint || d.deviceId || 'Unknown device';
+                const baseSub = `${stateLabel} • ${formatDeviceIdentity(d)}`;
+                const rel = formatRelativeTime(d.lastSeenAt);
                 const nameEl = el('div', 'dev-name', name);
                 nameEl.title = name;
-                const subEl = el('div', 'dev-sub', `${stateLabel} • ${idText}`);
-                subEl.title = `${stateLabel} • ${idText}`;
+                const subEl = el('div', 'dev-sub', rel ? `${baseSub} • ${rel}` : baseSub);
+                subEl.dataset.base = baseSub;
+                subEl.dataset.seen = d.lastSeenAt || '';
+                subEl.title = `${stateLabel} • ${d.deviceId || ''}`;
                 meta.append(nameEl, subEl);
                 const bRemove = el('button', 'btn-deny btn-sm', d.blocked ? 'Unblock' : 'Remove');
                 bRemove.type = 'button';
@@ -1319,6 +1633,8 @@
                 bList.appendChild(row);
               }
             }
+          } else {
+            refreshDeviceRelativeLabels();
           }
         } catch {
           if (seq !== refreshSeq) return;
@@ -1331,18 +1647,30 @@
         }
       }
 
-      // Keyboard ergonomics: Escape denies the top pending request (never blocks)
-      document.addEventListener('keydown', (e) => {
+      // Keyboard ergonomics: Escape dismisses error notice first, or denies top pending request (guarded against double-POST)
+      document.addEventListener('keydown', async (e) => {
         if (e.key !== 'Escape') return;
         const tag = document.activeElement ? document.activeElement.tagName : '';
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-        if (currentPending.length > 0) {
+        if (!actionError.classList.contains('hidden')) {
           e.preventDefault();
-          const top = currentPending[0];
-          runAction('/api/pair/reject', { deviceId: top.deviceId, block: false }, 'Could not deny request. Try again.');
-        } else if (!actionError.classList.contains('hidden')) {
           clearActionError();
+          return;
         }
+        if (currentPending.length > 0 && !escInFlight) {
+          e.preventDefault();
+          escInFlight = true;
+          const top = currentPending[0];
+          try {
+            await runAction('/api/pair/reject', { deviceId: top.deviceId, block: false }, 'Could not deny request. Try again.');
+          } finally {
+            escInFlight = false;
+          }
+        }
+      });
+
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) refreshAll(true);
       });
 
       const openWifiSettingsBtn = document.getElementById('openWifiSettingsBtn');

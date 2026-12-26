@@ -22,9 +22,10 @@ use crate::crypto::{
 };
 use crate::input::{InputConfig, WinInputController};
 use crate::protocol::{
-    DEFAULT_PORT, DEFAULT_WEB_PORT, FrameDecoder, GamepadInput, MAX_FRAME_SIZE, NetworkInfo,
-    SERVER_VERSION, WsDecoder, compute_ws_accept_key, detect_network_interfaces, encode_frame,
-    encode_ws_frame, is_loopback_address, parse_message, resolve_pin_config, verify_pin,
+    DEFAULT_HTTPS_PORT, DEFAULT_PORT, DEFAULT_WEB_PORT, FrameDecoder, GamepadInput, MAX_FRAME_SIZE,
+    NetworkInfo, SERVER_VERSION, WsDecoder, compute_ws_accept_key, detect_network_interfaces,
+    encode_frame, encode_ws_frame, is_loopback_address, parse_message, resolve_pin_config,
+    verify_pin,
 };
 use crate::qr::{build_connect_uri, render_ascii_qr, render_svg_qr};
 use crate::registry::{DeviceRegistry, SanitizedDevice};
@@ -45,6 +46,9 @@ const ADB_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const NET_PROFILE_POLL_INTERVAL: Duration = Duration::from_secs(20);
 
 const PAIR_PENDING_TTL_MS: u64 = 30_000;
+const PAIR_TICKET_TTL_MS: u64 = 60_000;
+const MAX_PAIR_TICKETS: usize = 16;
+const PAIR_TICKET_BYTES_LEN: usize = 16;
 const MAX_PENDING_PAIRS: usize = 32;
 const MAX_PENDING_PAIRS_PER_IP: usize = 3;
 const MAX_UDP_SESSIONS: usize = 256;
@@ -91,6 +95,7 @@ pub struct ServerConfig {
     pub port: u16,
     pub tcp_port: u16,
     pub web_port: u16,
+    pub https_port: Option<u16>,
     pub pin: Option<String>,
     pub no_pin: bool,
     pub pair_mode: String,
@@ -113,6 +118,7 @@ impl Default for ServerConfig {
             port: DEFAULT_PORT,
             tcp_port: DEFAULT_PORT,
             web_port: DEFAULT_WEB_PORT,
+            https_port: None,
             pin: Some(String::from("auto")),
             no_pin: false,
             pair_mode: String::from("pin"),
@@ -135,6 +141,7 @@ pub struct BoundPorts {
     pub udp: u16,
     pub tcp: u16,
     pub web: u16,
+    pub https: Option<u16>,
 }
 
 /// Pending 1-tap pairing approval request exposed to the tray and `/api/pair/pending`.
@@ -147,6 +154,8 @@ pub struct PendingPairInfo {
     pub verify_code: String,
     pub created_at: u64,
     pub expires_at: u64,
+    #[serde(default)]
+    pub encrypted: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,12 +256,25 @@ struct PinFailure {
     last_attempt: u64,
 }
 
+struct PairTicketEntry {
+    device_id: Option<String>,
+    name: Option<String>,
+    expires_at: u64,
+}
+
+struct HelloOutcome {
+    reply: Value,
+    close_after: bool,
+    displaced_sinks: Vec<(ReplySink, &'static str)>,
+}
+
 struct ServerState {
     registry: DeviceRegistry,
     battery: Option<u8>,
     last_client: Option<String>,
     udp_sessions: HashMap<SocketAddr, Arc<Mutex<ClientCtx>>>,
     pending_pairs: HashMap<String, PendingPairEntry>,
+    pair_tickets: HashMap<String, PairTicketEntry>,
     next_pending_seq: u64,
     pin_failures: HashMap<String, PinFailure>,
     tcp_clients: HashMap<u64, ConnectedClient>,
@@ -275,6 +297,7 @@ struct SharedServer {
     net_info_cache: Mutex<(Instant, NetworkInfo)>,
     network_profile: Mutex<Option<String>>,
     lan_firewall_warning: AtomicBool,
+    tls: Option<Arc<crate::tls::TlsManager>>,
     started_at: Instant,
     input: Arc<WinInputController>,
     state: Mutex<ServerState>,
@@ -336,6 +359,10 @@ impl SharedServer {
         })
     }
 
+    fn ca_fingerprint(&self) -> Option<String> {
+        self.tls.as_ref().map(|t| t.ca_fingerprint().to_string())
+    }
+
     fn info_payload(&self) -> Value {
         let net_info = self.current_net_info();
         let now = now_ms();
@@ -345,7 +372,7 @@ impl SharedServer {
                 .registry
                 .list_devices()
                 .iter()
-                .filter(|d| !d.revoked)
+                .filter(|d| !d.revoked && !d.blocked)
                 .count();
             let active_streams = st
                 .tcp_clients
@@ -380,6 +407,9 @@ impl SharedServer {
             "port": self.ports.udp,
             "tcpPort": self.ports.tcp,
             "webPort": self.ports.web,
+            "httpsEnabled": self.ports.https.is_some() && self.tls.is_some(),
+            "httpsPort": self.ports.https,
+            "caFingerprint": self.ca_fingerprint(),
             "primaryIp": net_info.primary_ip,
             "lanIps": net_info.lan_ips,
             "tailscaleIp": net_info.tailscale_ip,
@@ -403,15 +433,69 @@ impl SharedServer {
     }
 
     fn list_pending_pairs(&self) -> Vec<PendingPairInfo> {
+        let (items, expired_sinks) = {
+            let mut st = lock_unpoisoned(&self.state);
+            let expired_sinks = prune_pending_pairs(&mut st);
+            let mut items: Vec<(u64, PendingPairInfo)> = st
+                .pending_pairs
+                .values()
+                .map(|p| (p.insert_seq, p.info.clone()))
+                .collect();
+            items.sort_by_key(|(seq, _)| *seq);
+            (
+                items.into_iter().map(|(_, info)| info).collect(),
+                expired_sinks,
+            )
+        };
+        notify_expired_sinks_best_effort(expired_sinks, "timeout");
+        items
+    }
+
+    fn is_device_trusted(&self, device_id: &str) -> bool {
+        let id = device_id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        let st = lock_unpoisoned(&self.state);
+        st.registry
+            .list_devices()
+            .iter()
+            .any(|d| d.device_id == id && !d.revoked && !d.blocked)
+    }
+
+    fn mint_pair_ticket(&self, device_id: Option<String>, name: Option<String>) -> (String, u64) {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use rand::RngCore as _;
+        use rand::rngs::OsRng;
+
+        let now = now_ms();
         let mut st = lock_unpoisoned(&self.state);
-        prune_pending_pairs(&mut st);
-        let mut items: Vec<(u64, PendingPairInfo)> = st
-            .pending_pairs
-            .values()
-            .map(|p| (p.insert_seq, p.info.clone()))
-            .collect();
-        items.sort_by_key(|(seq, _)| *seq);
-        items.into_iter().map(|(_, info)| info).collect()
+        prune_pair_tickets(&mut st.pair_tickets, now);
+        if st.pair_tickets.len() >= MAX_PAIR_TICKETS
+            && let Some(oldest_key) = st
+                .pair_tickets
+                .iter()
+                .min_by_key(|(_, e)| e.expires_at)
+                .map(|(k, _)| k.clone())
+        {
+            st.pair_tickets.remove(&oldest_key);
+        }
+        let mut raw = [0u8; PAIR_TICKET_BYTES_LEN];
+        OsRng.fill_bytes(&mut raw);
+        let ticket = URL_SAFE_NO_PAD.encode(raw);
+        let expires_at = now.saturating_add(PAIR_TICKET_TTL_MS);
+        st.pair_tickets.insert(
+            ticket.clone(),
+            PairTicketEntry {
+                device_id: device_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                name: name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                expires_at,
+            },
+        );
+        (ticket, PAIR_TICKET_TTL_MS / 1000)
     }
 
     fn finalize_authentication(
@@ -648,69 +732,93 @@ impl SharedServer {
         expected_verify_code: Option<&str>,
     ) -> bool {
         let id = device_id.trim();
-        let (sink, reply) = {
+        let outcome = {
             let mut st = lock_unpoisoned(&self.state);
-            prune_pending_pairs(&mut st);
-            if let Some(expected) = expected_verify_code
+            let expired_sinks = prune_pending_pairs(&mut st);
+            let code_ok = expected_verify_code
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                let matches = st
-                    .pending_pairs
-                    .get(id)
-                    .is_some_and(|e| e.info.verify_code == expected);
-                if !matches {
-                    return false;
-                }
+                .is_none_or(|expected| {
+                    st.pending_pairs
+                        .get(id)
+                        .is_some_and(|e| e.info.verify_code == expected)
+                });
+            if !code_ok {
+                Err(expired_sinks)
+            } else if let Some(entry) = st.pending_pairs.remove(id) {
+                let reply = self.finalize_authentication(&mut st, &entry.ctx, &entry.msg, None);
+                Ok((entry.sink, reply, expired_sinks))
+            } else {
+                Err(expired_sinks)
             }
-            let Some(entry) = st.pending_pairs.remove(id) else {
-                return false;
-            };
-            let reply = self.finalize_authentication(&mut st, &entry.ctx, &entry.msg, None);
-            (entry.sink, reply)
         };
-        sink.send_json(reply).await;
-        true
+        match outcome {
+            Ok((sink, reply, expired_sinks)) => {
+                notify_rejected_sinks(expired_sinks, "timeout").await;
+                sink.send_json(reply).await;
+                true
+            }
+            Err(expired_sinks) => {
+                notify_rejected_sinks(expired_sinks, "timeout").await;
+                false
+            }
+        }
     }
 
     async fn reject_pair(&self, device_id: &str, block: bool) -> bool {
         let id = device_id.trim();
-        let (sink, reason, kicked_sessions, name, remote) = {
+        let outcome = {
             let mut st = lock_unpoisoned(&self.state);
-            prune_pending_pairs(&mut st);
-            let Some(entry) = st.pending_pairs.remove(id) else {
-                return false;
-            };
-            let mut kicked_sessions = Vec::new();
-            if block {
-                st.registry
-                    .block_device(&entry.info.device_id, Some(&entry.info.name));
-                let exclude = match entry.session_key {
-                    SessionKey::Udp(_) => None,
-                    other => Some(other),
-                };
-                kicked_sessions =
-                    self.disconnect_device_sessions_locked(&mut st, &entry.info.device_id, exclude);
+            let expired_sinks = prune_pending_pairs(&mut st);
+            if let Some(entry) = st.pending_pairs.remove(id) {
+                let mut kicked_sessions = Vec::new();
+                if block {
+                    st.registry
+                        .block_device(&entry.info.device_id, Some(&entry.info.name));
+                    let exclude = match entry.session_key {
+                        SessionKey::Udp(_) => None,
+                        other => Some(other),
+                    };
+                    kicked_sessions = self.disconnect_device_sessions_locked(
+                        &mut st,
+                        &entry.info.device_id,
+                        exclude,
+                    );
+                }
+                {
+                    let mut ctx = lock_unpoisoned(&entry.ctx);
+                    ctx.authenticated = false;
+                    ctx.session = None;
+                }
+                let reason = if block { "blocked" } else { "denied" };
+                Ok((
+                    entry.sink,
+                    reason,
+                    kicked_sessions,
+                    entry.info.name,
+                    entry.remote,
+                    expired_sinks,
+                ))
+            } else {
+                Err(expired_sinks)
             }
-            {
-                let mut ctx = lock_unpoisoned(&entry.ctx);
-                ctx.authenticated = false;
-                ctx.session = None;
-            }
-            let reason = if block { "blocked" } else { "denied" };
-            (
-                entry.sink,
-                reason,
-                kicked_sessions,
-                entry.info.name,
-                entry.remote,
-            )
         };
+        let (sink, reason, kicked_sessions, name, remote, expired_sinks) = match outcome {
+            Ok(tuple) => tuple,
+            Err(expired_sinks) => {
+                notify_rejected_sinks(expired_sinks, "timeout").await;
+                return false;
+            }
+        };
+        notify_rejected_sinks(expired_sinks, "timeout").await;
         for sid in kicked_sessions {
             self.input.release_session(sid);
         }
         sink.send_json(json!({ "t": "pair_rejected", "reason": reason }))
             .await;
+        if block {
+            sink.try_send_close();
+        }
         let action = if block { "Blocked" } else { "Denied" };
         self.log(&format!(
             "[pair] {action} pairing request from {name} [{remote}]"
@@ -832,8 +940,16 @@ impl SharedServer {
                 return;
             }
             "hello" => {
-                let raw_reply = self.handle_hello(&msg, ctx_arc, session_key, sink);
-                sink.send_json(raw_reply).await;
+                let outcome = self.handle_hello(&msg, ctx_arc, session_key, sink);
+                for (old_sink, reason) in outcome.displaced_sinks {
+                    old_sink
+                        .send_json(json!({ "t": "pair_rejected", "reason": reason }))
+                        .await;
+                }
+                sink.send_json(outcome.reply).await;
+                if outcome.close_after && matches!(session_key, SessionKey::Ws(_)) {
+                    sink.try_send_close();
+                }
                 return;
             }
             "ping" => {
@@ -922,7 +1038,10 @@ impl SharedServer {
                 }
             }
             "consumer" => {
-                if let Some(id) = msg.get("id").and_then(Value::as_f64)
+                if let Some(id) = msg
+                    .get("id")
+                    .or_else(|| msg.get("code"))
+                    .and_then(Value::as_f64)
                     && id.is_finite()
                     && id.fract() == 0.0
                     && (1.0..=65535.0).contains(&id)
@@ -1014,6 +1133,39 @@ impl SharedServer {
                     .await;
                 }
             }
+            "handoff_req" => {
+                let (transport, dev_id, name) = {
+                    let ctx = lock_unpoisoned(ctx_arc);
+                    (ctx.transport, ctx.device_id.clone(), ctx.name.clone())
+                };
+                if transport != Transport::Ws {
+                    send_reply(
+                        sink,
+                        ctx_arc,
+                        encrypted_reply,
+                        json!({
+                            "t": "error",
+                            "code": "INVALID_TRANSPORT",
+                            "msg": "handoff_req is only supported over WebSocket",
+                        }),
+                    )
+                    .await;
+                } else {
+                    let (ticket, expires_in_sec) = self.mint_pair_ticket(dev_id, name);
+                    send_reply(
+                        sink,
+                        ctx_arc,
+                        encrypted_reply,
+                        json!({
+                            "t": "handoff_ticket",
+                            "ticket": ticket,
+                            "expiresInSec": expires_in_sec,
+                            "httpsPort": self.ports.https,
+                        }),
+                    )
+                    .await;
+                }
+            }
             other => {
                 send_reply(
                     sink,
@@ -1036,56 +1188,172 @@ impl SharedServer {
         ctx_arc: &Arc<Mutex<ClientCtx>>,
         session_key: SessionKey,
         sink: &ReplySink,
-    ) -> Value {
+    ) -> HelloOutcome {
         let (remote, remote_ip, transport) = {
             let ctx = lock_unpoisoned(ctx_arc);
             (ctx.remote.clone(), ctx.remote_ip.clone(), ctx.transport)
         };
-        let dev_id = msg
+        let raw_dev_id = msg
             .get("deviceId")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&remote)
-            .to_string();
+            .filter(|s| !s.is_empty());
+        let dev_id = raw_dev_id.unwrap_or(&remote).to_string();
+        let raw_auth_token = msg
+            .get("authToken")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_pair_ticket = msg
+            .get("pairTicket")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let anon_id = if raw_dev_id.is_none() {
+            let fallback_name: String =
+                sanitize_device_name(msg.get("name").and_then(Value::as_str), "client")
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect();
+            Some(format!("anon-{remote_ip}-{fallback_name}"))
+        } else {
+            None
+        };
 
         let mut st = lock_unpoisoned(&self.state);
+        let mut displaced_sinks: Vec<(ReplySink, &'static str)> = Vec::new();
 
-        // 1. Check blocklist first.
-        if st.registry.is_blocked(&dev_id) {
+        // 1. Check blocklist first (including anon fallback key so pair_mode switches cannot bypass).
+        if st.registry.is_blocked(&dev_id)
+            || anon_id
+                .as_deref()
+                .is_some_and(|aid| st.registry.is_blocked(aid))
+        {
             lock_unpoisoned(ctx_arc).authenticated = false;
-            return json!({ "t": "pair_rejected", "reason": "blocked" });
+            return HelloOutcome {
+                reply: json!({ "t": "pair_rejected", "reason": "blocked" }),
+                close_after: true,
+                displaced_sinks,
+            };
         }
 
         // 2. Verify trusted authToken BEFORE IP lockout check so spoofed UDP cannot DoS paired devices.
-        let trusted_device = match (
-            msg.get("deviceId").and_then(Value::as_str),
-            msg.get("authToken").and_then(Value::as_str),
-        ) {
-            (Some(d), Some(tok)) if !tok.is_empty() => st.registry.verify_token(d, tok),
+        let trusted_device = match (raw_dev_id, raw_auth_token) {
+            (Some(d), Some(tok)) => st.registry.verify_token(d, tok),
             _ => None,
         };
         if trusted_device.is_some() {
             st.pin_failures.remove(&remote_ip);
-            return self.finalize_authentication(&mut st, ctx_arc, msg, trusted_device);
+            if let Some(old_sink) = take_displaced_pending(&mut st, &dev_id, session_key) {
+                displaced_sinks.push((old_sink, "replaced"));
+            }
+            let reply = self.finalize_authentication(&mut st, ctx_arc, msg, trusted_device);
+            return HelloOutcome {
+                reply,
+                close_after: false,
+                displaced_sinks,
+            };
         }
 
-        // 3. Enforce bounded per-IP exponential-backoff rate limit on failed PIN attempts.
+        // 2b. If a known revoked device presents an authToken (or tries to reconnect in approval mode),
+        // reject explicitly instead of falling back into a fresh approval popup or rate-limit loop.
+        if raw_dev_id.is_some()
+            && st.registry.is_revoked(&dev_id)
+            && (raw_auth_token.is_some() || self.pair_mode == "approval")
+        {
+            lock_unpoisoned(ctx_arc).authenticated = false;
+            return HelloOutcome {
+                reply: json!({ "t": "pair_rejected", "reason": "revoked" }),
+                close_after: true,
+                displaced_sinks,
+            };
+        }
+
+        // 3. Enforce bounded per-IP exponential-backoff rate limit on failed PIN/ticket attempts.
         let now = now_ms();
         prune_pin_failures(&mut st.pin_failures, now);
         let prev_count = if let Some(fail) = st.pin_failures.get(&remote_ip) {
             if fail.lock_until > now {
                 lock_unpoisoned(ctx_arc).authenticated = false;
-                return json!({
-                    "t": "error",
-                    "code": "RATE_LIMITED",
-                    "msg": "Too many failed pairing attempts; try again shortly",
-                });
+                return HelloOutcome {
+                    reply: json!({
+                        "t": "error",
+                        "code": "RATE_LIMITED",
+                        "msg": "Too many failed pairing attempts; try again shortly",
+                    }),
+                    close_after: false,
+                    displaced_sinks,
+                };
             }
             fail.count
         } else {
             0
         };
+
+        // 3b. Redeem one-time HTTP->HTTPS handoff pairing ticket (60s TTL, single-use).
+        if let Some(ticket) = raw_pair_ticket {
+            prune_pair_tickets(&mut st.pair_tickets, now);
+            let Some(entry) = st.pair_tickets.remove(ticket) else {
+                record_pin_failure(&mut st.pin_failures, remote_ip, prev_count, now);
+                lock_unpoisoned(ctx_arc).authenticated = false;
+                return HelloOutcome {
+                    reply: json!({ "t": "pair_rejected", "reason": "ticket_invalid" }),
+                    close_after: true,
+                    displaced_sinks,
+                };
+            };
+            let carried_dev_id = entry.device_id.as_deref().or(raw_dev_id);
+            let carried_name = entry
+                .name
+                .as_deref()
+                .or_else(|| msg.get("name").and_then(Value::as_str));
+            if let Some(cid) = carried_dev_id {
+                if st.registry.is_blocked(cid) {
+                    lock_unpoisoned(ctx_arc).authenticated = false;
+                    return HelloOutcome {
+                        reply: json!({ "t": "pair_rejected", "reason": "blocked" }),
+                        close_after: true,
+                        displaced_sinks,
+                    };
+                }
+                if st.registry.is_revoked(cid) {
+                    lock_unpoisoned(ctx_arc).authenticated = false;
+                    return HelloOutcome {
+                        reply: json!({ "t": "pair_rejected", "reason": "revoked" }),
+                        close_after: true,
+                        displaced_sinks,
+                    };
+                }
+                if let Some(old_sink) = take_displaced_pending(&mut st, cid, session_key) {
+                    displaced_sinks.push((old_sink, "replaced"));
+                }
+            }
+            if let Some(old_sink) = take_displaced_pending(&mut st, &dev_id, session_key) {
+                displaced_sinks.push((old_sink, "replaced"));
+            }
+            let mut ticket_msg = msg.clone();
+            if let Some(obj) = ticket_msg.as_object_mut() {
+                if let Some(cid) = carried_dev_id {
+                    obj.insert(String::from("deviceId"), Value::String(cid.to_string()));
+                }
+                if let Some(cname) = carried_name {
+                    obj.insert(String::from("name"), Value::String(cname.to_string()));
+                }
+            }
+            st.pin_failures.remove(&remote_ip);
+            let reply = self.finalize_authentication(&mut st, ctx_arc, &ticket_msg, None);
+            return HelloOutcome {
+                reply,
+                close_after: false,
+                displaced_sinks,
+            };
+        }
 
         // 4. In approval mode over UDP, never allow PIN bypass.
         let allow_pin_auth = !(self.pair_mode == "approval" && transport == Transport::Udp);
@@ -1100,19 +1368,61 @@ impl SharedServer {
                 ));
 
         if pin_ok {
-            if st.registry.is_revoked(&dev_id) {
+            if st.registry.is_revoked(&dev_id)
+                || anon_id
+                    .as_deref()
+                    .is_some_and(|aid| st.registry.is_revoked(aid))
+            {
                 lock_unpoisoned(ctx_arc).authenticated = false;
-                return json!({ "t": "pair_rejected", "reason": "revoked" });
+                return HelloOutcome {
+                    reply: json!({ "t": "pair_rejected", "reason": "revoked" }),
+                    close_after: true,
+                    displaced_sinks,
+                };
             }
             st.pin_failures.remove(&remote_ip);
-            return self.finalize_authentication(&mut st, ctx_arc, msg, None);
+            if let Some(old_sink) = take_displaced_pending(&mut st, &dev_id, session_key) {
+                displaced_sinks.push((old_sink, "replaced"));
+            }
+            let reply = self.finalize_authentication(&mut st, ctx_arc, msg, None);
+            return HelloOutcome {
+                reply,
+                close_after: false,
+                displaced_sinks,
+            };
         }
 
         // 5. Queue 1-tap approval request for UDP clients (and WebSocket clients without a PIN) in approval mode.
         let ws_approval_eligible =
             transport == Transport::Ws && provided_pin.is_none_or(|p| p.trim().is_empty());
         if self.pair_mode == "approval" && (transport == Transport::Udp || ws_approval_eligible) {
-            prune_pending_pairs(&mut st);
+            for s in prune_pending_pairs(&mut st) {
+                displaced_sinks.push((s, "timeout"));
+            }
+            let dev_id = if let Some(explicit_id) = raw_dev_id {
+                explicit_id.to_string()
+            } else {
+                // Stable fallback key per IP + client name so clients without deviceId
+                // don't spam duplicate pending approval popups on every ephemeral WebSocket reconnect.
+                let aid = anon_id.unwrap_or_else(|| format!("anon-{remote_ip}-client"));
+                if st.registry.is_blocked(&aid) {
+                    lock_unpoisoned(ctx_arc).authenticated = false;
+                    return HelloOutcome {
+                        reply: json!({ "t": "pair_rejected", "reason": "blocked" }),
+                        close_after: true,
+                        displaced_sinks,
+                    };
+                }
+                if st.registry.is_revoked(&aid) {
+                    lock_unpoisoned(ctx_arc).authenticated = false;
+                    return HelloOutcome {
+                        reply: json!({ "t": "pair_rejected", "reason": "revoked" }),
+                        close_after: true,
+                        displaced_sinks,
+                    };
+                }
+                aid
+            };
             let replacing_own = st
                 .pending_pairs
                 .get(&dev_id)
@@ -1120,11 +1430,15 @@ impl SharedServer {
             let other_holds_id = st.pending_pairs.contains_key(&dev_id) && !replacing_own;
             if other_holds_id {
                 lock_unpoisoned(ctx_arc).authenticated = false;
-                return json!({
-                    "t": "error",
-                    "code": "RATE_LIMITED",
-                    "msg": "Pairing request already pending for this device",
-                });
+                return HelloOutcome {
+                    reply: json!({
+                        "t": "error",
+                        "code": "RATE_LIMITED",
+                        "msg": "Pairing request already pending for this device",
+                    }),
+                    close_after: false,
+                    displaced_sinks,
+                };
             }
             if !replacing_own {
                 let same_ip_count = st
@@ -1136,46 +1450,56 @@ impl SharedServer {
                     || st.pending_pairs.len() >= MAX_PENDING_PAIRS
                 {
                     lock_unpoisoned(ctx_arc).authenticated = false;
-                    return json!({
-                        "t": "error",
-                        "code": "RATE_LIMITED",
-                        "msg": "Too many pending pairing requests; approve or wait for existing requests to expire",
-                    });
+                    return HelloOutcome {
+                        reply: json!({
+                            "t": "error",
+                            "code": "RATE_LIMITED",
+                            "msg": "Too many pending pairing requests; approve or wait for existing requests to expire",
+                        }),
+                        close_after: false,
+                        displaced_sinks,
+                    };
                 }
             }
             let safe_name = sanitize_device_name(msg.get("name").and_then(Value::as_str), &remote);
-            let fallback_fp = msg
+            let explicit_fp = msg
                 .get("fp")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&dev_id);
+                .filter(|s| !s.is_empty());
 
-            let derived_fp = match msg
+            let pub_fp = msg
                 .get("pubKey")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                Some(pub_b64) => match decode_base64_strict(pub_b64) {
-                    Ok(der) if der.len() >= 32 => format_fingerprint(&der),
-                    _ => fallback_fp.to_string(),
-                },
-                None => fallback_fp.to_string(),
-            };
+                .and_then(|pub_b64| {
+                    decode_base64_strict(pub_b64)
+                        .ok()
+                        .filter(|der| der.len() >= 32)
+                        .map(|der| format_fingerprint(&der))
+                });
+            let encrypted = pub_fp.is_some();
+            // Do NOT store fake dev_id/IP:port as a fingerprint for plaintext clients.
+            let real_fp = pub_fp.or_else(|| explicit_fp.map(str::to_string));
+            let verify_seed = real_fp.as_deref().unwrap_or(&dev_id);
 
-            let verify_code = compute_verify_code(&self.identity.fingerprint, &derived_fp);
+            let verify_code = compute_verify_code(&self.identity.fingerprint, verify_seed);
             let created_at = now_ms();
             let expires_at = created_at.saturating_add(PAIR_PENDING_TTL_MS);
             let mut normalized_msg = msg.clone();
             if let Some(obj) = normalized_msg.as_object_mut() {
                 obj.insert(String::from("deviceId"), Value::String(dev_id.clone()));
                 obj.insert(String::from("name"), Value::String(safe_name.clone()));
-                obj.insert(String::from("fp"), Value::String(derived_fp));
+                if let Some(fp) = real_fp {
+                    obj.insert(String::from("fp"), Value::String(fp));
+                } else {
+                    obj.remove("fp");
+                }
             }
             let seq = st.next_pending_seq;
             st.next_pending_seq = st.next_pending_seq.wrapping_add(1);
-            st.pending_pairs.insert(
+            if let Some(old_entry) = st.pending_pairs.insert(
                 dev_id.clone(),
                 PendingPairEntry {
                     info: PendingPairInfo {
@@ -1185,6 +1509,7 @@ impl SharedServer {
                         verify_code: verify_code.clone(),
                         created_at,
                         expires_at,
+                        encrypted,
                     },
                     remote: remote.clone(),
                     insert_seq: seq,
@@ -1193,62 +1518,50 @@ impl SharedServer {
                     ctx: Arc::clone(ctx_arc),
                     sink: sink.clone(),
                 },
-            );
+            ) && old_entry.session_key != session_key
+            {
+                displaced_sinks.push((old_entry.sink, "replaced"));
+            }
 
             self.log(&format!(
                 "[pair] Waiting for user approval: \"{safe_name}\" [{remote}] code={verify_code}"
             ));
-            return json!({
-                "t": "pair_pending",
-                "hostId": self.host_id,
-                "hostName": self.host_name,
-                "fp": self.identity.fingerprint,
-                "verifyCode": verify_code,
-                "timeoutSec": PAIR_PENDING_TTL_MS / 1000,
-            });
+            return HelloOutcome {
+                reply: json!({
+                    "t": "pair_pending",
+                    "hostId": self.host_id,
+                    "hostName": self.host_name,
+                    "fp": self.identity.fingerprint,
+                    "verifyCode": verify_code,
+                    "timeoutSec": PAIR_PENDING_TTL_MS / 1000,
+                }),
+                close_after: false,
+                displaced_sinks,
+            };
         }
 
         // 6. Record failed PIN attempt with exponential backoff lockout after 5 failures.
-        let next_count = prev_count.saturating_add(1);
-        let lock_ms = if next_count >= PIN_LOCKOUT_THRESHOLD {
-            let exp = (next_count - PIN_LOCKOUT_THRESHOLD).min(10);
-            BASE_RATE_LIMIT_MS
-                .saturating_mul(1u64 << exp)
-                .min(MAX_RATE_LIMIT_MS)
-        } else {
-            0
-        };
-        if !st.pin_failures.contains_key(&remote_ip) && st.pin_failures.len() >= MAX_PIN_FAILURES {
-            evict_oldest_pin_failure(&mut st.pin_failures);
-        }
-        st.pin_failures.insert(
-            remote_ip,
-            PinFailure {
-                count: next_count,
-                lock_until: if lock_ms > 0 {
-                    now.saturating_add(lock_ms)
-                } else {
-                    0
-                },
-                last_attempt: now,
-            },
-        );
+        let next_count = record_pin_failure(&mut st.pin_failures, remote_ip, prev_count, now);
         lock_unpoisoned(ctx_arc).authenticated = false;
         self.log(&format!(
             "[pair] Rejected PIN/token from {remote} via {} (attempt {next_count})",
             transport.as_str()
         ));
-        json!({
-            "t": "welcome",
-            "hostId": self.host_id,
-            "hostName": self.host_name,
-            "os": "windows",
-            "version": SERVER_VERSION,
-            "tailscaleIp": self.current_net_info().tailscale_ip,
-            "vigem": false,
-            "fp": self.identity.fingerprint,
-            "pinOk": false,
-        })
+        HelloOutcome {
+            reply: json!({
+                "t": "welcome",
+                "hostId": self.host_id,
+                "hostName": self.host_name,
+                "os": "windows",
+                "version": SERVER_VERSION,
+                "tailscaleIp": self.current_net_info().tailscale_ip,
+                "vigem": false,
+                "fp": self.identity.fingerprint,
+                "pinOk": false,
+            }),
+            close_after: false,
+            displaced_sinks,
+        }
     }
 
     fn release_if_no_stream_clients(&self) {
@@ -1297,16 +1610,32 @@ impl SharedServer {
                 "  Web UI    : http://{}:{}",
                 net_info.primary_ip, self.ports.web
             ));
+            if let Some(https_port) = self.ports.https {
+                lines.push(format!(
+                    "  HTTPS UI  : https://{}:{https_port}",
+                    net_info.primary_ip
+                ));
+                lines.push(format!(
+                    "  CA Setup  : http://{}:{}/cert",
+                    net_info.primary_ip, self.ports.web
+                ));
+            }
             lines.push(format!(
                 "  QR SVG    : http://{}:{}/api/qr",
                 net_info.primary_ip, self.ports.web
             ));
         } else {
             lines.push(format!("  Web UI    : http://127.0.0.1:{}", self.ports.web));
+            if let Some(https_port) = self.ports.https {
+                lines.push(format!("  HTTPS UI  : https://127.0.0.1:{https_port}"));
+            }
         }
         if let Some(ts_ip) = &net_info.tailscale_ip {
             lines.push(format!("  Tailscale : {ts_ip}"));
             lines.push(format!("  TS Web UI : http://{ts_ip}:{}", self.ports.web));
+            if let Some(https_port) = self.ports.https {
+                lines.push(format!("  TS HTTPS  : https://{ts_ip}:{https_port}"));
+            }
         }
         let pin_label = self
             .required_pin
@@ -1406,10 +1735,71 @@ impl FlipPadServer {
             .map_err(|e| ServerError(format!("HTTP local_addr failed: {e}")))?
             .port();
 
+        let (https_listener, tls_manager, https_port) = if let Some(requested_https_port) =
+            config.https_port
+        {
+            #[cfg(windows)]
+            {
+                match crate::tls::TlsManager::new(
+                    effective_data_dir.as_deref(),
+                    &host_id,
+                    &host_name,
+                    &net_info,
+                ) {
+                    Ok(mgr) => {
+                        match TcpListener::bind((config.host.as_str(), requested_https_port)).await
+                        {
+                            Ok(listener) => match listener.local_addr() {
+                                Ok(addr) => {
+                                    (Some(listener), Some(Arc::new(mgr)), Some(addr.port()))
+                                }
+                                Err(err) => {
+                                    if !config.quiet {
+                                        eprintln!(
+                                            "[tls] HTTPS local_addr failed ({err}); continuing HTTP-only"
+                                        );
+                                    }
+                                    (None, None, None)
+                                }
+                            },
+                            Err(err) => {
+                                if !config.quiet {
+                                    eprintln!(
+                                        "[tls] Could not bind HTTPS port {requested_https_port} ({err}); continuing HTTP-only"
+                                    );
+                                }
+                                (None, None, None)
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if !config.quiet {
+                            eprintln!(
+                                "[tls] TLS initialization failed ({err}); continuing HTTP-only"
+                            );
+                        }
+                        (None, None, None)
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = requested_https_port;
+                (
+                    None::<TcpListener>,
+                    None::<Arc<crate::tls::TlsManager>>,
+                    None,
+                )
+            }
+        } else {
+            (None, None, None)
+        };
+
         let ports = BoundPorts {
             udp: udp_port,
             tcp: tcp_port,
             web: web_port,
+            https: https_port,
         };
 
         let shared = Arc::new(SharedServer {
@@ -1426,6 +1816,7 @@ impl FlipPadServer {
             net_info_cache: Mutex::new((Instant::now(), net_info)),
             network_profile: Mutex::new(None),
             lan_firewall_warning: AtomicBool::new(false),
+            tls: tls_manager,
             started_at: Instant::now(),
             input: Arc::clone(&input),
             state: Mutex::new(ServerState {
@@ -1434,6 +1825,7 @@ impl FlipPadServer {
                 last_client: None,
                 udp_sessions: HashMap::new(),
                 pending_pairs: HashMap::new(),
+                pair_tickets: HashMap::new(),
                 next_pending_seq: 1,
                 pin_failures: HashMap::new(),
                 tcp_clients: HashMap::new(),
@@ -1470,6 +1862,12 @@ impl FlipPadServer {
             Arc::clone(&shared),
             http_listener,
         )));
+        if let Some(listener) = https_listener {
+            tasks.push(tokio::spawn(run_https_accept_loop(
+                Arc::clone(&shared),
+                listener,
+            )));
+        }
         if !config.dry_run {
             tasks.push(tokio::spawn(run_adb_reverse_watcher(Arc::clone(&shared))));
             if !static_net_info {
@@ -1526,6 +1924,10 @@ impl FlipPadServer {
 
     pub fn pending_pairs(&self) -> Vec<PendingPairInfo> {
         self.shared.list_pending_pairs()
+    }
+
+    pub fn is_device_trusted(&self, device_id: &str) -> bool {
+        self.shared.is_device_trusted(device_id)
     }
 
     pub async fn approve_pair(&self, device_id: &str) -> bool {
@@ -1598,6 +2000,7 @@ where
 {
     let mut opts = ServerConfig {
         pair_mode: String::from("approval"),
+        https_port: Some(DEFAULT_HTTPS_PORT),
         ..ServerConfig::default()
     };
     let mut iter = args.into_iter().map(Into::into);
@@ -1613,6 +2016,11 @@ where
             "--port" => opts.port = parse_port(&next_val("--port")?, "--port")?,
             "--tcp-port" => opts.tcp_port = parse_port(&next_val("--tcp-port")?, "--tcp-port")?,
             "--web-port" => opts.web_port = parse_port(&next_val("--web-port")?, "--web-port")?,
+            "--https-port" => {
+                let p = parse_port(&next_val("--https-port")?, "--https-port")?;
+                opts.https_port = if p == 0 { None } else { Some(p) };
+            }
+            "--no-https" => opts.https_port = None,
             "--pin" => {
                 opts.pin = Some(next_val("--pin")?);
                 opts.no_pin = false;
@@ -1646,6 +2054,8 @@ pub fn print_help() {
            --port <num>        UDP port (default: {DEFAULT_PORT})\n\
            --tcp-port <num>    TCP USB-ADB port (default: {DEFAULT_PORT})\n\
            --web-port <num>    HTTP/WebSocket port (default: {DEFAULT_WEB_PORT})\n\
+           --https-port <num>  HTTPS/WSS port (default: {DEFAULT_HTTPS_PORT}; 0 disables)\n\
+           --no-https          Disable local HTTPS/WSS server\n\
            --pin <auto|PIN>    Pairing PIN for Wi-Fi/WS (default: auto)\n\
            --no-pin            Disable PIN requirement for Wi-Fi/WS\n\
            --pair-mode <m>     approval | pin | open (default: approval)\n\
@@ -1747,10 +2157,100 @@ fn extract_hid_key(val: &Value) -> Option<u8> {
     }
 }
 
-fn prune_pending_pairs(st: &mut ServerState) {
+fn prune_pending_pairs(st: &mut ServerState) -> Vec<ReplySink> {
     let now = now_ms();
-    st.pending_pairs
-        .retain(|_, entry| entry.info.expires_at > now);
+    let expired_keys: Vec<String> = st
+        .pending_pairs
+        .iter()
+        .filter(|(_, entry)| entry.info.expires_at <= now)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut expired_sinks = Vec::with_capacity(expired_keys.len());
+    for key in expired_keys {
+        if let Some(entry) = st.pending_pairs.remove(&key) {
+            lock_unpoisoned(&entry.ctx).authenticated = false;
+            expired_sinks.push(entry.sink);
+        }
+    }
+    expired_sinks
+}
+
+fn prune_pair_tickets(tickets: &mut HashMap<String, PairTicketEntry>, now: u64) {
+    tickets.retain(|_, entry| entry.expires_at > now);
+}
+
+fn take_displaced_pending(
+    st: &mut ServerState,
+    device_id: &str,
+    current_session_key: SessionKey,
+) -> Option<ReplySink> {
+    let entry = st.pending_pairs.remove(device_id)?;
+    if entry.session_key != current_session_key {
+        Some(entry.sink)
+    } else {
+        None
+    }
+}
+
+fn record_pin_failure(
+    failures: &mut HashMap<String, PinFailure>,
+    remote_ip: String,
+    prev_count: u32,
+    now: u64,
+) -> u32 {
+    let next_count = prev_count.saturating_add(1);
+    let lock_ms = if next_count >= PIN_LOCKOUT_THRESHOLD {
+        let exp = (next_count - PIN_LOCKOUT_THRESHOLD).min(10);
+        BASE_RATE_LIMIT_MS
+            .saturating_mul(1u64 << exp)
+            .min(MAX_RATE_LIMIT_MS)
+    } else {
+        0
+    };
+    if !failures.contains_key(&remote_ip) && failures.len() >= MAX_PIN_FAILURES {
+        evict_oldest_pin_failure(failures);
+    }
+    failures.insert(
+        remote_ip,
+        PinFailure {
+            count: next_count,
+            lock_until: if lock_ms > 0 {
+                now.saturating_add(lock_ms)
+            } else {
+                0
+            },
+            last_attempt: now,
+        },
+    );
+    next_count
+}
+
+async fn notify_rejected_sinks(sinks: Vec<ReplySink>, reason: &'static str) {
+    for sink in sinks {
+        sink.send_json(json!({ "t": "pair_rejected", "reason": reason }))
+            .await;
+    }
+}
+
+fn notify_expired_sinks_best_effort(sinks: Vec<ReplySink>, reason: &'static str) {
+    if sinks.is_empty() {
+        return;
+    }
+    let msg = json!({ "t": "pair_rejected", "reason": reason });
+    let mut udp_sinks = Vec::new();
+    for sink in sinks {
+        match sink {
+            ReplySink::Channel { tx } => {
+                let _ = tx.try_send(OutboundMsg::Json(msg.clone()));
+            }
+            udp @ ReplySink::Udp { .. } => udp_sinks.push(udp),
+        }
+    }
+    if !udp_sinks.is_empty()
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        handle.spawn(notify_rejected_sinks(udp_sinks, reason));
+    }
 }
 
 fn prune_pin_failures(failures: &mut HashMap<String, PinFailure>, now: u64) {
@@ -1935,6 +2435,15 @@ async fn run_udp_watchdog(shared: Arc<SharedServer>) {
             biased;
             _ = wait_flag_notify(&shared.closed, &shared.close_notify) => break,
             _ = ticker.tick() => {
+                let expired_sinks = {
+                    let mut st = lock_unpoisoned(&shared.state);
+                    let now = now_ms();
+                    prune_pair_tickets(&mut st.pair_tickets, now);
+                    prune_pending_pairs(&mut st)
+                };
+                if !expired_sinks.is_empty() {
+                    notify_rejected_sinks(expired_sinks, "timeout").await;
+                }
                 if !shared.input.has_held_inputs() {
                     continue;
                 }
@@ -2148,7 +2657,21 @@ async fn run_network_profile_watcher(shared: Arc<SharedServer>) {
             biased;
             _ = wait_flag_notify(&shared.closed, &shared.close_notify) => break,
             _ = ticker.tick() => {
-                let primary_ip = shared.current_net_info().primary_ip;
+                let net_info = shared.current_net_info();
+                if let Some(tls) = shared.tls.clone() {
+                    let net_clone = net_info.clone();
+                    let refresh_res = tokio::task::spawn_blocking(move || {
+                        tls.refresh_if_needed(&net_clone)
+                    })
+                    .await;
+                    match refresh_res {
+                        Ok(Ok(true)) => shared.log("[tls] Refreshed leaf certificate SANs"),
+                        Ok(Ok(false)) => {}
+                        Ok(Err(err)) => shared.log(&format!("[tls] Leaf cert refresh failed: {err}")),
+                        Err(_) => {}
+                    }
+                }
+                let primary_ip = net_info.primary_ip;
                 let profile = tokio::task::spawn_blocking(move || {
                     query_windows_network_profile(&primary_ip)
                 })
@@ -2358,9 +2881,52 @@ async fn run_http_accept_loop(shared: Arc<SharedServer>, listener: TcpListener) 
             drop(stream);
             continue;
         };
+        let _ = stream.set_nodelay(true);
         let shared_c = Arc::clone(&shared);
         tokio::spawn(async move {
             handle_http_connection(shared_c, stream, peer, permit).await;
+        });
+    }
+}
+
+async fn run_https_accept_loop(shared: Arc<SharedServer>, listener: TcpListener) {
+    let sem = Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS));
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            _ = wait_flag_notify(&shared.closed, &shared.close_notify) => break,
+            res = listener.accept() => res,
+        };
+        let (stream, peer) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                if !shared.closed.load(Ordering::Acquire) {
+                    shared.log(&format!("[https] Accept error: {err}"));
+                }
+                continue;
+            }
+        };
+        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let Some(acceptor) = shared.tls.as_ref().and_then(|t| t.acceptor()) else {
+            drop(stream);
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let shared_c = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let tls_stream =
+                match tokio::time::timeout(HTTP_IO_TIMEOUT, acceptor.accept(stream)).await {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(err)) => {
+                        shared_c.log(&format!("[https] TLS handshake failed ({peer}): {err}"));
+                        return;
+                    }
+                    Err(_) => return,
+                };
+            handle_http_connection(shared_c, tls_stream, peer, permit).await;
         });
     }
 }
@@ -2391,14 +2957,20 @@ fn is_single_value_header(key: &str) -> bool {
     )
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, HttpReadError> {
+async fn read_http_request<S>(stream: &mut S) -> Result<ParsedHttpRequest, HttpReadError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     read_http_request_with_timeout(stream, HTTP_REQUEST_TIMEOUT).await
 }
 
-async fn read_http_request_with_timeout(
-    stream: &mut TcpStream,
+async fn read_http_request_with_timeout<S>(
+    stream: &mut S,
     overall_timeout: Duration,
-) -> Result<ParsedHttpRequest, HttpReadError> {
+) -> Result<ParsedHttpRequest, HttpReadError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     tokio::time::timeout(overall_timeout, async {
         let mut buf = Vec::with_capacity(2048);
         let mut tmp = [0u8; 2048];
@@ -2463,20 +3035,26 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-async fn read_http_body(
-    stream: &mut TcpStream,
+async fn read_http_body<S>(
+    stream: &mut S,
     headers: &HashMap<String, String>,
     trailing: Vec<u8>,
-) -> Result<Vec<u8>, ()> {
+) -> Result<Vec<u8>, ()>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     read_http_body_with_timeout(stream, headers, trailing, HTTP_REQUEST_TIMEOUT).await
 }
 
-async fn read_http_body_with_timeout(
-    stream: &mut TcpStream,
+async fn read_http_body_with_timeout<S>(
+    stream: &mut S,
     headers: &HashMap<String, String>,
     trailing: Vec<u8>,
     overall_timeout: Duration,
-) -> Result<Vec<u8>, ()> {
+) -> Result<Vec<u8>, ()>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     tokio::time::timeout(overall_timeout, async {
         let is_chunked = headers
             .get("transfer-encoding")
@@ -2514,7 +3092,10 @@ async fn read_http_body_with_timeout(
     .map_err(|_| ())?
 }
 
-async fn read_chunked_body(stream: &mut TcpStream, mut buf: Vec<u8>) -> Result<Vec<u8>, ()> {
+async fn read_chunked_body<S>(stream: &mut S, mut buf: Vec<u8>) -> Result<Vec<u8>, ()>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     let mut out = Vec::new();
     let mut tmp = [0u8; 2048];
     loop {
@@ -2563,19 +3144,57 @@ async fn read_chunked_body(stream: &mut TcpStream, mut buf: Vec<u8>) -> Result<V
     }
 }
 
-async fn write_http_response(
-    stream: &mut TcpStream,
+async fn write_http_response<S>(
+    stream: &mut S,
     status_code: u16,
     reason: &str,
     content_type: &str,
     cache_control: &str,
     body: &[u8],
     head_only: bool,
-) {
+) where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    write_http_response_with_headers(
+        stream,
+        status_code,
+        reason,
+        content_type,
+        cache_control,
+        &[],
+        body,
+        head_only,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_http_response_with_headers<S>(
+    stream: &mut S,
+    status_code: u16,
+    reason: &str,
+    content_type: &str,
+    cache_control: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    head_only: bool,
+) where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let mut extras = String::new();
+    for (k, v) in extra_headers {
+        extras.push_str(k);
+        extras.push_str(": ");
+        extras.push_str(v);
+        extras.push_str("\r\n");
+    }
+    // Intentionally omit Strict-Transport-Security (HSTS): HSTS ignores port numbers
+    // and would permanently break HTTP :37285 on the same LAN IP.
     let header = format!(
         "HTTP/1.1 {status_code} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Cache-Control: {cache_control}\r\n\
+         {extras}\
          X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
          Referrer-Policy: no-referrer\r\n\
@@ -2591,13 +3210,15 @@ async fn write_http_response(
     let _ = stream.shutdown().await;
 }
 
-async fn write_json_response(
-    stream: &mut TcpStream,
+async fn write_json_response<S>(
+    stream: &mut S,
     status_code: u16,
     reason: &str,
     body: &str,
     head_only: bool,
-) {
+) where
+    S: tokio::io::AsyncWrite + Unpin,
+{
     write_http_response(
         stream,
         status_code,
@@ -2610,12 +3231,14 @@ async fn write_json_response(
     .await;
 }
 
-async fn handle_http_connection(
+async fn handle_http_connection<S>(
     shared: Arc<SharedServer>,
-    mut stream: TcpStream,
+    mut stream: S,
     peer: SocketAddr,
     permit: tokio::sync::OwnedSemaphorePermit,
-) {
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let req = match read_http_request(&mut stream).await {
         Ok(r) => r,
         Err(HttpReadError::HeaderTooLarge) => {
@@ -2705,6 +3328,61 @@ async fn handle_http_connection(
     }
 
     match (pathname.as_str(), req.method.as_str()) {
+        ("/cert", "GET") | ("/cert", "HEAD") => {
+            let html = render_cert_setup_page(shared.as_ref(), &net_info);
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                "no-store",
+                html.as_bytes(),
+                head_only,
+            )
+            .await;
+        }
+        ("/flippad-ca.crt", "GET") | ("/flippad-ca.crt", "HEAD") => {
+            let der_opt = {
+                #[cfg(windows)]
+                {
+                    shared.tls.as_ref().map(|tls| tls.ca_cert_der().to_vec())
+                }
+                #[cfg(not(windows))]
+                {
+                    None::<Vec<u8>>
+                }
+            };
+            match der_opt {
+                Some(der) => {
+                    write_http_response_with_headers(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/x-x509-ca-cert",
+                        "no-store",
+                        &[(
+                            "Content-Disposition",
+                            "attachment; filename=\"FlipPad-CA.crt\"",
+                        )],
+                        &der,
+                        head_only,
+                    )
+                    .await;
+                }
+                None => {
+                    write_http_response(
+                        &mut stream,
+                        404,
+                        "Not Found",
+                        "text/plain; charset=utf-8",
+                        "no-store",
+                        b"HTTPS CA is not enabled on this server",
+                        head_only,
+                    )
+                    .await;
+                }
+            }
+        }
         // Public LAN info endpoint: never exposes PIN or connectUri.
         ("/api/info", _) => {
             let body = shared.info_payload().to_string();
@@ -2717,12 +3395,31 @@ async fn handle_http_connection(
             let mode = extract_query_param(&req.target, "mode").unwrap_or_default();
             let qr_payload = match mode.as_str() {
                 "web" => {
+                    let tls_param = extract_query_param(&req.target, "tls");
+                    let has_lan = !net_info.primary_ip.is_empty();
+                    let host = if has_lan {
+                        net_info.primary_ip.as_str()
+                    } else {
+                        "127.0.0.1"
+                    };
+                    let use_https = match tls_param.as_deref() {
+                        Some("0") | Some("false") => false,
+                        Some("1") | Some("true") => shared.ports.https.is_some(),
+                        _ => shared.ports.https.is_some() && has_lan,
+                    };
+                    if let (true, Some(https_port)) = (use_https, shared.ports.https) {
+                        format!("https://{host}:{https_port}/")
+                    } else {
+                        format!("http://{host}:{}/", shared.ports.web)
+                    }
+                }
+                "cert" => {
                     let host = if net_info.primary_ip.is_empty() {
                         "127.0.0.1"
                     } else {
                         net_info.primary_ip.as_str()
                     };
-                    format!("http://{host}:{}/", shared.ports.web)
+                    format!("http://{host}:{}/cert", shared.ports.web)
                 }
                 "download" => format!("{REPO_URL}/releases/latest"),
                 _ => shared.connect_uri(),
@@ -2864,6 +3561,29 @@ async fn handle_http_connection(
             let resp = json!({ "ok": ok, "pending": pending }).to_string();
             write_json_response(&mut stream, 200, "OK", &resp, false).await;
         }
+        ("/api/pair/ticket", "POST") => {
+            if !guard_local_admin(&mut stream, &req.headers, &remote_ip, true, &net_info).await {
+                return;
+            }
+            let Some(body) = parse_json_request_body(&mut stream, &req.headers, req.trailing).await
+            else {
+                return;
+            };
+            let device_id = body
+                .get("deviceId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let name = body.get("name").and_then(Value::as_str).map(str::to_string);
+            let (ticket, expires_in_sec) = shared.mint_pair_ticket(device_id, name);
+            let resp = json!({
+                "ok": true,
+                "ticket": ticket,
+                "expiresInSec": expires_in_sec,
+                "httpsPort": shared.ports.https,
+            })
+            .to_string();
+            write_json_response(&mut stream, 200, "OK", &resp, false).await;
+        }
         ("/api/telemetry", _) => {
             if !guard_local_admin(&mut stream, &req.headers, &remote_ip, false, &net_info).await {
                 return;
@@ -2959,12 +3679,20 @@ async fn handle_http_connection(
             };
             match asset {
                 Some((bytes, content_type)) => {
+                    let cache_control = if matches!(
+                        pathname.as_str(),
+                        "/" | "/index.html" | "/desktop" | "/desktop.html" | "/sw.js" | "/cert"
+                    ) {
+                        "no-store"
+                    } else {
+                        "no-cache"
+                    };
                     write_http_response(
                         &mut stream,
                         200,
                         "OK",
                         content_type,
-                        "no-cache",
+                        cache_control,
                         bytes,
                         head_only,
                     )
@@ -2987,11 +3715,14 @@ async fn handle_http_connection(
     }
 }
 
-async fn parse_json_request_body(
-    stream: &mut TcpStream,
+async fn parse_json_request_body<S>(
+    stream: &mut S,
     headers: &HashMap<String, String>,
     trailing: Vec<u8>,
-) -> Option<Value> {
+) -> Option<Value>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let raw = match read_http_body(stream, headers, trailing).await {
         Ok(b) => b,
         Err(()) => {
@@ -3018,13 +3749,16 @@ async fn parse_json_request_body(
     }
 }
 
-async fn guard_local_admin(
-    stream: &mut TcpStream,
+async fn guard_local_admin<S>(
+    stream: &mut S,
     headers: &HashMap<String, String>,
     remote_ip: &str,
     require_json_post: bool,
     net_info: &NetworkInfo,
-) -> bool {
+) -> bool
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
     if !is_loopback_address(remote_ip) {
         write_json_response(
             stream,
@@ -3210,17 +3944,160 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_cert_setup_page(shared: &SharedServer, net_info: &NetworkInfo) -> String {
+    let host_name = html_escape(&shared.host_name);
+    let host = if net_info.primary_ip.is_empty() {
+        "127.0.0.1"
+    } else {
+        net_info.primary_ip.as_str()
+    };
+    let https_port = shared.ports.https;
+    let ca_fp = shared.ca_fingerprint();
+    let https_enabled = https_port.is_some() && ca_fp.is_some();
+    let https_url = https_port
+        .map(|p| format!("https://{host}:{p}/"))
+        .unwrap_or_else(|| format!("http://{host}:{}/", shared.ports.web));
+    let http_url = format!("http://{host}:{}/", shared.ports.web);
+    let fp_block = if let Some(fp) = ca_fp {
+        let escaped_fp = html_escape(&fp);
+        format!(
+            r#"<div class="fp-box">
+  <div class="fp-label">CA SHA-256 FINGERPRINT (VERIFY ON PHONE)</div>
+  <code class="fp-val">{escaped_fp}</code>
+</div>"#
+        )
+    } else {
+        String::from(
+            r#"<div class="fp-box warn">
+  <div class="fp-label">LOCAL HTTPS IS DISABLED</div>
+  <div class="fp-note">Start FlipPad Companion without <code>--no-https</code> to generate the local CA certificate and enable mobile motion sensors.</div>
+</div>"#,
+        )
+    };
+    let dl_button = if https_enabled {
+        r#"<a class="btn primary" href="/flippad-ca.crt" download="FlipPad-CA.crt">Download FlipPad CA (.crt)</a>"#.to_string()
+    } else {
+        String::from(r#"<span class="btn disabled">CA Certificate Unavailable</span>"#)
+    };
+    let open_label = if https_enabled {
+        "Open HTTPS Controller"
+    } else {
+        "Open HTTP Controller"
+    };
+    let chrome_origin = html_escape(http_url.trim_end_matches('/'));
+
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FlipPad Local HTTPS Setup</title>
+<style>
+:root{{--bg:#0b0b0d;--panel:#141418;--line:#26262f;--fg:#f2f2f5;--muted:#a2a2b0;--amber:#ff8c00;--amber2:#ffb347;--ok:#38e57d}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:20px 16px 40px}}
+.wrap{{max-width:620px;margin:0 auto}}
+.brand{{display:flex;align-items:center;gap:12px;margin-bottom:18px}}
+.badge{{width:40px;height:40px;border-radius:10px;background:#141418;border:1.5px solid var(--amber);display:grid;place-items:center;font-weight:800;color:var(--amber);letter-spacing:.5px}}
+h1{{margin:0;font-size:20px;line-height:1.2}}
+.sub{{margin:2px 0 0;font-size:13px;color:var(--muted)}}
+.card{{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}}
+.card h2{{margin:0 0 10px;font-size:15px;color:var(--amber2);letter-spacing:.3px}}
+.fp-box{{background:#0e0e12;border:1px solid #3a2a14;border-radius:10px;padding:12px;margin:12px 0}}
+.fp-box.warn{{border-color:#5f3b16}}
+.fp-label{{font-size:11px;font-weight:700;letter-spacing:.7px;color:var(--amber2);margin-bottom:6px}}
+.fp-val{{display:block;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;word-break:break-all;color:#fff}}
+.fp-note{{font-size:13px;color:var(--muted)}}
+.actions{{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}}
+.btn{{display:inline-flex;align-items:center;justify-content:center;padding:11px 16px;border-radius:9px;text-decoration:none;font-weight:700;font-size:14px;border:1px solid var(--line);color:var(--fg);background:#1b1b22}}
+.btn.primary{{background:var(--amber);border-color:var(--amber);color:#0b0b0d}}
+.btn.disabled{{opacity:.5;cursor:not-allowed}}
+ol{{margin:0;padding-left:20px}}
+li{{margin:6px 0;color:#e3e3ea;font-size:14px}}
+code{{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#0e0e12;border:1px solid var(--line);border-radius:5px;padding:1px 5px;font-size:12.5px;color:var(--amber2);word-break:break-all}}
+.note{{font-size:13px;color:var(--muted);margin:10px 0 0}}
+.back{{margin-top:10px;font-size:13px;color:var(--muted)}}
+.back a{{color:var(--amber2)}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand">
+    <div class="badge">FP</div>
+    <div>
+      <h1>FlipPad Local HTTPS Setup</h1>
+      <p class="sub">Host: {host_name} &middot; Needed for Gyro Air-Mouse, Tilt Steering, Wake Lock &amp; PWA install</p>
+    </div>
+  </div>
+  <div class="card">
+    <p style="margin:0;font-size:14px;color:#e3e3ea">Mobile browsers block motion sensors on plain HTTP LAN addresses. Installing this PC's local FlipPad certificate unlocks HTTPS + WSS for this PC only.</p>
+    {fp_block}
+    <div class="actions">
+      {dl_button}
+      <a class="btn" href="{https_url}">{open_label}</a>
+    </div>
+    <p class="note">Restricted to local/private networks only (<code>localhost</code>, <code>.local</code>, RFC1918 LAN, and Tailscale). Private CA key stays only on your PC.</p>
+  </div>
+  <div class="card">
+    <h2>Android (Chrome)</h2>
+    <ol>
+      <li>Tap <strong>Download FlipPad CA (.crt)</strong> above.</li>
+      <li>Open <strong>Settings &rarr; Security &amp; privacy &rarr; Encryption &amp; credentials &rarr; Install a certificate &rarr; CA certificate</strong>.</li>
+      <li>Tap <strong>Install anyway</strong>, choose <code>FlipPad-CA.crt</code>, and confirm.</li>
+      <li>Tap <strong>Open HTTPS Controller</strong> above. (Android may show a standard &ldquo;Network may be monitored&rdquo; notice for any user CA.)</li>
+    </ol>
+  </div>
+  <div class="card">
+    <h2>iPhone / iPad (Safari)</h2>
+    <ol>
+      <li>Tap <strong>Download FlipPad CA (.crt)</strong> and tap <strong>Allow</strong> to download the profile.</li>
+      <li>Open <strong>Settings &rarr; General &rarr; VPN &amp; Device Management</strong> and install the FlipPad Local CA profile.</li>
+      <li>Open <strong>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</strong> and enable <strong>Full Trust</strong> for FlipPad Local CA.</li>
+      <li>Open <strong>Settings &rarr; Safari &rarr; Motion &amp; Orientation Access</strong> and ensure it is enabled.</li>
+      <li>Tap <strong>Open HTTPS Controller</strong> above.</li>
+    </ol>
+  </div>
+  <div class="card">
+    <h2>Optional Fallback (Android Chrome without CA)</h2>
+    <p style="margin:0;font-size:14px;color:#e3e3ea">If you prefer not to install a certificate on Android Chrome, open <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>, add <code>{chrome_origin}</code>, set it to <strong>Enabled</strong>, and relaunch Chrome.</p>
+    <p class="back">Or return to <a href="{http_url}">HTTP Controller ({chrome_origin})</a> (touchpad, keyboard &amp; gamepad buttons work without HTTPS).</p>
+  </div>
+</div>
+</body>
+</html>
+"#
+    )
+}
+
 fn is_path_traversal(pathname: &str) -> bool {
     pathname.contains('\\') || pathname.split('/').any(|seg| seg == "..")
 }
 
-async fn handle_ws_connection(
+async fn handle_ws_connection<S>(
     shared: Arc<SharedServer>,
-    mut stream: TcpStream,
+    mut stream: S,
     peer: SocketAddr,
     ws_key: &str,
     head: Vec<u8>,
-) {
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let client_id = shared.next_client_id.fetch_add(1, Ordering::Relaxed);
     let ip = peer.ip().to_string();
     let ctx_arc = Arc::new(Mutex::new(ClientCtx {
@@ -3284,7 +4161,6 @@ async fn handle_ws_connection(
         shared.release_if_no_stream_clients();
         return;
     }
-    let _ = stream.set_nodelay(true);
 
     let mut decoder = WsDecoder::new(MAX_FRAME_SIZE);
     let mut should_close = false;
@@ -3319,7 +4195,16 @@ async fn handle_ws_connection(
                                 break;
                             }
                         }
-                        Some(OutboundMsg::Close) | None => break,
+                        Some(OutboundMsg::Close) => {
+                            let close_frame = encode_ws_frame(&[], 0x8);
+                            let _ = tokio::time::timeout(
+                                STREAM_WRITE_TIMEOUT,
+                                stream.write_all(&close_frame),
+                            )
+                            .await;
+                            break;
+                        }
+                        None => break,
                     }
                 }
                 read_res = stream.read(&mut read_buf) => {
@@ -3352,16 +4237,19 @@ async fn handle_ws_connection(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn process_ws_chunk(
+async fn process_ws_chunk<S>(
     shared: &Arc<SharedServer>,
     decoder: &mut WsDecoder,
     chunk: &[u8],
-    stream: &mut TcpStream,
+    stream: &mut S,
     ctx_arc: &Arc<Mutex<ClientCtx>>,
     client_id: u64,
     sink: &ReplySink,
     peer: &SocketAddr,
-) -> bool {
+) -> bool
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
     let frames = match decoder.push(chunk) {
         Ok(f) => f,
         Err(err) => {
@@ -3569,50 +4457,62 @@ mod tests {
 
         // Legitimate peer queues first.
         let legit_ctx = make_ctx("192.168.1.50", 40000);
-        let legit_reply = srv.shared.handle_hello(
-            &json!({ "t": "hello", "name": "LegitPhone", "deviceId": "legit-peer" }),
-            &legit_ctx,
-            SessionKey::Udp("192.168.1.50:40000".parse()?),
-            &sink,
-        );
+        let legit_reply = srv
+            .shared
+            .handle_hello(
+                &json!({ "t": "hello", "name": "LegitPhone", "deviceId": "legit-peer" }),
+                &legit_ctx,
+                SessionKey::Udp("192.168.1.50:40000".parse()?),
+                &sink,
+            )
+            .reply;
         assert_eq!(legit_reply["t"], "pair_pending");
 
         // Attacker IPs fill the remaining MAX_PENDING_PAIRS - 1 slots.
         for i in 1..MAX_PENDING_PAIRS {
             let ip = format!("10.0.0.{i}");
             let ctx = make_ctx(&ip, 41000);
-            let resp = srv.shared.handle_hello(
-                &json!({
-                    "t": "hello",
-                    "name": format!("Flood{i}"),
-                    "deviceId": format!("flood-{i}"),
-                }),
-                &ctx,
-                SessionKey::Udp(format!("{ip}:41000").parse()?),
-                &sink,
-            );
+            let resp = srv
+                .shared
+                .handle_hello(
+                    &json!({
+                        "t": "hello",
+                        "name": format!("Flood{i}"),
+                        "deviceId": format!("flood-{i}"),
+                    }),
+                    &ctx,
+                    SessionKey::Udp(format!("{ip}:41000").parse()?),
+                    &sink,
+                )
+                .reply;
             assert_eq!(resp["t"], "pair_pending");
         }
 
         // Next request from a fresh IP MUST be refused, leaving legit-peer untouched.
         let extra_ctx = make_ctx("10.0.1.1", 42000);
-        let overflow_resp = srv.shared.handle_hello(
-            &json!({ "t": "hello", "name": "Extra", "deviceId": "flood-extra" }),
-            &extra_ctx,
-            SessionKey::Udp("10.0.1.1:42000".parse()?),
-            &sink,
-        );
+        let overflow_resp = srv
+            .shared
+            .handle_hello(
+                &json!({ "t": "hello", "name": "Extra", "deviceId": "flood-extra" }),
+                &extra_ctx,
+                SessionKey::Udp("10.0.1.1:42000".parse()?),
+                &sink,
+            )
+            .reply;
         assert_eq!(overflow_resp["t"], "error");
         assert_eq!(overflow_resp["code"], "RATE_LIMITED");
 
         // Cross-IP spoof using legit-peer's deviceId MUST NOT overwrite it.
         let spoof_ctx = make_ctx("10.0.1.2", 42001);
-        let spoof_resp = srv.shared.handle_hello(
-            &json!({ "t": "hello", "name": "Spoofer", "deviceId": "legit-peer" }),
-            &spoof_ctx,
-            SessionKey::Udp("10.0.1.2:42001".parse()?),
-            &sink,
-        );
+        let spoof_resp = srv
+            .shared
+            .handle_hello(
+                &json!({ "t": "hello", "name": "Spoofer", "deviceId": "legit-peer" }),
+                &spoof_ctx,
+                SessionKey::Udp("10.0.1.2:42001".parse()?),
+                &sink,
+            )
+            .reply;
         assert_eq!(spoof_resp["t"], "error");
         assert_eq!(spoof_resp["code"], "RATE_LIMITED");
 

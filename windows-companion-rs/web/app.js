@@ -3,6 +3,9 @@
 
   const STORAGE = {
     pin: 'flippad_web_pin',
+    deviceId: 'flippad_web_device_id',
+    authToken: 'flippad_web_auth_token',
+    authHostId: 'flippad_web_auth_host_id',
     layout: 'flippad_web_layout_v2',
     customLayouts: 'flippad_web_custom_layouts_v2',
     glyph: 'flippad_web_glyph',
@@ -10,6 +13,89 @@
     quickChips: 'flippad_web_quick_chips_v2',
     settings: 'flippad_web_settings_v2',
   };
+
+  function getOrCreateDeviceId() {
+    try {
+      const existing = localStorage.getItem(STORAGE.deviceId);
+      if (existing && /^[a-z0-9_-]{8,64}$/i.test(existing)) return existing;
+    } catch {}
+    let hex = '';
+    if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(8);
+      window.crypto.getRandomValues(bytes);
+      hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    } else {
+      hex = `${Date.now().toString(16)}${Math.floor(Math.random() * 1e9).toString(16)}`;
+    }
+    const id = `web-${hex}`;
+    try { localStorage.setItem(STORAGE.deviceId, id); } catch {}
+    return id;
+  }
+
+  let memoryAuthToken = '';
+  let memoryAuthHostId = '';
+
+  function getSavedAuthToken() {
+    let tok = memoryAuthToken;
+    let host = memoryAuthHostId;
+    try {
+      const storedTok = localStorage.getItem(STORAGE.authToken) || '';
+      const storedHost = localStorage.getItem(STORAGE.authHostId) || '';
+      if (storedTok) {
+        tok = storedTok;
+        host = storedHost;
+      }
+    } catch {}
+    if (!tok) return '';
+    if (activeHostInfo && activeHostInfo.hostId && host && host !== activeHostInfo.hostId) {
+      clearAuthToken();
+      return '';
+    }
+    return tok;
+  }
+
+  function saveAuthToken(hostId, token) {
+    if (!token) return;
+    memoryAuthToken = token;
+    const cleanHost = typeof hostId === 'string' ? hostId.trim() : '';
+    memoryAuthHostId = cleanHost;
+    try {
+      localStorage.setItem(STORAGE.authToken, token);
+      if (cleanHost) localStorage.setItem(STORAGE.authHostId, cleanHost);
+      else localStorage.removeItem(STORAGE.authHostId);
+    } catch {}
+  }
+
+  function clearAuthToken() {
+    memoryAuthToken = '';
+    memoryAuthHostId = '';
+    try {
+      localStorage.removeItem(STORAGE.authToken);
+      localStorage.removeItem(STORAGE.authHostId);
+    } catch {}
+  }
+
+  function clearSavedPin() {
+    try { sessionStorage.removeItem(STORAGE.pin); } catch {}
+  }
+
+  // Extract one-time HTTPS pairing handoff ticket from URL fragment immediately
+  // and remove it from the address bar before any requests or connect().
+  let pendingPairTicket = '';
+  function consumeHashPairTicket() {
+    try {
+      const rawHash = location.hash || '';
+      if (!rawHash || !rawHash.includes('pair=')) return;
+      const m = /(?:^#|&)pair=([^&]+)/.exec(rawHash);
+      if (m && m[1]) {
+        pendingPairTicket = decodeURIComponent(m[1]).trim();
+      }
+      history.replaceState(null, '', location.pathname + location.search);
+    } catch {}
+  }
+  consumeHashPairTicket();
+
+  const webDeviceId = getOrCreateDeviceId();
 
   const $ = (id) => document.getElementById(id);
 
@@ -49,6 +135,16 @@
   function persistSettings() { saveJson(localStorage, STORAGE.settings, settings); }
 
   let audioCtx = null;
+  function unlockAudio() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!audioCtx) audioCtx = new AC();
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    } catch {}
+  }
+  document.addEventListener('pointerdown', unlockAudio, { once: true, passive: true });
+
   function playKeySound(profile) {
     const mode = profile || settings.sound;
     if (!mode || mode === 'off') return;
@@ -85,14 +181,56 @@
     if (withSound) playKeySound();
   }
 
+  async function copyToClipboard(text) {
+    const val = String(text ?? '');
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(val);
+        return true;
+      } catch {}
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = val;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, val.length);
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
   let toastTimer = null;
-  function showToast(msg) {
+  function showToast(msg, durationMs) {
     const t = $('toast');
     if (!t) return;
     t.textContent = msg;
     t.classList.remove('hidden');
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => t.classList.add('hidden'), 2200);
+    toastTimer = setTimeout(() => t.classList.add('hidden'), durationMs || 2400);
+  }
+
+  // ===== Wake Lock (Secure Context only) =====
+  let wakeLockSentinel = null;
+  async function acquireWakeLock() {
+    if (!window.isSecureContext || !('wakeLock' in navigator) || document.hidden) return;
+    if (wakeLockSentinel && !wakeLockSentinel.released) return;
+    try {
+      wakeLockSentinel = await navigator.wakeLock.request('screen');
+      wakeLockSentinel.addEventListener('release', () => { wakeLockSentinel = null; });
+    } catch {}
+  }
+  function releaseWakeLock() {
+    if (wakeLockSentinel) {
+      try { wakeLockSentinel.release().catch(() => {}); } catch {}
+      wakeLockSentinel = null;
+    }
   }
 
   // ===== Diagnostics Log =====
@@ -114,10 +252,19 @@
   // ===== Connection & State =====
   let ws = null;
   let reconnectTimer = null;
+  let reconnectAttempts = 0;
   let pingTimer = null;
+  let lastPongAt = 0;
   let pendingCountdownTimer = null;
   let pendingExpiresAt = 0;
+  let isPairPending = false;
   let authenticated = false;
+  let suppressReconnect = false;
+  let lastHelloSentAuthToken = false;
+  let lastHelloUsedPin = false;
+  let lastHelloUsedTicket = false;
+  let handoffTimer = null;
+  let httpsBannerDismissed = false;
   let eventCount = 0;
   let activeHostInfo = null;
   let activeForegroundApp = '';
@@ -128,7 +275,10 @@
   let gpSeq = 0;
   let gpState = { lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, dx: 0, dy: 0, btn: 0 };
   let gpTimer = null;
+  let pinchRestoreTimer = null;
+  let dpadBtnX = 0, dpadBtnY = 0, padDpadX = 0, padDpadY = 0;
   const activePaddleKeys = new Map();
+  const activePaddleMouse = new Map();
   const activeDpadPointers = new Map();
   const activeRemapKeys = new Map();
 
@@ -171,15 +321,97 @@
   }
   $('alertClose')?.addEventListener('click', clearAlert);
 
+  function httpsBaseUrl() {
+    if (!activeHostInfo || !activeHostInfo.httpsEnabled || !activeHostInfo.httpsPort) return '';
+    return `https://${location.hostname}:${activeHostInfo.httpsPort}/`;
+  }
+
+  function updateHttpsBanner() {
+    const banner = $('httpsBanner');
+    if (!banner) return;
+    if (window.isSecureContext || httpsBannerDismissed) {
+      banner.classList.add('hidden');
+      return;
+    }
+    const base = httpsBaseUrl();
+    const title = $('httpsTitle');
+    const hint = $('httpsHint');
+    const switchBtn = $('httpsSwitchBtn');
+    const certLink = $('httpsCertLink');
+    if (base) {
+      if (title) title.textContent = 'Switch to HTTPS for Gyro & Wake Lock';
+      if (hint) hint.textContent = 'Install FlipPad CA once via CA Setup (or Android Chrome: chrome://flags/#unsafely-treat-insecure-origin-as-secure).';
+      if (switchBtn) switchBtn.classList.remove('hidden');
+      if (certLink) certLink.classList.remove('hidden');
+      banner.classList.remove('hidden');
+    } else {
+      if (title) title.textContent = 'Plain HTTP blocks Gyro & Wake Lock';
+      if (hint) hint.textContent = 'Start FlipPad with HTTPS enabled, or test on Chrome Android via chrome://flags/#unsafely-treat-insecure-origin-as-secure.';
+      if (switchBtn) switchBtn.classList.add('hidden');
+      if (certLink) certLink.classList.add('hidden');
+      banner.classList.add('hidden');
+    }
+  }
+
+  function openHttpsHandoff() {
+    const base = httpsBaseUrl();
+    if (!base) {
+      showToast('HTTPS is not enabled on this PC.');
+      return;
+    }
+    if (ws && ws.readyState === WebSocket.OPEN && authenticated) {
+      if (handoffTimer) clearTimeout(handoffTimer);
+      showToast('Opening HTTPS controller…');
+      send({ t: 'handoff_req' });
+      handoffTimer = setTimeout(() => {
+        handoffTimer = null;
+        location.href = base;
+      }, 1500);
+    } else {
+      location.href = base;
+    }
+  }
+
+  $('httpsSwitchBtn')?.addEventListener('click', openHttpsHandoff);
+  $('httpsCloseBtn')?.addEventListener('click', () => {
+    httpsBannerDismissed = true;
+    $('httpsBanner')?.classList.add('hidden');
+  });
+
+  function showHttpsNeeded(featureLabel) {
+    httpsBannerDismissed = false;
+    updateHttpsBanner();
+    const banner = $('httpsBanner');
+    const base = httpsBaseUrl();
+    if (banner && !base) banner.classList.remove('hidden');
+    showToast(
+      base
+        ? `${featureLabel} needs HTTPS. Tap Switch to HTTPS or open /cert for CA setup.`
+        : `${featureLabel} needs HTTPS (blocked on plain HTTP).`,
+      3600
+    );
+  }
+
+  function setPairButtonsBusy(busy) {
+    const pb = $('pairBtn');
+    const qb = $('quickPinBtn');
+    if (pb) pb.disabled = busy;
+    if (qb) qb.disabled = busy;
+  }
+
   function clearPending() {
+    isPairPending = false;
     if (pendingCountdownTimer) { clearInterval(pendingCountdownTimer); pendingCountdownTimer = null; }
     $('pendingBanner')?.classList.add('hidden');
+    setPairButtonsBusy(false);
   }
 
   function showPending(code, timeoutSec) {
+    isPairPending = true;
     clearAlert();
     $('authBanner')?.classList.add('hidden');
     $('pendingBanner')?.classList.remove('hidden');
+    setPairButtonsBusy(true);
     if ($('pendingCode')) $('pendingCode').textContent = code || '----';
     pendingExpiresAt = Date.now() + ((typeof timeoutSec === 'number' && timeoutSec > 0 ? timeoutSec : 30) * 1000);
     const update = () => {
@@ -197,28 +429,75 @@
 
   function rejectedMessage(reason) {
     if (reason === 'blocked') return 'This browser is blocked on the PC. Unblock it in the PC Control Window.';
-    if (reason === 'revoked') return 'Access was revoked on the PC. Re-pair to reconnect.';
+    if (reason === 'revoked') return 'Access was revoked on the PC. Remove the revoked entry in the PC Control Window, then re-pair.';
     if (reason === 'timeout') return 'Pairing request expired. Tap Connect to try again.';
+    if (reason === 'replaced') return 'Pairing moved to another tab.';
+    if (reason === 'invalid_ticket') return 'HTTPS pairing link expired. Pair again or use the HTTP page.';
     return 'Pairing request was denied on the PC.';
   }
 
-  function sendHello(pinOverride) {
-    const pin = (pinOverride !== undefined ? pinOverride : ($('pinInput')?.value || '')).trim();
-    try { sessionStorage.setItem(STORAGE.pin, pin); } catch {}
-    if ($('pinInput')) $('pinInput').value = pin;
-    if ($('quickPinInput')) $('quickPinInput').value = pin;
+  function sendHello(pinOverride, explicitPinSubmit) {
+    if (explicitPinSubmit) suppressReconnect = false;
+    const inputPin = ($('pinInput')?.value || '').trim();
+    const pin = (pinOverride !== undefined ? String(pinOverride) : (explicitPinSubmit ? inputPin : '')).trim();
+    if (explicitPinSubmit) {
+      try { sessionStorage.setItem(STORAGE.pin, pin); } catch {}
+      if ($('pinInput')) $('pinInput').value = pin;
+      if ($('quickPinInput')) $('quickPinInput').value = pin;
+    }
     clearAlert();
-    const payload = { t: 'hello', name: 'FlipPad Web', proto: 1 };
-    if (pin) payload.pin = pin;
+    const payload = {
+      t: 'hello',
+      name: 'FlipPad Web',
+      proto: 1,
+      deviceId: webDeviceId,
+    };
+    const tok = getSavedAuthToken();
+    const useTicket = Boolean(pendingPairTicket) && !explicitPinSubmit;
+    lastHelloUsedTicket = useTicket;
+    lastHelloSentAuthToken = false;
+    lastHelloUsedPin = false;
+
+    if (useTicket) {
+      payload.pairTicket = pendingPairTicket;
+      pendingPairTicket = '';
+    } else if (tok && !explicitPinSubmit) {
+      payload.authToken = tok;
+      lastHelloSentAuthToken = true;
+    } else if (pin) {
+      payload.pin = pin;
+      lastHelloUsedPin = true;
+    }
     send(payload);
   }
 
-  function connect() {
+  function scheduleReconnect() {
+    if (suppressReconnect || reconnectTimer) return;
+    const base = Math.min(10000, 2000 * Math.pow(1.5, Math.min(reconnectAttempts, 5)));
+    const delay = Math.round(base + Math.random() * 600);
+    reconnectAttempts += 1;
+    if ($('pairStatus')) $('pairStatus').textContent = `Disconnected. Reconnecting in ${Math.round(delay / 1000)}s…`;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect(false);
+    }, delay);
+  }
+
+  function connect(forceManual) {
+    if (forceManual) {
+      suppressReconnect = false;
+      reconnectAttempts = 0;
+    }
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) ws.close();
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      const old = ws;
+      ws = null;
+      old.close();
+    }
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const myWs = new WebSocket(`${proto}//${location.host}/ws`);
     ws = myWs;
+    lastPongAt = Date.now();
     setStatus('warn', 'WAIT');
     clearPending();
     if ($('pairStatus')) $('pairStatus').textContent = 'Connecting to PC…';
@@ -226,10 +505,17 @@
 
     myWs.onopen = () => {
       if (ws !== myWs) return;
+      lastPongAt = Date.now();
       clearAlert();
-      sendHello();
+      sendHello(undefined, false);
       if (pingTimer) clearInterval(pingTimer);
       pingTimer = setInterval(() => {
+        if (ws !== myWs) return;
+        if (Date.now() - lastPongAt > 12000) {
+          logDiag('WS', 'Ping timeout — closing stale socket');
+          myWs.close();
+          return;
+        }
         send({ t: 'ping', ts: Date.now() });
         if (authenticated) send({ t: 'telemetry' });
       }, 2500);
@@ -242,16 +528,36 @@
 
       if (msg.t === 'welcome') {
         authenticated = Boolean(msg.pinOk);
+        suppressReconnect = false;
         clearPending();
         if (msg.pinOk) {
+          reconnectAttempts = 0;
+          clearSavedPin();
+          if (msg.authToken) {
+            saveAuthToken(msg.hostId || (activeHostInfo && activeHostInfo.hostId) || '', msg.authToken);
+            logDiag('PAIR', 'Saved persistent browser pairing token');
+          }
           clearAlert();
           setStatus('ok', 'WEB');
           $('authBanner')?.classList.add('hidden');
-          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.2'})`;
+          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.3'})`;
           if ($('pairStatus')) $('pairStatus').textContent = status;
           logDiag('WS', status);
           send({ t: 'telemetry' });
+          acquireWakeLock();
         } else {
+          if (lastHelloSentAuthToken) {
+            clearAuthToken();
+            logDiag('PAIR', 'Cleared rejected browser pairing token');
+          }
+          if (lastHelloUsedPin) {
+            clearSavedPin();
+            if ($('pinInput')) $('pinInput').value = '';
+            if ($('quickPinInput')) $('quickPinInput').value = '';
+            showAlert('Incorrect pairing code. Enter the current 4-digit code shown on your PC.');
+          }
+          lastHelloSentAuthToken = false;
+          lastHelloUsedPin = false;
           setStatus('warn', 'PIN');
           $('authBanner')?.classList.remove('hidden');
           if ($('pairStatus')) $('pairStatus').textContent = 'Enter the 4-digit pairing code shown on your PC.';
@@ -262,14 +568,29 @@
         showPending(msg.verifyCode, msg.timeoutSec);
       } else if (msg.t === 'pair_rejected') {
         authenticated = false;
+        suppressReconnect = true;
+        if (msg.reason === 'revoked' || msg.reason === 'blocked') {
+          clearAuthToken();
+        }
         clearPending();
         $('authBanner')?.classList.add('hidden');
         const txt = rejectedMessage(msg.reason);
-        setStatus('err', msg.reason === 'blocked' ? 'BLOCKED' : 'DENIED');
+        const tag = msg.reason === 'blocked' ? 'BLOCKED' : msg.reason === 'revoked' ? 'REVOKED' : 'DENIED';
+        setStatus('err', tag);
         if ($('pairStatus')) $('pairStatus').textContent = txt;
         showAlert(txt);
         logDiag('PAIR', txt);
+        if (myWs.readyState === WebSocket.OPEN || myWs.readyState === WebSocket.CONNECTING) {
+          myWs.close();
+        }
+      } else if (msg.t === 'handoff_ticket' && msg.ticket) {
+        if (handoffTimer) { clearTimeout(handoffTimer); handoffTimer = null; }
+        const port = msg.httpsPort || (activeHostInfo && activeHostInfo.httpsPort);
+        if (port) {
+          location.href = `https://${location.hostname}:${port}/#pair=${encodeURIComponent(msg.ticket)}`;
+        }
       } else if (msg.t === 'pong' && typeof msg.ts === 'number') {
+        lastPongAt = Date.now();
         const rtt = Math.max(0, Date.now() - msg.ts);
         if ($('rttBadge')) $('rttBadge').textContent = `${rtt}ms`;
       } else if (msg.t === 'telemetry') {
@@ -293,8 +614,9 @@
           setStatus('warn', 'PIN');
           showAlert('Enter the 4-digit pairing code shown on your PC.');
         } else if (msg.code === 'RATE_LIMITED') {
+          suppressReconnect = true;
           setStatus('warn', 'WAIT');
-          showAlert('Too many wrong codes. Wait a moment and try again.');
+          showAlert('Too many wrong codes. Wait a moment and tap Connect to try again.');
         } else if (msg.msg || msg.code) {
           showAlert(msg.msg || `Request rejected (${msg.code}).`);
         }
@@ -306,12 +628,19 @@
       if (ws !== myWs) return;
       authenticated = false;
       releaseAllInputs();
+      stopGyroAir(true);
+      stopTilt(true);
       clearPending();
       if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
       setStatus('err', 'OFF');
       if ($('rttBadge')) $('rttBadge').textContent = '--ms';
-      if ($('pairStatus')) $('pairStatus').textContent = 'Disconnected. Reconnecting…';
-      reconnectTimer = setTimeout(connect, 2000);
+      if (suppressReconnect) {
+        if ($('pairStatus') && !$('pairStatus').textContent) {
+          $('pairStatus').textContent = 'Tap Connect to pair again.';
+        }
+        return;
+      }
+      scheduleReconnect();
     };
 
     myWs.onerror = () => {
@@ -321,35 +650,58 @@
   }
 
   async function refreshInfo() {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
     try {
-      const res = await fetch('/api/info');
+      const res = await fetch('/api/info', ctrl ? { signal: ctrl.signal } : undefined);
       if (!res.ok) return;
       const info = await res.json();
       activeHostInfo = info;
       if ($('infoHost')) $('infoHost').textContent = info.hostName || '-';
-      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.2'}`;
+      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.3'}`;
       if ($('infoLan')) $('infoLan').textContent = (info.lanIps && info.lanIps.length) ? info.lanIps.join(', ') : '-';
       if ($('infoTs')) $('infoTs').textContent = info.tailscaleIp || 'Not detected';
       if ($('infoGamepad')) $('infoGamepad').textContent = info.vigem ? `ViGEmBus (${info.gamepadMode})` : `Keyboard (${info.gamepadMode})`;
       if ($('gameNote')) $('gameNote').textContent = info.vigem ? 'ViGEmBus ready.' : 'Keyboard mapping active when ViGEmBus is not installed.';
+      updateHttpsBanner();
     } catch {}
+    finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   // ===== Safety Release-All =====
-  function emitHeldKeys() {
-    let mod = 0;
+  function emitHeldKeys(extraMod) {
+    let mod = extraMod || 0;
     const keys = [];
     for (const k of [...activePaddleKeys.values(), ...activeRemapKeys.values()]) {
       mod |= k.mod || 0;
       if (k.hid && !keys.includes(k.hid) && keys.length < 6) keys.push(k.hid);
     }
-    if (keys.length > 0 || mod !== 0) mod |= latchedMod;
+    if (keys.length > 0 || mod !== 0 || latchedMod !== 0) mod |= latchedMod;
     send({ t: 'key', mod, keys });
   }
 
   function releaseAllInputs() {
+    stopGyroAir(true);
+    stopTilt(true);
+    stopMomentum();
+    if (pinchRestoreTimer) { clearTimeout(pinchRestoreTimer); pinchRestoreTimer = null; }
     if (gpTimer) { clearInterval(gpTimer); gpTimer = null; }
+    padPointers.clear();
+    padPrevPinch = null;
+    padDragLock = false;
+    padMaxFingers = 0;
+    edgePid = null;
+    if (touchpad) touchpad.classList.remove('active', 'drag');
+    if (scrollStrip) scrollStrip.classList.remove('active');
+    if (scrollThumb) scrollThumb.classList.add('hidden');
+    if (reticleLayer) reticleLayer.replaceChildren();
+    document.querySelectorAll('.tp-glow').forEach((g) => { g.style.opacity = '0'; });
+    document.querySelectorAll('.steam-trackpad.active').forEach((p) => p.classList.remove('active'));
     activeDpadPointers.clear();
+    dpadBtnX = 0; dpadBtnY = 0; padDpadX = 0; padDpadY = 0;
+    activePaddleMouse.clear();
     if (mouseButtons !== 0) {
       mouseButtons = 0;
       send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: 0 });
@@ -369,6 +721,7 @@
     }
     document.querySelectorAll('.pressed').forEach((b) => b.classList.remove('pressed'));
     document.querySelectorAll('.stick-knob').forEach((k) => { k.style.transform = ''; });
+    updatePadHud('READY', 0);
   }
 
   // ===== Tab Navigation =====
@@ -446,7 +799,7 @@
     insert: 0x49, ins: 0x49, home: 0x4A, end: 0x4D, pgup: 0x4B, pageup: 0x4B,
     pgdn: 0x4E, pagedown: 0x4E, right: 0x4F, left: 0x50, down: 0x51, up: 0x52,
     prtscr: 0x46, printscreen: 0x46, psc: 0x46,
-    '-': 0x2D, '=': 0x2E, '[': 0x2F, ']': 0x30, '\\': 0x31, ';': 0x33, "'": 0x34,
+    '-': 0x2D, '=': 0x2E, '+': 0x2E, '[': 0x2F, ']': 0x30, '\\': 0x31, ';': 0x33, "'": 0x34,
     '`': 0x35, ',': 0x36, '.': 0x37, '/': 0x38,
   };
   for (let i = 0; i < 26; i++) NAMED_KEYS[String.fromCharCode(97 + i)] = 0x04 + i;
@@ -466,10 +819,24 @@
   function tapHidKey(hid, mod, keepLatch) {
     const useMod = (mod || 0) | latchedMod;
     const seq = ++keyTapSeq;
-    send({ t: 'key', mod: useMod, keys: hid ? [hid] : [] });
+    const heldMod = () => {
+      let m = latchedMod;
+      for (const k of [...activePaddleKeys.values(), ...activeRemapKeys.values()]) m |= k.mod || 0;
+      return m;
+    };
+    const heldKeys = () => {
+      const ks = [];
+      for (const k of [...activePaddleKeys.values(), ...activeRemapKeys.values()]) {
+        if (k.hid && !ks.includes(k.hid) && ks.length < 6) ks.push(k.hid);
+      }
+      return ks;
+    };
+    const downKeys = heldKeys();
+    if (hid && !downKeys.includes(hid) && downKeys.length < 6) downKeys.push(hid);
+    send({ t: 'key', mod: heldMod() | useMod, keys: downKeys });
     setTimeout(() => {
-      if (seq === keyTapSeq && activePaddleKeys.size === 0 && activeRemapKeys.size === 0) {
-        send({ t: 'key', mod: 0, keys: [] });
+      if (seq === keyTapSeq) {
+        send({ t: 'key', mod: heldMod(), keys: heldKeys() });
       }
     }, 32);
     if (!keepLatch && latchedMod !== 0) {
@@ -486,10 +853,17 @@
     if (dm) return { kind: 'delay', ms: Math.min(60000, Number(dm[1]) * (dm[2].toLowerCase() === 's' ? 1000 : 1)) };
     const up = t.toUpperCase().replace(/[-\s]+/g, '_');
     if (up === 'SLEEP') return { kind: 'system', cmd: 'sleep' };
-    if (CONSUMER_MAP[up]) return { kind: 'consumer', code: CONSUMER_MAP[up] };
+    if (CONSUMER_MAP[up]) return { kind: 'consumer', id: CONSUMER_MAP[up] };
     if (MOUSE_ALIAS[up]) return { kind: 'click', btn: MOUSE_ALIAS[up] };
 
-    const parts = t === '+' ? ['+'] : t.split('+').map((s) => s.trim()).filter(Boolean);
+    let parts;
+    if (t === '+') {
+      parts = ['+'];
+    } else if (t.endsWith('++')) {
+      parts = t.slice(0, -2).split('+').map((s) => s.trim()).filter(Boolean).concat('+');
+    } else {
+      parts = t.split('+').map((s) => s.trim()).filter(Boolean);
+    }
     let mod = 0;
     const keys = [];
     for (const p of parts) {
@@ -497,6 +871,7 @@
       if (MOD_NAMES[low]) { mod |= MOD_NAMES[low]; continue; }
       const h = NAMED_KEYS[low];
       if (h !== undefined) {
+        if (low === '+') mod |= 2;
         if (!keys.includes(h) && keys.length < 6) keys.push(h);
       } else {
         return null;
@@ -532,18 +907,28 @@
   }
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let macroRunSeq = 0;
+  function cancelRunningMacro() {
+    macroRunSeq += 1;
+  }
   async function runMacroSequence(raw, label) {
     const steps = parseMacroSequence(raw);
     if (steps.length === 0) return;
+    const runId = ++macroRunSeq;
     tick(false);
     logDiag('MACRO', `${label || 'Run'}: ${raw}`);
     for (const s of steps) {
+      if (runId !== macroRunSeq) return;
       if (s.kind === 'text') send({ t: 'text', s: s.text });
       else if (s.kind === 'system') send({ t: 'system', cmd: s.cmd });
-      else if (s.kind === 'consumer') send({ t: 'consumer', code: s.code });
+      else if (s.kind === 'consumer') send({ t: 'consumer', id: s.id });
       else if (s.kind === 'click') {
         send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons | s.btn });
         await sleep(30);
+        if (runId !== macroRunSeq) {
+          send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
+          return;
+        }
         send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
       } else if (s.kind === 'key') {
         send({ t: 'key', mod: s.mod, keys: s.keys });
@@ -551,7 +936,13 @@
         send({ t: 'key', mod: 0, keys: [] });
         await sleep(25);
       } else if (s.kind === 'delay') {
-        await sleep(Math.min(5000, s.ms));
+        let remaining = Math.min(60000, Math.max(0, s.ms));
+        while (remaining > 0) {
+          if (runId !== macroRunSeq) return;
+          const chunk = Math.min(100, remaining);
+          await sleep(chunk);
+          remaining -= chunk;
+        }
       }
     }
   }
@@ -684,9 +1075,13 @@
           const step = Math.trunc(padPinch);
           if (step) {
             padPinch -= step;
-            send({ t: 'key', mod: 1 | latchedMod, keys: [] });
+            emitHeldKeys(1 | latchedMod);
             send({ t: 'mouse', dx: 0, dy: 0, wheel: step, pan: 0, btn: mouseButtons });
-            setTimeout(() => { if (activePaddleKeys.size === 0 && activeRemapKeys.size === 0) send({ t: 'key', mod: latchedMod, keys: [] }); }, 20);
+            if (pinchRestoreTimer) clearTimeout(pinchRestoreTimer);
+            pinchRestoreTimer = setTimeout(() => {
+              pinchRestoreTimer = null;
+              emitHeldKeys(0);
+            }, 60);
             updatePadHud('PINCH ZOOM', 2);
           }
         }
@@ -713,6 +1108,11 @@
     renderReticles();
     if (padPointers.size > 0) return;
 
+    if (pinchRestoreTimer) {
+      clearTimeout(pinchRestoreTimer);
+      pinchRestoreTimer = null;
+      emitHeldKeys(0);
+    }
     touchpad.classList.remove('active');
     const dur = Date.now() - padStartTime;
     if (padDragLock) {
@@ -751,6 +1151,7 @@
   const scrollThumb = $('scrollThumb');
   let edgePid = null, edgePrevY = 0, edgeAcc = 0;
   scrollStrip.addEventListener('pointerdown', (e) => {
+    if (edgePid !== null) return;
     edgePid = e.pointerId;
     edgePrevY = e.clientY;
     edgeAcc = 0;
@@ -791,6 +1192,7 @@
     const bit = Number(btn.dataset.btn);
     let pid = null;
     btn.addEventListener('pointerdown', (e) => {
+      if (pid !== null) return;
       pid = e.pointerId;
       btn.setPointerCapture(e.pointerId);
       btn.classList.add('pressed');
@@ -847,39 +1249,171 @@
     $('padSensToggle').setAttribute('aria-expanded', open ? 'false' : 'true');
   });
 
-  // Gyro Air-Mouse & Tilt Steering (graceful fallback on non-HTTPS HTTP LAN)
-  let gyroAirActive = false, gyroBiasB = 0, gyroBiasG = 0, gyroCalNext = false, gyroAccX = 0, gyroAccY = 0;
-  let tiltActive = false, tiltZero = 0, tiltHasZero = false;
+  // ===== Gyro Air-Mouse & Tilt Steering (Secure Context + Orientation-aware + Watchdog) =====
+  let gyroAirActive = false;
+  let gyroBiasSamples = [];
+  let gyroBiasX = 0, gyroBiasY = 0;
+  let gyroAccX = 0, gyroAccY = 0;
+  let gyroLastTs = 0;
+  let gyroValidCount = 0;
+  let gyroWatchdog = null;
+
+  let tiltActive = false;
+  let tiltZero = 0, tiltHasZero = false;
+  let tiltLastNorm = 0;
+  let tiltValidCount = 0;
+  let tiltWatchdog = null;
+
+  function screenAngle() {
+    if (screen.orientation && Number.isFinite(screen.orientation.angle)) {
+      return ((screen.orientation.angle % 360) + 360) % 360;
+    }
+    if (typeof window.orientation === 'number' && Number.isFinite(window.orientation)) {
+      return ((window.orientation % 360) + 360) % 360;
+    }
+    return 0;
+  }
+
+  function wrapDeg180(deg) {
+    let d = ((deg + 180) % 360 + 360) % 360 - 180;
+    if (d === -180 && deg > 0) d = 180;
+    return d;
+  }
+
+  function mapAirRates(beta, gamma, angle) {
+    // Returns [yawScreenRight, pitchScreenDown] in deg/s
+    if (angle === 90) return [beta, -gamma];
+    if (angle === 270) return [-beta, gamma];
+    if (angle === 180) return [-gamma, -beta];
+    return [gamma, beta];
+  }
+
+  function tiltAxisAngle(ev, angle) {
+    const beta = ev.beta;
+    const gamma = ev.gamma;
+    if (angle === 90) return Number.isFinite(beta) ? beta : null;
+    if (angle === 270) return Number.isFinite(beta) ? -beta : null;
+    if (angle === 180) return Number.isFinite(gamma) ? -gamma : null;
+    return Number.isFinite(gamma) ? gamma : null;
+  }
+
+  function stopGyroAir(silent) {
+    if (gyroWatchdog) { clearTimeout(gyroWatchdog); gyroWatchdog = null; }
+    const wasActive = gyroAirActive;
+    gyroAirActive = false;
+    gyroBiasSamples = [];
+    gyroAccX = 0;
+    gyroAccY = 0;
+    gyroLastTs = 0;
+    gyroValidCount = 0;
+    window.removeEventListener('devicemotion', onMotionEvent);
+    if (touchpad) touchpad.classList.remove('gyro');
+    if ($('padGyroBtn')) $('padGyroBtn').setAttribute('aria-pressed', 'false');
+    if ($('padGyroLabel')) $('padGyroLabel').textContent = 'GYRO AIR';
+    if ($('padGyroLed')) $('padGyroLed').classList.add('hidden');
+    if ($('padGyroCalBtn')) $('padGyroCalBtn').classList.add('hidden');
+    if (wasActive && !silent) updatePadHud('READY', padPointers.size);
+  }
+
+  function stopTilt(silent) {
+    if (tiltWatchdog) { clearTimeout(tiltWatchdog); tiltWatchdog = null; }
+    const wasActive = tiltActive;
+    tiltActive = false;
+    tiltHasZero = false;
+    tiltZero = 0;
+    tiltValidCount = 0;
+    window.removeEventListener('deviceorientation', onOrientEvent);
+    if ($('gameGyroBtn')) $('gameGyroBtn').setAttribute('aria-pressed', 'false');
+    if ($('tiltHud')) $('tiltHud').classList.add('hidden');
+    if (wasActive || tiltLastNorm !== 0) {
+      tiltLastNorm = 0;
+      gpState.lx = 0;
+      if (!silent) {
+        pushGamepad();
+        ensureGamepadLoop();
+      }
+    }
+  }
 
   function onMotionEvent(ev) {
+    if (!gyroAirActive) return;
     const rr = ev.rotationRate;
-    if (!gyroAirActive || !rr) return;
-    const rawX = rr.gamma || 0;
-    const rawY = rr.alpha || rr.beta || 0;
-    if (gyroCalNext) { gyroBiasG = rawX; gyroBiasB = rawY; gyroCalNext = false; return; }
-    const dxF = (rawX - gyroBiasG) * 0.08 * settings.sens;
-    const dyF = -(rawY - gyroBiasB) * 0.08 * settings.sens;
-    if (Math.abs(dxF) < 0.08 && Math.abs(dyF) < 0.08) return;
-    gyroAccX += dxF; gyroAccY += dyF;
-    const dx = Math.trunc(gyroAccX), dy = Math.trunc(gyroAccY);
+    if (!rr || !Number.isFinite(rr.beta) || !Number.isFinite(rr.gamma)) return;
+    const [rx, ry] = mapAirRates(rr.beta, rr.gamma, screenAngle());
+    if (!Number.isFinite(rx) || !Number.isFinite(ry)) return;
+
+    gyroValidCount += 1;
+    if (gyroWatchdog) { clearTimeout(gyroWatchdog); gyroWatchdog = null; }
+
+    const now = performance.now();
+    let dtSec = 0.016;
+    if (Number.isFinite(ev.interval) && ev.interval > 0) {
+      dtSec = ev.interval > 1 ? ev.interval / 1000 : ev.interval;
+    } else if (gyroLastTs > 0) {
+      dtSec = (now - gyroLastTs) / 1000;
+    }
+    gyroLastTs = now;
+    dtSec = Math.max(0.004, Math.min(0.05, dtSec));
+
+    if (gyroBiasSamples.length < 10) {
+      gyroBiasSamples.push([rx, ry]);
+      if (gyroBiasSamples.length === 10) {
+        let sx = 0, sy = 0;
+        for (const [bx, by] of gyroBiasSamples) { sx += bx; sy += by; }
+        gyroBiasX = sx / 10;
+        gyroBiasY = sy / 10;
+        gyroAccX = 0;
+        gyroAccY = 0;
+        updatePadHud('GYRO AIR', padPointers.size);
+      }
+      return;
+    }
+
+    let rateX = rx - gyroBiasX;
+    let rateY = ry - gyroBiasY;
+    const deadzone = 1.6;
+    if (Math.abs(rateX) < deadzone) rateX = 0;
+    if (Math.abs(rateY) < deadzone) rateY = 0;
+    if (!rateX && !rateY) return;
+
+    const scale = 6.2 * settings.sens * dtSec;
+    gyroAccX += rateX * scale;
+    gyroAccY -= rateY * scale;
+    const dx = Math.trunc(gyroAccX);
+    const dy = Math.trunc(gyroAccY);
     if (dx || dy) {
-      gyroAccX -= dx; gyroAccY -= dy;
+      gyroAccX -= dx;
+      gyroAccY -= dy;
       send({ t: 'mouse', dx, dy, wheel: 0, pan: 0, btn: mouseButtons });
     }
   }
 
   function onOrientEvent(ev) {
-    if (!tiltActive || ev.beta === null) return;
-    if (!tiltHasZero) { tiltZero = ev.beta; tiltHasZero = true; }
-    const deg = Math.max(-40, Math.min(40, ev.beta - tiltZero));
-    const norm = Math.abs(deg) < 2.5 ? 0 : Math.max(-1, Math.min(1, deg / 36));
+    if (!tiltActive) return;
+    const angle = screenAngle();
+    const raw = tiltAxisAngle(ev, angle);
+    if (raw === null || !Number.isFinite(raw)) return;
+
+    tiltValidCount += 1;
+    if (tiltWatchdog) { clearTimeout(tiltWatchdog); tiltWatchdog = null; }
+
+    if (!tiltHasZero) {
+      tiltZero = raw;
+      tiltHasZero = true;
+      tiltLastNorm = 0;
+    }
+    const deg = Math.max(-40, Math.min(40, wrapDeg180(raw - tiltZero)));
+    const norm = Math.abs(deg) < 2.5 ? 0 : +Math.max(-1, Math.min(1, deg / 36)).toFixed(3);
     if ($('tiltAngleText')) $('tiltAngleText').textContent = `STEER ${Math.round(deg)}°`;
-    gpState.lx = norm;
-    pushGamepad();
-    ensureGamepadLoop();
+    if (Math.abs(norm - tiltLastNorm) >= 0.015 || (norm === 0 && tiltLastNorm !== 0)) {
+      tiltLastNorm = norm;
+      gpState.lx = norm;
+      pushGamepad();
+      ensureGamepadLoop();
+    }
   }
 
-  async function requestMotionPerm() {
+  async function requestDeviceMotionPermission() {
     if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
       const r = await DeviceMotionEvent.requestPermission();
       return r === 'granted';
@@ -887,56 +1421,103 @@
     return true;
   }
 
+  async function requestDeviceOrientationPermission() {
+    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+      const r = await DeviceOrientationEvent.requestPermission();
+      return r === 'granted';
+    }
+    return true;
+  }
+
   $('padGyroBtn')?.addEventListener('click', async () => {
-    if (!window.isSecureContext && !('ondevicemotion' in window)) {
-      showToast('Gyro requires HTTPS or motion sensor support in this browser.');
+    if (gyroAirActive) {
+      stopGyroAir(false);
       return;
     }
-    if (!gyroAirActive) {
-      const ok = await requestMotionPerm().catch(() => false);
-      if (!ok) { showToast('Motion permission denied.'); return; }
-      gyroAirActive = true;
-      gyroCalNext = true;
-      window.addEventListener('devicemotion', onMotionEvent);
-      touchpad.classList.add('gyro');
-      $('padGyroBtn').setAttribute('aria-pressed', 'true');
-      $('padGyroLabel').textContent = 'AIR ON';
-      $('padGyroLed').classList.remove('hidden');
-      $('padGyroCalBtn').classList.remove('hidden');
-      updatePadHud('GYRO AIR', 0);
-      showToast(window.isSecureContext ? 'Gyro air-mouse enabled.' : 'Note: some mobile browsers block gyro on plain HTTP.');
-    } else {
-      gyroAirActive = false;
-      window.removeEventListener('devicemotion', onMotionEvent);
-      touchpad.classList.remove('gyro');
-      $('padGyroBtn').setAttribute('aria-pressed', 'false');
-      $('padGyroLabel').textContent = 'GYRO AIR';
-      $('padGyroLed').classList.add('hidden');
-      $('padGyroCalBtn').classList.add('hidden');
-      updatePadHud('READY', 0);
+    if (!window.isSecureContext) {
+      showHttpsNeeded('Gyro air-mouse');
+      return;
     }
+    if (typeof DeviceMotionEvent === 'undefined') {
+      showToast('This browser does not expose motion sensors.');
+      return;
+    }
+    const ok = await requestDeviceMotionPermission().catch(() => false);
+    if (!ok) {
+      showToast('Motion permission denied. On iOS: Settings → Safari → Motion & Orientation Access.', 4200);
+      return;
+    }
+    gyroAirActive = true;
+    gyroBiasSamples = [];
+    gyroBiasX = 0;
+    gyroBiasY = 0;
+    gyroAccX = 0;
+    gyroAccY = 0;
+    gyroLastTs = 0;
+    gyroValidCount = 0;
+    window.addEventListener('devicemotion', onMotionEvent);
+    touchpad.classList.add('gyro');
+    $('padGyroBtn').setAttribute('aria-pressed', 'true');
+    $('padGyroLabel').textContent = 'AIR ON';
+    $('padGyroLed').classList.remove('hidden');
+    $('padGyroCalBtn').classList.remove('hidden');
+    updatePadHud('CALIBRATING', 0);
+    gyroWatchdog = setTimeout(() => {
+      if (gyroAirActive && gyroValidCount === 0) {
+        stopGyroAir(false);
+        showToast('No gyro sensor data received. Check HTTPS/CA setup or Safari → Motion & Orientation Access.', 4500);
+      }
+    }, 1500);
   });
-  $('padGyroCalBtn')?.addEventListener('click', () => { gyroCalNext = true; showToast('Gyro recentered.'); });
+
+  $('padGyroCalBtn')?.addEventListener('click', () => {
+    gyroBiasSamples = [];
+    gyroAccX = 0;
+    gyroAccY = 0;
+    updatePadHud('CALIBRATING', padPointers.size);
+    showToast('Hold steady — recentering gyro.');
+  });
 
   $('gameGyroBtn')?.addEventListener('click', async () => {
-    if (!tiltActive) {
-      const ok = await requestMotionPerm().catch(() => false);
-      if (!ok) { showToast('Motion permission denied.'); return; }
-      tiltActive = true;
-      tiltHasZero = false;
-      window.addEventListener('deviceorientation', onOrientEvent);
-      $('gameGyroBtn').setAttribute('aria-pressed', 'true');
-      $('tiltHud').classList.remove('hidden');
-    } else {
-      tiltActive = false;
-      window.removeEventListener('deviceorientation', onOrientEvent);
-      $('gameGyroBtn').setAttribute('aria-pressed', 'false');
-      $('tiltHud').classList.add('hidden');
-      gpState.lx = 0;
-      pushGamepad();
+    if (tiltActive) {
+      stopTilt(false);
+      return;
     }
+    if (!window.isSecureContext) {
+      showHttpsNeeded('Tilt steering');
+      return;
+    }
+    if (typeof DeviceOrientationEvent === 'undefined') {
+      showToast('This browser does not expose orientation sensors.');
+      return;
+    }
+    const ok = await requestDeviceOrientationPermission().catch(() => false);
+    if (!ok) {
+      showToast('Orientation permission denied. On iOS: Settings → Safari → Motion & Orientation Access.', 4200);
+      return;
+    }
+    tiltActive = true;
+    tiltHasZero = false;
+    tiltLastNorm = 0;
+    tiltValidCount = 0;
+    window.addEventListener('deviceorientation', onOrientEvent);
+    $('gameGyroBtn').setAttribute('aria-pressed', 'true');
+    $('tiltHud').classList.remove('hidden');
+    if ($('tiltAngleText')) $('tiltAngleText').textContent = 'STEER 0°';
+    tiltWatchdog = setTimeout(() => {
+      if (tiltActive && tiltValidCount === 0) {
+        stopTilt(false);
+        showToast('No orientation data received. Check HTTPS/CA setup or Safari → Motion & Orientation Access.', 4500);
+      }
+    }, 1500);
   });
-  $('tiltCalBtn')?.addEventListener('click', () => { tiltHasZero = false; showToast('Tilt centered.'); });
+  $('tiltCalBtn')?.addEventListener('click', () => {
+    tiltHasZero = false;
+    tiltLastNorm = 0;
+    gpState.lx = 0;
+    pushGamepad();
+    showToast('Tilt centered.');
+  });
 
   // ===== 2. GAME TAB (GamepadScreen.kt) =====
   const REMAP_OPTS = [
@@ -1009,8 +1590,10 @@
     return { preset: id, snap: true, slots: base };
   }
 
-  let gameLayout = loadJson(localStorage, STORAGE.layout, null) || makePreset('steam');
-  let customLayouts = loadJson(localStorage, STORAGE.customLayouts, []);
+  let gameLayout = loadJson(localStorage, STORAGE.layout, null);
+  if (!gameLayout || typeof gameLayout !== 'object' || !gameLayout.slots) gameLayout = makePreset('steam');
+  const rawCustomLayouts = loadJson(localStorage, STORAGE.customLayouts, []);
+  let customLayouts = Array.isArray(rawCustomLayouts) ? rawCustomLayouts : [];
   let glyphStyle = loadJson(localStorage, STORAGE.glyph, 'xbox');
   let editMode = false;
   let selectedCtrl = null;
@@ -1064,6 +1647,18 @@
         const lbl = $(`keyLabel-${id}`);
         if (lbl) lbl.textContent = opt.short || opt.label;
       }
+      const tag = slot.querySelector('.remap-tag');
+      if (tag) {
+        const val = (cfg.remap || '').trim();
+        const opt = val ? REMAP_OPTS.find((o) => o.value === val && o.kind !== 'def') : null;
+        if (opt) {
+          tag.textContent = opt.short || opt.label;
+          tag.classList.remove('hidden');
+        } else {
+          tag.textContent = '';
+          tag.classList.add('hidden');
+        }
+      }
     });
     $('editSnapBtn').setAttribute('aria-pressed', gameLayout.snap ? 'true' : 'false');
     renderCustomLayoutBar();
@@ -1094,7 +1689,7 @@
     if (['l4', 'l5', 'r4', 'r5'].includes(selectedCtrl)) {
       remapSel.classList.remove('hidden');
       remapSel.replaceChildren();
-      for (const opt of REMAP_OPTS.filter((o) => o.kind === 'key')) {
+      for (const opt of REMAP_OPTS.filter((o) => o.kind === 'key' || o.kind === 'mouse')) {
         const o = el('option', '', opt.label);
         o.value = opt.value;
         remapSel.appendChild(o);
@@ -1174,13 +1769,21 @@
 
   $('gameFullBtn')?.addEventListener('click', async () => {
     try {
-      if (!document.fullscreenElement) {
-        await document.documentElement.requestFullscreen();
-        if (screen.orientation && screen.orientation.lock) {
+      const root = document.documentElement;
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+      if (!fsEl) {
+        const req = root.requestFullscreen || root.webkitRequestFullscreen;
+        if (!req) { showToast('Fullscreen not supported on this browser.'); return; }
+        await req.call(root);
+        if (screen.orientation && typeof screen.orientation.lock === 'function') {
           screen.orientation.lock('landscape').catch(() => {});
         }
       } else {
-        await document.exitFullscreen();
+        const exit = document.exitFullscreen || document.webkitExitFullscreen;
+        if (exit) await exit.call(document);
+        if (screen.orientation && typeof screen.orientation.unlock === 'function') {
+          try { screen.orientation.unlock(); } catch {}
+        }
       }
     } catch {
       showToast('Fullscreen not supported on this browser.');
@@ -1319,7 +1922,7 @@
     const trig = btn.dataset.trigger;
     let pid = null;
     btn.addEventListener('pointerdown', (e) => {
-      if (editMode) return;
+      if (editMode || pid !== null) return;
       pid = e.pointerId;
       btn.setPointerCapture(e.pointerId);
       btn.classList.add('pressed');
@@ -1362,17 +1965,22 @@
     }, [{ label: 'CLOSE', onClick: closeModal }]);
   });
 
-  function updateDpadState() {
-    gpState.dx = Math.max(-1, Math.min(1, [...activeDpadPointers.values()].reduce((a, b) => a + b.x, 0)));
-    gpState.dy = Math.max(-1, Math.min(1, [...activeDpadPointers.values()].reduce((a, b) => a + b.y, 0)));
+  function applyCombinedDpad() {
+    gpState.dx = Math.max(-1, Math.min(1, dpadBtnX + padDpadX));
+    gpState.dy = Math.max(-1, Math.min(1, dpadBtnY + padDpadY));
     pushGamepad();
     ensureGamepadLoop();
+  }
+  function updateDpadState() {
+    dpadBtnX = Math.max(-1, Math.min(1, [...activeDpadPointers.values()].reduce((a, b) => a + b.x, 0)));
+    dpadBtnY = Math.max(-1, Math.min(1, [...activeDpadPointers.values()].reduce((a, b) => a + b.y, 0)));
+    applyCombinedDpad();
   }
   document.querySelectorAll('.dbtn[data-dpad]').forEach((btn) => {
     const [dx, dy] = btn.dataset.dpad.split(',').map(Number);
     let pid = null;
     btn.addEventListener('pointerdown', (e) => {
-      if (editMode) return;
+      if (editMode || pid !== null) return;
       pid = e.pointerId;
       btn.setPointerCapture(e.pointerId);
       btn.classList.add('pressed');
@@ -1396,7 +2004,7 @@
     const id = btn.dataset.paddle;
     let pid = null;
     btn.addEventListener('pointerdown', (e) => {
-      if (editMode) return;
+      if (editMode || pid !== null) return;
       pid = e.pointerId;
       btn.setPointerCapture(e.pointerId);
       btn.classList.add('pressed');
@@ -1405,6 +2013,10 @@
       if (opt && opt.kind === 'key') {
         activePaddleKeys.set(id, { hid: opt.hid, mod: opt.mod });
         emitHeldKeys();
+      } else if (opt && opt.kind === 'mouse') {
+        activePaddleMouse.set(id, opt.btn);
+        mouseButtons |= opt.btn;
+        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
       }
       tick(false);
     });
@@ -1413,6 +2025,15 @@
       pid = null;
       btn.classList.remove('pressed');
       if (activePaddleKeys.delete(id)) emitHeldKeys();
+      const mb = activePaddleMouse.get(id);
+      if (mb) {
+        activePaddleMouse.delete(id);
+        let next = 0;
+        for (const b of activePaddleMouse.values()) next |= b;
+        document.querySelectorAll('.hold-btn.pressed[data-btn]').forEach((h) => { next |= Number(h.dataset.btn); });
+        mouseButtons = next;
+        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
+      }
     };
     btn.addEventListener('pointerup', rel);
     btn.addEventListener('pointercancel', rel);
@@ -1436,7 +2057,7 @@
       ensureGamepadLoop();
     };
     pad.addEventListener('pointerdown', (e) => {
-      if (editMode) return;
+      if (editMode || pid !== null) return;
       pid = e.pointerId;
       pad.setPointerCapture(e.pointerId);
       move(e);
@@ -1461,7 +2082,7 @@
     const pad = $(padId), glow = $(glowId);
     let pid = null, lx = 0, ly = 0, sx = 0, sy = 0, st = 0, moved = 0, ax = 0, ay = 0, dx0 = 0, dy0 = 0;
     pad.addEventListener('pointerdown', (e) => {
-      if (editMode) return;
+      if (editMode || pid !== null) return;
       pid = e.pointerId;
       sx = lx = e.clientX; sy = ly = e.clientY;
       st = Date.now(); moved = ax = ay = dx0 = dy0 = 0;
@@ -1491,8 +2112,8 @@
         const nx = ox > 14 ? 1 : ox < -14 ? -1 : 0;
         const ny = oy > 14 ? 1 : oy < -14 ? -1 : 0;
         if (nx !== dx0 || ny !== dy0) {
-          dx0 = nx; dy0 = ny; gpState.dx = nx; gpState.dy = ny;
-          pushGamepad(); ensureGamepadLoop();
+          dx0 = nx; dy0 = ny; padDpadX = nx; padDpadY = ny;
+          applyCombinedDpad();
         }
       }
     });
@@ -1506,7 +2127,7 @@
         send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons | 1 });
         setTimeout(() => send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons }), 25);
       } else if (mode === 'dpad' && (dx0 || dy0)) {
-        dx0 = dy0 = 0; gpState.dx = 0; gpState.dy = 0; pushGamepad(); ensureGamepadLoop();
+        dx0 = dy0 = 0; padDpadX = 0; padDpadY = 0; applyCombinedDpad();
       }
     };
     pad.addEventListener('pointerup', end);
@@ -1605,8 +2226,30 @@
   });
 
   // IME Stream Mode
-  let liveIme = false, lastImeVal = '';
+  let liveIme = false, lastImeVal = '', imeComposing = false;
+  let imeBkspQueue = Promise.resolve();
   const textInput = $('textInput');
+  function queueImeDiff(cur) {
+    if (cur.startsWith(lastImeVal)) {
+      const added = cur.slice(lastImeVal.length);
+      if (added) send({ t: 'text', s: added });
+    } else {
+      let i = 0;
+      while (i < cur.length && i < lastImeVal.length && cur[i] === lastImeVal[i]) i++;
+      const delCount = lastImeVal.length - i;
+      const added = cur.slice(i);
+      imeBkspQueue = imeBkspQueue.then(async () => {
+        for (let b = 0; b < delCount; b++) {
+          send({ t: 'key', mod: 0, keys: [0x2A] });
+          await sleep(14);
+          send({ t: 'key', mod: 0, keys: [] });
+          await sleep(12);
+        }
+        if (added) send({ t: 'text', s: added });
+      });
+    }
+    lastImeVal = cur;
+  }
   $('imeLiveBtn')?.addEventListener('click', () => {
     liveIme = !liveIme;
     lastImeVal = textInput.value;
@@ -1614,20 +2257,14 @@
     $('imeModeBadge').textContent = liveIme ? 'LIVE' : 'BATCH';
     $('imeModeBadge').className = liveIme ? 'micro-badge green' : 'micro-badge';
   });
+  textInput?.addEventListener('compositionstart', () => { imeComposing = true; });
+  textInput?.addEventListener('compositionend', () => {
+    imeComposing = false;
+    if (liveIme) queueImeDiff(textInput.value);
+  });
   textInput?.addEventListener('input', () => {
-    if (!liveIme) return;
-    const cur = textInput.value;
-    if (cur.startsWith(lastImeVal)) {
-      const added = cur.slice(lastImeVal.length);
-      if (added) send({ t: 'text', s: added });
-    } else {
-      let i = 0;
-      while (i < cur.length && i < lastImeVal.length && cur[i] === lastImeVal[i]) i++;
-      for (let b = 0; b < lastImeVal.length - i; b++) tapHidKey(0x2A, 0, true);
-      const added = cur.slice(i);
-      if (added) send({ t: 'text', s: added });
-    }
-    lastImeVal = cur;
+    if (!liveIme || imeComposing) return;
+    queueImeDiff(textInput.value);
   });
   $('sendTextBtn')?.addEventListener('click', () => {
     const val = textInput.value;
@@ -1644,7 +2281,8 @@
   $('imeClearBtn')?.addEventListener('click', () => { textInput.value = ''; lastImeVal = ''; });
 
   const defaultQuickChips = ['Ctrl+C', 'Ctrl+V', 'Ctrl+Z', 'Alt+Tab', 'Win+D', 'Ctrl+Shift+Esc', 'Tab', 'Esc', 'Enter', 'Win+L'];
-  let quickChips = loadJson(localStorage, STORAGE.quickChips, defaultQuickChips);
+  const rawQuickChips = loadJson(localStorage, STORAGE.quickChips, defaultQuickChips);
+  let quickChips = Array.isArray(rawQuickChips) ? rawQuickChips : defaultQuickChips.slice();
   function renderQuickChips() {
     const bar = $('imeChipBar');
     bar.replaceChildren();
@@ -1681,14 +2319,14 @@
 
   // ===== 4. DECK TAB (DeckScreen.kt) =====
   const DECK_TILES = [
-    { label: 'VOL-', color: 'orange', svg: '<path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 9.5a4 4 0 0 1 0 5"/>', run: () => send({ t: 'consumer', code: 234 }) },
-    { label: 'VOL+', color: 'orange', svg: '<path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 9.5a4 4 0 0 1 0 5"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/>', run: () => send({ t: 'consumer', code: 233 }) },
-    { label: 'MUTE', color: 'amber', svg: '<path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M16 9l5 6M21 9l-5 6"/>', run: () => send({ t: 'consumer', code: 226 }) },
-    { label: 'PREV', color: 'orange', svg: '<path d="M6 6v12M18 6l-9 6 9 6V6z"/>', run: () => send({ t: 'consumer', code: 182 }) },
-    { label: 'PLAY', color: 'green', svg: '<path d="M6 6l8 6-8 6V6zM17 6v12"/>', run: () => send({ t: 'consumer', code: 205 }) },
-    { label: 'NEXT', color: 'orange', svg: '<path d="M18 6v12M6 6l9 6-9 6V6z"/>', run: () => send({ t: 'consumer', code: 181 }) },
-    { label: 'BRI-', color: 'orange', svg: '<circle cx="12" cy="12" r="4"/><path d="M12 4v1.5M12 18.5V20M4 12h1.5M18.5 12H20"/>', run: () => send({ t: 'consumer', code: 112 }) },
-    { label: 'BRI+', color: 'orange', svg: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5"/>', run: () => send({ t: 'consumer', code: 111 }) },
+    { label: 'VOL-', color: 'orange', svg: '<path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 9.5a4 4 0 0 1 0 5"/>', run: () => send({ t: 'consumer', id: 234 }) },
+    { label: 'VOL+', color: 'orange', svg: '<path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 9.5a4 4 0 0 1 0 5"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/>', run: () => send({ t: 'consumer', id: 233 }) },
+    { label: 'MUTE', color: 'amber', svg: '<path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M16 9l5 6M21 9l-5 6"/>', run: () => send({ t: 'consumer', id: 226 }) },
+    { label: 'PREV', color: 'orange', svg: '<path d="M6 6v12M18 6l-9 6 9 6V6z"/>', run: () => send({ t: 'consumer', id: 182 }) },
+    { label: 'PLAY', color: 'green', svg: '<path d="M6 6l8 6-8 6V6zM17 6v12"/>', run: () => send({ t: 'consumer', id: 205 }) },
+    { label: 'NEXT', color: 'orange', svg: '<path d="M18 6v12M6 6l9 6-9 6V6z"/>', run: () => send({ t: 'consumer', id: 181 }) },
+    { label: 'BRI-', color: 'orange', svg: '<circle cx="12" cy="12" r="4"/><path d="M12 4v1.5M12 18.5V20M4 12h1.5M18.5 12H20"/>', run: () => send({ t: 'consumer', id: 112 }) },
+    { label: 'BRI+', color: 'orange', svg: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5"/>', run: () => send({ t: 'consumer', id: 111 }) },
     { label: 'LOCK', color: 'red', svg: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>', run: () => send({ t: 'system', cmd: 'lock' }) },
     { label: 'DESK', color: 'orange', svg: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>', run: () => send({ t: 'system', cmd: 'desktop' }) },
     { label: 'TASK', color: 'orange', svg: '<path d="M3 12h4l2.5-6 4 12 2.5-6H21"/>', run: () => send({ t: 'system', cmd: 'taskmgr' }) },
@@ -1738,8 +2376,13 @@
   });
   $('typeClipBtn')?.addEventListener('click', async () => {
     let text = clipInput.value;
-    if (!text && navigator.clipboard?.readText) {
-      text = await navigator.clipboard.readText().catch(() => '');
+    if (!text) {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        text = await navigator.clipboard.readText().catch(() => '');
+      } else if (!window.isSecureContext) {
+        showToast('Clipboard read needs HTTPS. Paste text into the box above (or pull from PC).', 3400);
+        return;
+      }
     }
     if (!text) { showToast('Paste text into clipboard box first.'); return; }
     send({ t: 'text', s: text });
@@ -1848,7 +2491,8 @@
     { name: 'Terminal', seq: '{Win+R}{250ms}powershell{Enter}' },
     { name: 'Sleep', seq: '{SLEEP}' },
   ];
-  let customMacros = loadJson(localStorage, STORAGE.macros, []);
+  const rawCustomMacros = loadJson(localStorage, STORAGE.macros, []);
+  let customMacros = Array.isArray(rawCustomMacros) ? rawCustomMacros : [];
 
   function renderMacros() {
     const bi = $('builtInMacroGrid');
@@ -1929,8 +2573,15 @@
     ta.rows = 6;
     ta.value = JSON.stringify(customMacros, null, 2);
     openModal('EXPORT MACROS JSON', (body) => body.appendChild(ta), [
-      { label: 'COPY', cls: 'primary', onClick: () => {
-        navigator.clipboard?.writeText(ta.value).then(() => showToast('Copied JSON.')).catch(() => {});
+      { label: 'COPY', cls: 'primary', onClick: async () => {
+        const ok = await copyToClipboard(ta.value);
+        if (ok) {
+          showToast('Copied JSON.');
+        } else {
+          ta.focus();
+          ta.select();
+          showToast('Copy blocked — select and copy manually.');
+        }
       }},
       { label: 'CLOSE', onClick: closeModal },
     ]);
@@ -1939,17 +2590,39 @@
     const ta = el('textarea');
     ta.rows = 6;
     ta.placeholder = 'Paste exported JSON array here…';
+    const parseImported = () => {
+      const arr = JSON.parse(ta.value);
+      if (!Array.isArray(arr)) throw new Error('bad');
+      return arr.filter((x) => x && typeof x.name === 'string' && typeof x.seq === 'string').slice(0, 64);
+    };
+    const commitImport = (list, label) => {
+      customMacros = list.slice(0, 64);
+      saveJson(localStorage, STORAGE.macros, customMacros);
+      renderMacros();
+      closeModal();
+      showToast(`${label} (${customMacros.length} total).`);
+    };
     openModal('IMPORT MACROS JSON', (body) => body.appendChild(ta), [
       { label: 'CANCEL', onClick: closeModal },
-      { label: 'IMPORT', cls: 'primary', onClick: () => {
+      { label: 'MERGE', onClick: () => {
         try {
-          const arr = JSON.parse(ta.value);
-          if (!Array.isArray(arr)) throw new Error('bad');
-          customMacros = arr.filter((x) => x && typeof x.name === 'string' && typeof x.seq === 'string').slice(0, 64);
-          saveJson(localStorage, STORAGE.macros, customMacros);
-          renderMacros();
-          closeModal();
-          showToast(`Imported ${customMacros.length} macros.`);
+          const incoming = parseImported();
+          const merged = customMacros.slice();
+          for (const item of incoming) {
+            const existingIdx = merged.findIndex((m) => m.name === item.name);
+            if (existingIdx >= 0) merged[existingIdx] = item;
+            else merged.push(item);
+          }
+          commitImport(merged, 'Merged macros');
+        } catch {
+          showToast('Invalid JSON format.');
+        }
+      }},
+      { label: 'REPLACE ALL', cls: 'danger', onClick: () => {
+        try {
+          const incoming = parseImported();
+          if (customMacros.length > 0 && !window.confirm(`Replace all ${customMacros.length} existing macros?`)) return;
+          commitImport(incoming, 'Imported macros');
         } catch {
           showToast('Invalid JSON format.');
         }
@@ -1960,13 +2633,47 @@
   // ===== 5. LINK TAB =====
   try {
     const saved = sessionStorage.getItem(STORAGE.pin) || '';
-    if ($('pinInput')) $('pinInput').value = saved;
-    if ($('quickPinInput')) $('quickPinInput').value = saved;
+    if (saved) {
+      if ($('pinInput')) $('pinInput').value = saved;
+      if ($('quickPinInput')) $('quickPinInput').value = saved;
+    }
   } catch {}
-  $('pairBtn')?.addEventListener('click', () => sendHello($('pinInput').value));
-  $('quickPinBtn')?.addEventListener('click', () => sendHello($('quickPinInput').value));
-  $('reconnectBtn')?.addEventListener('click', () => connect());
-  $('releaseInputsBtn')?.addEventListener('click', () => { releaseAllInputs(); showToast('All inputs reset.'); });
+  function syncPinInputs(source) {
+    const val = source.value;
+    if ($('pinInput') && $('pinInput') !== source) $('pinInput').value = val;
+    if ($('quickPinInput') && $('quickPinInput') !== source) $('quickPinInput').value = val;
+  }
+  function submitPin(sourceEl) {
+    if (isPairPending) {
+      showToast('Already waiting for approval on your PC.');
+      return;
+    }
+    const val = (sourceEl ? sourceEl.value : ($('pinInput')?.value || '')).trim();
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      if (val) {
+        try { sessionStorage.setItem(STORAGE.pin, val); } catch {}
+      }
+      connect(true);
+    } else {
+      sendHello(val, true);
+    }
+  }
+  $('pinInput')?.addEventListener('input', (e) => syncPinInputs(e.target));
+  $('quickPinInput')?.addEventListener('input', (e) => syncPinInputs(e.target));
+  $('pinInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); submitPin(e.target); }
+  });
+  $('quickPinInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); submitPin(e.target); }
+  });
+  $('pairBtn')?.addEventListener('click', () => submitPin($('pinInput')));
+  $('quickPinBtn')?.addEventListener('click', () => submitPin($('quickPinInput')));
+  $('reconnectBtn')?.addEventListener('click', () => connect(true));
+  $('releaseInputsBtn')?.addEventListener('click', () => {
+    cancelRunningMacro();
+    releaseAllInputs();
+    showToast('All inputs reset.');
+  });
 
   $('hapticsToggleBtn')?.addEventListener('click', () => {
     settings.haptics = !settings.haptics;
@@ -1995,8 +2702,10 @@
     });
   });
 
-  $('copyLogBtn')?.addEventListener('click', () => {
-    navigator.clipboard?.writeText(diagLines.join('\n')).then(() => showToast('Log copied.')).catch(() => {});
+  $('copyLogBtn')?.addEventListener('click', async () => {
+    const text = diagLines.join('\n');
+    const ok = await copyToClipboard(text);
+    showToast(ok ? 'Log copied.' : 'Copy blocked — select log text manually.');
   });
   $('clearLogBtn')?.addEventListener('click', () => { diagLines.length = 0; $('diagLog').textContent = ''; });
 
@@ -2026,14 +2735,38 @@
     $('installCard')?.classList.add('hidden');
   });
 
-  window.addEventListener('blur', releaseAllInputs);
-  document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAllInputs(); });
-
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  function maybeResumeConnection() {
+    if (document.hidden || suppressReconnect) return;
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      reconnectAttempts = 0;
+      connect(false);
+    } else if (ws.readyState === WebSocket.OPEN && Date.now() - lastPongAt > 8000) {
+      send({ t: 'ping', ts: Date.now() });
+    }
+    if (authenticated) acquireWakeLock();
   }
 
-  logDiag('INIT', 'FlipPad Web Controller v1.0.2 ready');
-  refreshInfo();
-  connect();
+  window.addEventListener('blur', releaseAllInputs);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      cancelRunningMacro();
+      releaseAllInputs();
+      releaseWakeLock();
+    } else {
+      maybeResumeConnection();
+    }
+  });
+  window.addEventListener('pageshow', (e) => {
+    if (e.persisted) maybeResumeConnection();
+  });
+  window.addEventListener('online', maybeResumeConnection);
+
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('/sw.js')
+      .then((reg) => { try { reg.update(); } catch {} })
+      .catch(() => {});
+  }
+
+  logDiag('INIT', 'FlipPad Web Controller v1.0.3 ready');
+  refreshInfo().finally(() => connect(false));
 })();

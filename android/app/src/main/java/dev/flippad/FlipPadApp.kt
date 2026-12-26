@@ -33,7 +33,7 @@ class FlipPadApp : Application() {
     }
 
     override fun onTerminate() {
-        motionEngine.stop()
+        motionEngine.release()
         keySound.release()
         hub.release()
         bluetooth.shutdown()

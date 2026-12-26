@@ -9,39 +9,63 @@ import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
+import android.os.SystemClock
 import android.view.Display
 import android.view.Surface
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.hypot
-import kotlin.math.min
-import kotlin.math.sign
 import kotlin.math.sqrt
 
 /**
- * Low-latency, zero-FPS-drop hardware motion engine for:
- * - Gyro Air-Mouse & FPS Gyro Aim (Player-Space gravity-projected yaw/roll + local pitch,
- *   One-Euro adaptive smoothing + tightening, dedicated HandlerThread off Main UI thread)
+ * Low-latency hardware motion engine for:
+ * - Gyro Air-Mouse & FPS Gyro Aim (Player-Space gravity-projected yaw + local pitch in deg/s,
+ *   3-axis device-frame stillness-gated bias calibration, One-Euro adaptive smoothing + tightening,
+ *   zero-boxing primitive listener on dedicated HandlerThread off Main UI thread)
  * - Gimbal-lock-free Tilt Steering (Quaternion Swing-Twist from TYPE_GAME_ROTATION_VECTOR,
- *   or pitch-invariant atan2 gravity projection from TYPE_GRAVITY / TYPE_ACCELEROMETER)
+ *   or pitch-invariant negated atan2 gravity projection from TYPE_GRAVITY / TYPE_ACCELEROMETER)
  *
- * Automatically detects budget OEM pseudo-gyros (e.g., MediaTek AK09918-pseudo-gyro)
- * and prefers smooth sensor-fused TYPE_GAME_ROTATION_VECTOR / TYPE_GRAVITY instead.
+ * Strictly splits air-mouse availability (`hardwareGyro || gameRotSensor`) from tilt-steering
+ * availability (`gameRotSensor || gravitySensor || accelSensor`) so accelerometer-only devices
+ * never advertise or emit broken horizontal-only air-mouse deltas.
  */
 class MotionEngine(
     context: Context,
     private val filter: MotionFilter = MotionFilter(),
 ) : SensorEventListener {
 
-    enum class SensorKind { NONE, GYROSCOPE, GAME_ROTATION_VECTOR, ACCELEROMETER }
+    enum class SensorKind(val label: String) {
+        NONE("NO SENSOR"),
+        GYROSCOPE("GYROSCOPE"),
+        GAME_ROTATION_VECTOR("ROT VECTOR"),
+        ACCELEROMETER("TILT-ONLY"),
+    }
+
+    enum class SensorHealth(val label: String) {
+        NO_SENSOR("NO SENSOR"),
+        REGISTER_FAILED("REG FAIL"),
+        UNRELIABLE("UNRELIABLE"),
+        NO_DATA("STALLED"),
+        CALIBRATING("CALIBRATING"),
+        OK("OK"),
+    }
+
+    enum class CalibrationEvent {
+        DONE,
+        MOVED_ABORTED,
+        RECENTERED,
+    }
+
+    /** Zero-boxing primitive callback invoked directly on the `FlipPad-Sensors` HandlerThread. */
+    fun interface MotionDeltaListener {
+        fun onMotionDelta(degX: Float, degY: Float)
+    }
+
+    fun interface CalibrationListener {
+        fun onCalibrationEvent(event: CalibrationEvent)
+    }
 
     private val appContext = context.applicationContext
     private val sensorManager = appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -53,14 +77,28 @@ class MotionEngine(
     private val accelSensor: Sensor?
     val sensorKind: SensorKind
 
+    val airMouseAvailable: Boolean
+        get() = hardwareGyro != null || gameRotSensor != null
+
+    val tiltSteeringAvailable: Boolean
+        get() = gameRotSensor != null || gravitySensor != null || accelSensor != null
+
+    val isAvailable: Boolean
+        get() = airMouseAvailable || tiltSteeringAvailable
+
+    private val lifecycleLock = Any()
+    private val stateLock = Any()
+
     private var sensorThread: HandlerThread? = null
     private var sensorHandler: Handler? = null
+    private var activeAirMouse = false
+    private var activeTiltSteering = false
 
-    private val _motionDeltas = MutableSharedFlow<Pair<Float, Float>>(
-        extraBufferCapacity = 32,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
-    )
-    val motionDeltas: Flow<Pair<Float, Float>> = _motionDeltas.asSharedFlow()
+    @Volatile
+    private var deltaListener: MotionDeltaListener? = null
+
+    @Volatile
+    private var calibrationListener: CalibrationListener? = null
 
     private val _steeringAngle = MutableStateFlow(0f)
     val steeringAngle: StateFlow<Float> = _steeringAngle.asStateFlow()
@@ -68,41 +106,64 @@ class MotionEngine(
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
-    // Adaptive One-Euro filters (zero tremor at low speed, zero lag on fast flicks/counter-steering)
-    private val aimFilterX = OneEuroFilter(minCutoff = 1.5f, beta = 0.08f, dCutoff = 1.0f)
-    private val aimFilterY = OneEuroFilter(minCutoff = 1.5f, beta = 0.08f, dCutoff = 1.0f)
+    private val _sensorHealth = MutableStateFlow(SensorHealth.NO_SENSOR)
+    val sensorHealth: StateFlow<SensorHealth> = _sensorHealth.asStateFlow()
+
+    // One-Euro filters tuned for deg/s angular velocity (Casiez CHI 2012 + GyroWiki):
+    // low minCutoff kills resting tremor; moderate beta locks near 1:1 on fast flicks.
+    private val aimFilterX = OneEuroFilter(minCutoff = 0.7f, beta = 0.015f, dCutoff = 1.5f)
+    private val aimFilterY = OneEuroFilter(minCutoff = 0.7f, beta = 0.015f, dCutoff = 1.5f)
     private val steerAngleFilter = OneEuroFilter(minCutoff = 1.0f, beta = 0.04f, dCutoff = 1.0f)
 
-    private val calibrator = MotionFilter.BiasCalibrator(targetSamples = 25)
-    @Volatile
+    // 3-axis raw device-frame gyro bias calibrator (rad/s) with stillness variance gate
+    private val calibrator = MotionFilter.BiasCalibrator3Axis(
+        targetSamples = CALIBRATION_SAMPLE_COUNT,
+        maxStdDevRadPerSec = CALIBRATION_MAX_STDDEV_RAD_S,
+    )
+    private val gyroBiasDev = FloatArray(3)
+    private val candidateBiasDev = FloatArray(3)
     private var calibrationRequested = false
-    @Volatile
-    private var activeDeadzone: Float = filter.config.deadzone
 
     @Volatile
+    private var activeDeadzoneDegPerSec: Float = filter.config.deadzone
+
+    @Volatile
+    private var activeTiltMaxAngleDeg: Float = 38f
+
+    @Volatile
+    private var activeTiltDeadzoneDeg: Float = 2.5f
+
     private var lastGyroTsNs = 0L
-    @Volatile
     private var lastRotTsNs = 0L
-    @Volatile
+    private var lastGravTsNs = 0L
     private var lastSteerEmitNs = 0L
-    @Volatile
     private var lastEmittedSteer = 0f
+    private var lastUnwrappedSteerDeg = 0f
+    private var hasUnwrappedSteer = false
 
-    // Pre-allocated quaternion & gravity buffers (zero heap allocation inside onSensorChanged)
+    @Volatile
+    private var cachedRotation = Surface.ROTATION_0
+
+    @Volatile
+    private var lastEventElapsedMs = 0L
+
+    private var gyroUnreliable = false
+    private var attitudeUnreliable = false
+    private var pendingDeltaX = 0f
+    private var pendingDeltaY = 0f
+
+    // Pre-allocated quaternion, rotation-delta & gravity buffers (zero heap alloc inside onSensorChanged)
     private val qCurr = FloatArray(4)
     private val qPrev = FloatArray(4)
     private val qRef = FloatArray(4)
+    private val deltaRotVec = FloatArray(3)
     private var hasPrevQuat = false
     private var hasRefQuat = false
 
     // Normalized gravity vector in screen-aligned coordinates for Player-Space yaw projection
-    @Volatile
     private var gravX = 0f
-    @Volatile
     private var gravY = 0f
-    @Volatile
     private var gravZ = 1f
-    @Volatile
     private var hasGravity = false
 
     // Filtered accelerometer gravity fallback (low-pass alpha = 0.82)
@@ -113,6 +174,49 @@ class MotionEngine(
     private var gravZeroAngleRad = 0f
     private var hasGravZero = false
 
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            val nextRot = readCurrentDisplayRotation()
+            synchronized(stateLock) {
+                if (nextRot != cachedRotation) {
+                    cachedRotation = nextRot
+                    // Automatic re-zero on ROTATION_90 <-> ROTATION_270 flips (keeps 3-axis gyro bias!)
+                    resetOrientationLocked()
+                }
+            }
+        }
+    }
+
+    private val watchdogRunnable = object : Runnable {
+        override fun run() {
+            val handler: Handler?
+            synchronized(lifecycleLock) {
+                if (!_isRunning.value) return
+                handler = sensorHandler
+            }
+            val nowMs = SystemClock.elapsedRealtime()
+            val stalled = lastEventElapsedMs > 0L && (nowMs - lastEventElapsedMs) > WATCHDOG_TIMEOUT_MS
+            if (stalled) {
+                val shouldEmitStall = synchronized(stateLock) {
+                    if (!calibrationRequested) {
+                        lastEmittedSteer = 0f
+                        _steeringAngle.value = 0f
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldEmitStall) {
+                    _sensorHealth.value = SensorHealth.NO_DATA
+                }
+            }
+            handler?.postDelayed(this, WATCHDOG_INTERVAL_MS)
+        }
+    }
+
     init {
         val rawGyro = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
         val uncalGyro = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
@@ -120,7 +224,12 @@ class MotionEngine(
         val grav = sensorManager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
         val accel = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
-        val realGyro = isLikelyRealHardwareGyro(rawGyro, uncalGyro, rotVec)
+        val realGyro = rawGyro != null && isLikelyRealHardwareGyro(
+            name = rawGyro.name.orEmpty(),
+            vendor = rawGyro.vendor.orEmpty(),
+            hasUncalGyro = uncalGyro != null,
+            hasRotVec = rotVec != null,
+        )
         hardwareGyro = if (realGyro) rawGyro else null
         gameRotSensor = rotVec
         gravitySensor = grav
@@ -132,227 +241,433 @@ class MotionEngine(
             gravitySensor != null || accelSensor != null -> SensorKind.ACCELEROMETER
             else -> SensorKind.NONE
         }
+        _sensorHealth.value = if (isAvailable) SensorHealth.OK else SensorHealth.NO_SENSOR
     }
 
-    private fun isLikelyRealHardwareGyro(
-        gyro: Sensor?,
-        uncalGyro: Sensor?,
-        rotVec: Sensor?,
-    ): Boolean {
-        if (gyro == null) return false
-        val nameVendor = "${gyro.name} ${gyro.vendor}".lowercase()
-        if (nameVendor.contains("pseudo") ||
-            nameVendor.contains("virtual") ||
-            nameVendor.contains("dummy") ||
-            nameVendor.contains("emulat")
-        ) {
-            return false
-        }
-        // On some budget MediaTek phones, TYPE_GYROSCOPE_UNCALIBRATED is absent when emulated
-        if (uncalGyro == null && rotVec != null) {
-            return false
-        }
-        return true
+    fun setMotionDeltaListener(listener: MotionDeltaListener?) {
+        deltaListener = listener
     }
 
-    val isAvailable: Boolean
-        get() = sensorKind != SensorKind.NONE
+    fun setCalibrationListener(listener: CalibrationListener?) {
+        calibrationListener = listener
+    }
 
     fun updateConfig(
         sensitivity: Float,
-        deadzone: Float,
+        deadzoneDegPerSec: Float,
+        invertX: Boolean = filter.config.invertX,
+        invertY: Boolean = filter.config.invertY,
+        tiltMaxAngleDeg: Float = activeTiltMaxAngleDeg,
+        tiltDeadzoneDeg: Float = activeTiltDeadzoneDeg,
         antiDeadzone: Float = filter.config.antiDeadzone,
         exponent: Float = filter.config.exponent,
     ) {
-        activeDeadzone = deadzone.coerceIn(0f, 0.35f)
+        activeDeadzoneDegPerSec = deadzoneDegPerSec.takeIf { it.isFinite() }?.coerceIn(0f, 10f) ?: 1.5f
+        activeTiltMaxAngleDeg = tiltMaxAngleDeg.takeIf { it.isFinite() }?.coerceIn(15f, 80f) ?: 38f
+        activeTiltDeadzoneDeg = tiltDeadzoneDeg.takeIf { it.isFinite() }?.coerceIn(0f, 15f) ?: 2.5f
         filter.config = filter.config.copy(
             sensitivity = sensitivity,
-            deadzone = deadzone,
+            deadzone = activeDeadzoneDegPerSec,
             antiDeadzone = antiDeadzone,
             exponent = exponent,
+            invertX = invertX,
+            invertY = invertY,
         )
     }
 
     /**
      * Starts sensor streaming on a dedicated background HandlerThread at 100Hz (10,000 us,
-     * safely <= 200Hz so Android 12+ never throws SecurityException without HIGH_SAMPLING_RATE_SENSORS).
+     * floor 5,001 us so rate stays strictly < 200Hz and API 31+ safe without
+     * HIGH_SAMPLING_RATE_SENSORS).
+     *
+     * Registers only the sensors needed for the active role (e.g. skips `hardwareGyro` when
+     * driving tilt-steering only in RACING preset).
+     * Returns `true` if registration succeeded.
      */
-    fun start(samplingPeriodUs: Int = 10_000) {
-        val mgr = sensorManager ?: return
-        if (!isAvailable || _isRunning.value) return
-
-        val thread = sensorThread ?: HandlerThread(
-            "FlipPad-Sensors",
-            Process.THREAD_PRIORITY_MORE_FAVORABLE,
-        ).also {
-            it.start()
-            sensorThread = it
-            sensorHandler = Handler(it.looper)
+    fun start(
+        includeAirMouse: Boolean = airMouseAvailable,
+        includeTiltSteering: Boolean = tiltSteeringAvailable,
+        samplingPeriodUs: Int = 10_000,
+    ): Boolean {
+        val mgr = sensorManager ?: run {
+            _sensorHealth.value = SensorHealth.NO_SENSOR
+            return false
         }
-        val handler = sensorHandler ?: Handler(thread.looper).also { sensorHandler = it }
-
-        resetInternalState()
-
-        val period = samplingPeriodUs.coerceAtLeast(5_000)
-        when (sensorKind) {
-            SensorKind.GYROSCOPE -> {
-                hardwareGyro?.let { mgr.registerListener(this, it, period, 0, handler) }
-                // Register game rotation vector (or gravity/accel) alongside gyro for absolute tilt steering + Player Space
-                val attSensor = gameRotSensor ?: gravitySensor ?: accelSensor
-                attSensor?.let { mgr.registerListener(this, it, 16_000, 0, handler) }
-            }
-            SensorKind.GAME_ROTATION_VECTOR -> {
-                gameRotSensor?.let { mgr.registerListener(this, it, period, 0, handler) }
-            }
-            SensorKind.ACCELEROMETER -> {
-                val tiltSensor = gravitySensor ?: accelSensor
-                tiltSensor?.let { mgr.registerListener(this, it, period, 0, handler) }
-            }
-            SensorKind.NONE -> return
+        val wantAirMouse = includeAirMouse && airMouseAvailable
+        val wantTilt = includeTiltSteering && tiltSteeringAvailable
+        if (!wantAirMouse && !wantTilt) {
+            stop()
+            if (!isAvailable) _sensorHealth.value = SensorHealth.NO_SENSOR
+            return false
         }
-        _isRunning.value = true
+
+        synchronized(lifecycleLock) {
+            if (_isRunning.value && activeAirMouse == wantAirMouse && activeTiltSteering == wantTilt) {
+                return true
+            }
+            if (_isRunning.value) {
+                unregisterAllLocked(mgr)
+            }
+
+            val thread = sensorThread ?: HandlerThread(
+                "FlipPad-Sensors",
+                Process.THREAD_PRIORITY_MORE_FAVORABLE,
+            ).also {
+                it.start()
+                sensorThread = it
+                sensorHandler = Handler(it.looper)
+            }
+            val handler = sensorHandler ?: Handler(thread.looper).also { sensorHandler = it }
+
+            synchronized(stateLock) {
+                cachedRotation = readCurrentDisplayRotation()
+                resetInternalStateLocked()
+            }
+
+            val period = clampSamplingPeriodUs(samplingPeriodUs)
+            var primaryOk = true
+            var anyRegistered = false
+
+            if (wantAirMouse) {
+                when {
+                    hardwareGyro != null -> {
+                        val ok = mgr.registerListener(this, hardwareGyro, period, 0, handler)
+                        if (!ok) {
+                            primaryOk = false
+                        } else {
+                            anyRegistered = true
+                            val attSensor = gameRotSensor ?: gravitySensor ?: accelSensor
+                            if (attSensor != null) {
+                                val attPeriod = if (wantTilt) period else 16_000
+                                mgr.registerListener(this, attSensor, attPeriod, 0, handler)
+                            }
+                        }
+                    }
+                    gameRotSensor != null -> {
+                        val ok = mgr.registerListener(this, gameRotSensor, period, 0, handler)
+                        if (!ok) primaryOk = false else anyRegistered = true
+                    }
+                    else -> primaryOk = false
+                }
+            } else {
+                // Tilt-steering only (e.g. RACING preset): never wake hardware gyro!
+                val tiltSensor = gameRotSensor ?: gravitySensor ?: accelSensor
+                if (tiltSensor != null) {
+                    val ok = mgr.registerListener(this, tiltSensor, period, 0, handler)
+                    if (!ok) primaryOk = false else anyRegistered = true
+                } else {
+                    primaryOk = false
+                }
+            }
+
+            if (!primaryOk || !anyRegistered) {
+                mgr.unregisterListener(this)
+                activeAirMouse = false
+                activeTiltSteering = false
+                _isRunning.value = false
+                _steeringAngle.value = 0f
+                _sensorHealth.value = SensorHealth.REGISTER_FAILED
+                return false
+            }
+
+            activeAirMouse = wantAirMouse
+            activeTiltSteering = wantTilt
+            lastEventElapsedMs = SystemClock.elapsedRealtime()
+            _isRunning.value = true
+            _sensorHealth.value = SensorHealth.OK
+
+            runCatching {
+                displayManager?.registerDisplayListener(displayListener, handler)
+            }
+            handler.removeCallbacks(watchdogRunnable)
+            handler.postDelayed(watchdogRunnable, WATCHDOG_INTERVAL_MS)
+            return true
+        }
     }
 
     fun stop() {
-        val mgr = sensorManager
-        if (mgr != null && _isRunning.value) {
-            mgr.unregisterListener(this)
+        synchronized(lifecycleLock) {
+            sensorHandler?.removeCallbacks(watchdogRunnable)
+            sensorManager?.let { unregisterAllLocked(it) }
+            activeAirMouse = false
+            activeTiltSteering = false
+            _isRunning.value = false
+            lastEventElapsedMs = 0L
         }
-        _isRunning.value = false
-        resetInternalState()
+        synchronized(stateLock) {
+            resetInternalStateLocked()
+        }
         _steeringAngle.value = 0f
+        if (!isAvailable) {
+            _sensorHealth.value = SensorHealth.NO_SENSOR
+        } else if (_sensorHealth.value != SensorHealth.REGISTER_FAILED) {
+            _sensorHealth.value = SensorHealth.OK
+        }
     }
 
-    fun calibrate() {
+    /**
+     * Starts a stillness-gated 3-axis raw device-frame gyro bias calibration (~300ms at 100Hz).
+     * When running without hardware gyro (rotation-vector or tilt-only), snaps orientation immediately.
+     */
+    fun calibrateGyroBias() {
+        var emitRecentered = false
         val action = Runnable {
-            calibrator.reset()
-            calibrationRequested = true
-            hasRefQuat = false
-            hasPrevQuat = false
-            hasGravZero = false
-            aimFilterX.reset(0f)
-            aimFilterY.reset(0f)
-            steerAngleFilter.reset(0f)
-            lastEmittedSteer = 0f
-            _steeringAngle.value = 0f
+            synchronized(stateLock) {
+                if (hardwareGyro != null && activeAirMouse) {
+                    calibrator.reset()
+                    calibrationRequested = true
+                    aimFilterX.reset(0f)
+                    aimFilterY.reset(0f)
+                    _sensorHealth.value = SensorHealth.CALIBRATING
+                } else {
+                    resetOrientationLocked()
+                    emitRecentered = true
+                }
+            }
+            if (emitRecentered) {
+                calibrationListener?.onCalibrationEvent(CalibrationEvent.RECENTERED)
+            }
         }
-        val handler = sensorHandler
-        if (_isRunning.value && handler != null) {
+        postOrRun(action)
+    }
+
+    /**
+     * Instant 1-tap orientation recenter (snaps `qRef` / `gravZeroAngleRad` and resets filters)
+     * without touching 3-axis gyro bias or requiring the phone to be held still.
+     */
+    fun recenterOrientation() {
+        val action = Runnable {
+            synchronized(stateLock) {
+                resetOrientationLocked()
+            }
+            calibrationListener?.onCalibrationEvent(CalibrationEvent.RECENTERED)
+        }
+        postOrRun(action)
+    }
+
+    /** Kept for backward compatibility; runs bias calibration when hardware gyro is active. */
+    fun calibrate() = calibrateGyroBias()
+
+    fun release() {
+        stop()
+        synchronized(lifecycleLock) {
+            sensorThread?.quitSafely()
+            sensorThread = null
+            sensorHandler = null
+        }
+        deltaListener = null
+        calibrationListener = null
+    }
+
+    private fun unregisterAllLocked(mgr: SensorManager) {
+        mgr.unregisterListener(this)
+        runCatching {
+            displayManager?.unregisterDisplayListener(displayListener)
+        }
+    }
+
+    private fun postOrRun(action: Runnable) {
+        val handler = synchronized(lifecycleLock) {
+            if (_isRunning.value) sensorHandler else null
+        }
+        if (handler != null) {
             handler.post(action)
         } else {
             action.run()
         }
     }
 
-    fun release() {
-        stop()
-        sensorThread?.quitSafely()
-        sensorThread = null
-        sensorHandler = null
-    }
-
-    private fun resetInternalState() {
+    private fun resetInternalStateLocked() {
         lastGyroTsNs = 0L
         lastRotTsNs = 0L
+        lastGravTsNs = 0L
         lastSteerEmitNs = 0L
         lastEmittedSteer = 0f
+        lastUnwrappedSteerDeg = 0f
+        hasUnwrappedSteer = false
         hasPrevQuat = false
         hasRefQuat = false
         hasGravity = false
         hasLpAccel = false
         hasGravZero = false
+        gravX = 0f; gravY = 0f; gravZ = 1f
         aimFilterX.reset(0f)
         aimFilterY.reset(0f)
         steerAngleFilter.reset(0f)
         calibrator.reset()
+        calibrationRequested = false
+        gyroBiasDev[0] = 0f; gyroBiasDev[1] = 0f; gyroBiasDev[2] = 0f
+        filter.clearCalibration()
+        gyroUnreliable = false
+        attitudeUnreliable = false
     }
 
-    private fun currentDisplayRotation(): Int {
+    private fun resetOrientationLocked() {
+        hasRefQuat = false
+        hasPrevQuat = false
+        hasGravZero = false
+        hasGravity = false
+        lastUnwrappedSteerDeg = 0f
+        hasUnwrappedSteer = false
+        lastRotTsNs = 0L
+        lastGravTsNs = 0L
+        lastGyroTsNs = 0L
+        aimFilterX.reset(0f)
+        aimFilterY.reset(0f)
+        steerAngleFilter.reset(0f)
+        lastEmittedSteer = 0f
+        _steeringAngle.value = 0f
+    }
+
+    private fun readCurrentDisplayRotation(): Int {
         return runCatching {
             displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
         }.getOrDefault(Surface.ROTATION_0)
     }
 
+    private fun updateHealthFromFlagsLocked() {
+        val next = when {
+            calibrationRequested -> SensorHealth.CALIBRATING
+            (activeAirMouse && gyroUnreliable) || (activeTiltSteering && attitudeUnreliable) ->
+                SensorHealth.UNRELIABLE
+            else -> SensorHealth.OK
+        }
+        _sensorHealth.value = next
+    }
+
     override fun onSensorChanged(event: SensorEvent) {
-        when (event.sensor.type) {
-            Sensor.TYPE_GYROSCOPE -> handleHardwareGyro(event)
-            Sensor.TYPE_GAME_ROTATION_VECTOR -> handleGameRotationVector(event)
-            Sensor.TYPE_GRAVITY -> handleGravityVector(event, isRawAccel = false)
-            Sensor.TYPE_ACCELEROMETER -> handleGravityVector(event, isRawAccel = true)
+        lastEventElapsedMs = SystemClock.elapsedRealtime()
+        val emitDegX: Float
+        val emitDegY: Float
+        var calEvent: CalibrationEvent? = null
+        synchronized(stateLock) {
+            if (_sensorHealth.value == SensorHealth.NO_DATA) {
+                updateHealthFromFlagsLocked()
+            }
+            when (event.sensor.type) {
+                Sensor.TYPE_GYROSCOPE -> {
+                    calEvent = handleHardwareGyroLocked(event)
+                }
+                Sensor.TYPE_GAME_ROTATION_VECTOR -> handleGameRotationVectorLocked(event)
+                Sensor.TYPE_GRAVITY -> handleGravityVectorLocked(event, isRawAccel = false)
+                Sensor.TYPE_ACCELEROMETER -> handleGravityVectorLocked(event, isRawAccel = true)
+            }
+            emitDegX = pendingDeltaX
+            emitDegY = pendingDeltaY
+            pendingDeltaX = 0f
+            pendingDeltaY = 0f
+        }
+        calEvent?.let { calibrationListener?.onCalibrationEvent(it) }
+        if (emitDegX != 0f || emitDegY != 0f) {
+            deltaListener?.onMotionDelta(emitDegX, emitDegY)
         }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
-        if (accuracy == SensorManager.SENSOR_STATUS_UNRELIABLE) {
-            lastEmittedSteer = 0f
-            _steeringAngle.value = 0f
-        }
-    }
-
-    private fun handleHardwareGyro(event: SensorEvent) {
-        if (event.values.size < 3) return
-        val rot = currentDisplayRotation()
-        // Remap device angular velocity (rad/s) into current screen coordinates
-        val (sx, sy, sz) = MotionMath.remapToScreen(
-            event.values[0],
-            event.values[1],
-            event.values[2],
-            rot,
-        )
-
-        // Player-Space yaw (combines screen Y-yaw and Z-roll guided by gravity) + pure local pitch (sx)
-        val rawYawRate: Float = if (hasGravity) {
-            val worldYaw = sy * gravY + sz * gravZ
-            val combinedMag = hypot(sy, sz)
-            // yawRelaxFactor = 1.41f (+/-45 deg freedom buffer from GyroWiki / GamepadMotionHelpers)
-            val playerYaw = sign(worldYaw) * min(abs(worldYaw) * 1.41f, combinedMag)
-            -playerYaw
-        } else {
-            // Fallback when gravity not yet sampled: blend Z and Y cleanly
-            -(sz * 0.75f + sy * 0.66f)
-        }
-        val rawPitchRate = -sx
-
-        if (calibrationRequested) {
-            lastGyroTsNs = event.timestamp
-            val bias = calibrator.addSample(rawYawRate, rawPitchRate)
-            if (bias != null) {
-                filter.setCalibrationOffset(bias.first, bias.second)
-                calibrationRequested = false
+        if (sensor == null) return
+        val unreliable = accuracy == SensorManager.SENSOR_STATUS_UNRELIABLE
+        synchronized(stateLock) {
+            if (sensor.type == Sensor.TYPE_GYROSCOPE) {
+                gyroUnreliable = unreliable
+            } else {
+                attitudeUnreliable = unreliable
+                if (unreliable) {
+                    lastEmittedSteer = 0f
+                    _steeringAngle.value = 0f
+                }
             }
-            return
-        }
-
-        val prevTs = lastGyroTsNs
-        lastGyroTsNs = event.timestamp
-        if (prevTs == 0L) return
-        val dt = ((event.timestamp - prevTs) * 1e-9f).coerceIn(0.001f, 0.1f)
-
-        val calYaw = rawYawRate - filter.offsetX
-        val calPitch = rawPitchRate - filter.offsetY
-
-        // Adaptive One-Euro filtering (zero jitter at rest, zero lag on flicks)
-        val smoothYaw = aimFilterX.filter(calYaw, event.timestamp)
-        val smoothPitch = aimFilterY.filter(calPitch, event.timestamp)
-
-        // Tightening threshold (smooth quadratic damping below threshold instead of hard cutoff snap)
-        val tightThreshold = activeDeadzone.coerceIn(0f, 0.25f) * 1.5f
-        val (ty, tp) = MotionMath.applyTightening(smoothYaw, smoothPitch, tightThreshold)
-
-        // Emit angular displacement in degrees (unclamped so fast 180-deg flicks never hit a ceiling!)
-        val degX = ty * dt * (180f / PI.toFloat())
-        val degY = tp * dt * (180f / PI.toFloat())
-        if (abs(degX) > 1e-4f || abs(degY) > 1e-4f) {
-            _motionDeltas.tryEmit(degX to degY)
+            if (_isRunning.value) {
+                updateHealthFromFlagsLocked()
+            }
         }
     }
 
-    private fun handleGameRotationVector(event: SensorEvent) {
-        SensorManager.getQuaternionFromVector(qCurr, event.values)
-        val rot = currentDisplayRotation()
+    private fun handleHardwareGyroLocked(event: SensorEvent): CalibrationEvent? {
+        if (!activeAirMouse || event.values.size < 3) return null
+        val rawGx = event.values[0]
+        val rawGy = event.values[1]
+        val rawGz = event.values[2]
+        if (!rawGx.isFinite() || !rawGy.isFinite() || !rawGz.isFinite()) return null
 
-        // Extract gravity vector in device coords from unit quaternion [w, x, y, z]:
-        // World +Z (up) rotated into device frame -> normalize to screen coords for Player Space
+        // Drop duplicate or backwards timestamps
+        val prevTs = lastGyroTsNs
+        if (prevTs != 0L && event.timestamp <= prevTs) return null
+        lastGyroTsNs = event.timestamp
+
+        if (gyroUnreliable) return null
+
+        // 3-axis raw device-frame bias calibration BEFORE remapToScreen & Player-Space projection
+        if (calibrationRequested) {
+            return when (calibrator.addSample(rawGx, rawGy, rawGz, candidateBiasDev)) {
+                MotionFilter.BiasCalibrator3Axis.Status.COLLECTING -> null
+                MotionFilter.BiasCalibrator3Axis.Status.STABLE -> {
+                    System.arraycopy(candidateBiasDev, 0, gyroBiasDev, 0, 3)
+                    calibrationRequested = false
+                    updateHealthFromFlagsLocked()
+                    CalibrationEvent.DONE
+                }
+                MotionFilter.BiasCalibrator3Axis.Status.MOVING -> {
+                    // Abort without overwriting previous bias so permanent drift is never locked
+                    calibrationRequested = false
+                    updateHealthFromFlagsLocked()
+                    CalibrationEvent.MOVED_ABORTED
+                }
+            }
+        }
+
+        if (prevTs == 0L) return null
+        val dt = ((event.timestamp - prevTs) * 1e-9f).coerceAtMost(0.1f)
+        if (!dt.isFinite() || dt <= 0f) return null
+
+        // Subtract rotation-invariant 3-axis device-frame bias BEFORE remapping to screen
+        val calGx = rawGx - gyroBiasDev[0]
+        val calGy = rawGy - gyroBiasDev[1]
+        val calGz = rawGz - gyroBiasDev[2]
+
+        val (sx, sy, sz) = MotionMath.remapToScreen(calGx, calGy, calGz, cachedRotation)
+
+        // Player-Space yaw (drops screen X to avoid pitch bleed) + pure local pitch (-sx)
+        val yawDegPerSec = MotionMath.playerSpaceYawRate(
+            sy = sy,
+            sz = sz,
+            gravY = gravY,
+            gravZ = gravZ,
+            hasGravity = hasGravity,
+        ) * MotionMath.RAD_TO_DEG
+        val pitchDegPerSec = -sx * MotionMath.RAD_TO_DEG
+
+        // Adaptive One-Euro filtering in deg/s
+        val smoothYaw = aimFilterX.filter(yawDegPerSec, event.timestamp)
+        val smoothPitch = aimFilterY.filter(pitchDegPerSec, event.timestamp)
+
+        // Tightening threshold directly in deg/s (decoupled from normalized stick deadzone)
+        val (ty, tp) = MotionMath.applyTightening(smoothYaw, smoothPitch, activeDeadzoneDegPerSec)
+
+        val outYaw = if (filter.config.invertX) -ty else ty
+        val outPitch = if (filter.config.invertY) -tp else tp
+
+        // Emit angular displacement in degrees (unclamped so fast flicks never saturate)
+        val degX = outYaw * dt
+        val degY = outPitch * dt
+        if (abs(degX) > 1e-4f || abs(degY) > 1e-4f) {
+            pendingDeltaX = degX
+            pendingDeltaY = degY
+        }
+        return null
+    }
+
+    private fun handleGameRotationVectorLocked(event: SensorEvent) {
+        if (event.values.size < 3) return
+        val prevTs = lastRotTsNs
+        if (prevTs != 0L && event.timestamp <= prevTs) return
+        lastRotTsNs = event.timestamp
+
+        if (attitudeUnreliable) return
+
+        SensorManager.getQuaternionFromVector(qCurr, event.values)
+        val rot = cachedRotation
+
+        // Extract gravity vector in device coords from unit quaternion [w, x, y, z]
         val qw = qCurr[0]; val qx = qCurr[1]; val qy = qCurr[2]; val qz = qCurr[3]
         val devGx = 2f * (qx * qz - qw * qy)
         val devGy = 2f * (qy * qz + qw * qx)
@@ -364,78 +679,81 @@ class MotionEngine(
         gravZ = sgz / gNorm
         hasGravity = true
 
-        // 1-tap Recenter reference quaternion
-        if (!hasRefQuat || (calibrationRequested && hardwareGyro == null)) {
+        // Instant 1-tap reference quaternion capture
+        if (!hasRefQuat) {
             System.arraycopy(qCurr, 0, qRef, 0, 4)
             hasRefQuat = true
-            if (hardwareGyro == null) {
-                System.arraycopy(qCurr, 0, qPrev, 0, 4)
-                hasPrevQuat = true
-                lastRotTsNs = event.timestamp
-                calibrationRequested = false
-                steerAngleFilter.reset(0f)
-                emitSteeringThrottled(0f, event.timestamp)
-                return
+            System.arraycopy(qCurr, 0, qPrev, 0, 4)
+            hasPrevQuat = true
+            lastUnwrappedSteerDeg = 0f
+            hasUnwrappedSteer = true
+            steerAngleFilter.reset(0f)
+            if (activeTiltSteering) {
+                emitSteeringThrottledLocked(0f, event.timestamp)
             }
+            return
         }
 
-        // Gimbal-lock-free Tilt Steering via Quaternion Swing-Twist around screen-normal Z axis
-        val twistRad = MotionMath.extractRelativeZTwistRad(qRef, qCurr)
-        val rawDeg = -twistRad * (180f / PI.toFloat())
-        val filteredDeg = steerAngleFilter.filter(rawDeg, event.timestamp)
-        val steer = MotionMath.applySteeringCurve(
-            angleDeg = filteredDeg,
-            maxAngleDeg = 38f,
-            deadzoneDeg = 2.5f,
-            exponent = 1.35f,
-        )
-        emitSteeringThrottled(steer, event.timestamp)
+        if (activeTiltSteering) {
+            // Gimbal-lock-free Tilt Steering via Quaternion Swing-Twist around screen-normal Z
+            val twistRad = MotionMath.extractRelativeZTwistRad(qRef, qCurr)
+            val wrappedRawDeg = -twistRad * MotionMath.RAD_TO_DEG
+            filterAndEmitSteeringLocked(wrappedRawDeg, event.timestamp)
+        }
 
-        // If no real hardware gyro exists (e.g. pseudo-gyro), derive smooth gyro aim
-        // from quaternion incremental delta qDelta = qPrev* x qCurr (zero gimbal lock!)
-        if (hardwareGyro == null) {
+        // If no hardware gyro is present and air-mouse is active, derive angular rate from
+        // exact axis-angle quaternion delta `qDelta = qPrev* x qCurr`
+        if (hardwareGyro == null && activeAirMouse) {
             if (!hasPrevQuat) {
                 System.arraycopy(qCurr, 0, qPrev, 0, 4)
                 hasPrevQuat = true
-                lastRotTsNs = event.timestamp
                 return
             }
-            // Enforce hemisphere continuity so q and -q never flip signs
-            val dot = qPrev[0] * qw + qPrev[1] * qx + qPrev[2] * qy + qPrev[3] * qz
-            val signFlip = if (dot < 0f) -1f else 1f
-            val cw = qw * signFlip; val cx = qx * signFlip; val cy = qy * signFlip; val cz = qz * signFlip
-
-            // qDelta = qPrev* * qCurr -> small-angle rotation vector in device coords ≈ 2 * (dx, dy, dz) rad
-            val pw = qPrev[0]; val px = -qPrev[1]; val py = -qPrev[2]; val pz = -qPrev[3]
-            val dqx = pw * cx + px * cw + py * cz - pz * cy
-            val dqy = pw * cy - px * cz + py * cw + pz * cx
-            val dqz = pw * cz + px * cy - py * cx + pz * cw
+            MotionMath.exactDeltaRotationVectorRad(
+                pw = qPrev[0], px = qPrev[1], py = qPrev[2], pz = qPrev[3],
+                cw = qw, cx = qx, cy = qy, cz = qz,
+                out = deltaRotVec,
+            )
             System.arraycopy(qCurr, 0, qPrev, 0, 4)
 
-            val prevTs = lastRotTsNs
-            lastRotTsNs = event.timestamp
             if (prevTs == 0L) return
-            val dt = ((event.timestamp - prevTs) * 1e-9f).coerceIn(0.001f, 0.1f)
+            val dt = ((event.timestamp - prevTs) * 1e-9f).coerceAtMost(0.1f)
+            if (!dt.isFinite() || dt <= 0f) return
 
-            val (dsx, dsy, dsz) = MotionMath.remapToScreen(2f * dqx, 2f * dqy, 2f * dqz, rot)
-            val rateYaw = -(dsy * gravY + dsz * gravZ) / dt
-            val ratePitch = -dsx / dt
+            val (dsx, dsy, dsz) = MotionMath.remapToScreen(deltaRotVec[0], deltaRotVec[1], deltaRotVec[2], rot)
+            val yawDegPerSec = MotionMath.playerSpaceYawRate(
+                sy = dsy / dt,
+                sz = dsz / dt,
+                gravY = gravY,
+                gravZ = gravZ,
+                hasGravity = true,
+            ) * MotionMath.RAD_TO_DEG
+            val pitchDegPerSec = (-dsx / dt) * MotionMath.RAD_TO_DEG
 
-            val smoothYaw = aimFilterX.filter(rateYaw, event.timestamp)
-            val smoothPitch = aimFilterY.filter(ratePitch, event.timestamp)
-            val tightThreshold = activeDeadzone.coerceIn(0f, 0.25f) * 1.5f
-            val (ty, tp) = MotionMath.applyTightening(smoothYaw, smoothPitch, tightThreshold)
+            val smoothYaw = aimFilterX.filter(yawDegPerSec, event.timestamp)
+            val smoothPitch = aimFilterY.filter(pitchDegPerSec, event.timestamp)
+            val (ty, tp) = MotionMath.applyTightening(smoothYaw, smoothPitch, activeDeadzoneDegPerSec)
 
-            val degX = ty * dt * (180f / PI.toFloat())
-            val degY = tp * dt * (180f / PI.toFloat())
+            val outYaw = if (filter.config.invertX) -ty else ty
+            val outPitch = if (filter.config.invertY) -tp else tp
+
+            val degX = outYaw * dt
+            val degY = outPitch * dt
             if (abs(degX) > 1e-4f || abs(degY) > 1e-4f) {
-                _motionDeltas.tryEmit(degX to degY)
+                pendingDeltaX = degX
+                pendingDeltaY = degY
             }
         }
     }
 
-    private fun handleGravityVector(event: SensorEvent, isRawAccel: Boolean) {
+    private fun handleGravityVectorLocked(event: SensorEvent, isRawAccel: Boolean) {
         if (event.values.size < 3) return
+        val prevTs = lastGravTsNs
+        if (prevTs != 0L && event.timestamp <= prevTs) return
+        lastGravTsNs = event.timestamp
+
+        if (attitudeUnreliable) return
+
         val gx: Float
         val gy: Float
         val gz: Float
@@ -454,56 +772,57 @@ class MotionEngine(
             gx = event.values[0]; gy = event.values[1]; gz = event.values[2]
         }
 
-        val rot = currentDisplayRotation()
-        val (sgx, sgy, sgz) = MotionMath.remapToScreen(gx, gy, gz, rot)
+        val (sgx, sgy, sgz) = MotionMath.remapToScreen(gx, gy, gz, cachedRotation)
         val gNorm = sqrt(sgx * sgx + sgy * sgy + sgz * sgz).coerceAtLeast(1e-4f)
         gravX = sgx / gNorm
         gravY = sgy / gNorm
         gravZ = sgz / gNorm
         hasGravity = true
 
-        // If TYPE_GAME_ROTATION_VECTOR is already driving steering, only update gravity for Player Space
-        if (gameRotSensor != null) return
+        // If TYPE_GAME_ROTATION_VECTOR drives steering, only refresh gravity for Player-Space
+        if (gameRotSensor != null || !activeTiltSteering) return
 
-        // Pitch-invariant gravity-plane projection: atan2(sgx, sgy) cancels cos(pitch)!
-        val planeMag = hypot(sgx, sgy)
-        if (planeMag < 1.5f) {
-            // Flat-on-table singularity guard: hold steady instead of snapping atan2
-            return
-        }
-        val rawAngleRad = atan2(sgx.toDouble(), sgy.toDouble()).toFloat()
-        if (!hasGravZero || calibrationRequested) {
+        // Flat-on-table singularity guard
+        if (hypot(sgx, sgy) < 1.5f) return
+
+        val rawAngleRad = kotlin.math.atan2(sgx.toDouble(), sgy.toDouble()).toFloat()
+        if (!hasGravZero) {
             gravZeroAngleRad = rawAngleRad
             hasGravZero = true
-            if (hardwareGyro == null) calibrationRequested = false
+            lastUnwrappedSteerDeg = 0f
+            hasUnwrappedSteer = true
             steerAngleFilter.reset(0f)
-            emitSteeringThrottled(0f, event.timestamp)
+            emitSteeringThrottledLocked(0f, event.timestamp)
             return
         }
 
-        val relRad = MotionMath.wrapAngleRad(rawAngleRad - gravZeroAngleRad)
-        val filteredDeg = steerAngleFilter.filter(relRad * (180f / PI.toFloat()), event.timestamp)
-        val steer = MotionMath.applySteeringCurve(
-            angleDeg = filteredDeg,
-            maxAngleDeg = 38f,
-            deadzoneDeg = 2.5f,
-            exponent = 1.35f,
-        )
-        emitSteeringThrottled(steer, event.timestamp)
-
-        // Fallback air-mouse only if no gyro AND no game rotation vector
-        if (hardwareGyro == null) {
-            if (abs(steer) > 0.02f) {
-                _motionDeltas.tryEmit((steer * 0.45f) to 0f)
-            }
-        }
+        // Negated angle so CW/right turn maps to +lx (matching quaternion -twistRad!)
+        val relRad = MotionMath.gravitySteerAngleRad(sgx, sgy, gravZeroAngleRad)
+        filterAndEmitSteeringLocked(relRad * MotionMath.RAD_TO_DEG, event.timestamp)
+        // NOTE: Never emit fake horizontal-only angle-as-velocity air-mouse deltas here!
     }
 
-    /**
-     * Caps steering StateFlow UI emissions to ~60Hz (16ms) so Compose never recomposes faster
-     * than display refresh, while always emitting exact 0f immediately when centered.
-     */
-    private fun emitSteeringThrottled(steer: Float, timestampNs: Long) {
+    private fun filterAndEmitSteeringLocked(wrappedRawDeg: Float, timestampNs: Long) {
+        val unwrappedDeg = if (!hasUnwrappedSteer) {
+            hasUnwrappedSteer = true
+            wrappedRawDeg
+        } else {
+            MotionMath.unwrapAngleDegDelta(lastUnwrappedSteerDeg, wrappedRawDeg)
+        }
+        lastUnwrappedSteerDeg = unwrappedDeg
+        val filteredUnwrapped = steerAngleFilter.filter(unwrappedDeg, timestampNs)
+        val filteredWrappedDeg = MotionMath.wrapAngleRad(filteredUnwrapped * MotionMath.DEG_TO_RAD) *
+            MotionMath.RAD_TO_DEG
+        val steer = MotionMath.applySteeringCurve(
+            angleDeg = filteredWrappedDeg,
+            maxAngleDeg = activeTiltMaxAngleDeg,
+            deadzoneDeg = activeTiltDeadzoneDeg,
+            exponent = 1.35f,
+        )
+        emitSteeringThrottledLocked(steer, timestampNs)
+    }
+
+    private fun emitSteeringThrottledLocked(steer: Float, timestampNs: Long) {
         val clamped = steer.coerceIn(-1f, 1f)
         val isZeroSnap = clamped == 0f && lastEmittedSteer != 0f
         val elapsedNs = timestampNs - lastSteerEmitNs
@@ -511,6 +830,47 @@ class MotionEngine(
             lastSteerEmitNs = timestampNs
             lastEmittedSteer = clamped
             _steeringAngle.value = clamped
+        }
+    }
+
+    companion object {
+        const val CALIBRATION_SAMPLE_COUNT = 30
+        const val CALIBRATION_MAX_STDDEV_RAD_S = 0.03f
+        const val MIN_SAMPLING_PERIOD_US = 5_001
+        const val WATCHDOG_INTERVAL_MS = 750L
+        const val WATCHDOG_TIMEOUT_MS = 1_500L
+
+        /** Floor at 5,001 us (strictly < 200Hz) to stay API 31+ safe without HIGH_SAMPLING_RATE_SENSORS. */
+        internal fun clampSamplingPeriodUs(requestedUs: Int): Int =
+            requestedUs.coerceAtLeast(MIN_SAMPLING_PERIOD_US)
+
+        /**
+         * Detects explicit pseudo/virtual/emulated gyro sensors while avoiding falsely
+         * downgrading genuine older hardware phones that omit TYPE_GYROSCOPE_UNCALIBRATED.
+         */
+        internal fun isLikelyRealHardwareGyro(
+            name: String,
+            vendor: String,
+            hasUncalGyro: Boolean,
+            hasRotVec: Boolean,
+        ): Boolean {
+            val nameVendor = "$name $vendor".lowercase()
+            if (nameVendor.contains("pseudo") ||
+                nameVendor.contains("virtual") ||
+                nameVendor.contains("dummy") ||
+                nameVendor.contains("emulat")
+            ) {
+                return false
+            }
+            if (!hasUncalGyro && hasRotVec && (
+                    nameVendor.contains("ak09918") ||
+                        nameVendor.contains("fusion") ||
+                        nameVendor.contains("soft")
+                    )
+            ) {
+                return false
+            }
+            return true
         }
     }
 }

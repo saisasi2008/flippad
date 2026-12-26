@@ -67,6 +67,7 @@ import dev.flippad.domain.LinkState
 import dev.flippad.domain.TargetOs
 import dev.flippad.domain.TransportMode
 import dev.flippad.domain.TransportStatus
+import dev.flippad.sensors.MotionEngine
 import dev.flippad.transport.DiscoveredHost
 import dev.flippad.transport.PendingPairApproval
 import dev.flippad.ui.components.HardwareCard
@@ -112,6 +113,11 @@ fun LinkScreen(
     onClearLog: () -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
+    sensorKind: MotionEngine.SensorKind = MotionEngine.SensorKind.GYROSCOPE,
+    sensorHealth: MotionEngine.SensorHealth = MotionEngine.SensorHealth.OK,
+    airMouseAvailable: Boolean = true,
+    tiltSteeringAvailable: Boolean = true,
+    onCalibrateGyro: () -> Unit = {},
 ) {
     val clipboard = LocalClipboardManager.current
     var wifiHostDraft by remember(settings.savedWifiHost) { mutableStateOf(settings.savedWifiHost) }
@@ -884,20 +890,107 @@ fun LinkScreen(
                 range = 0.4f..3.5f,
                 onValueChange = { v -> onUpdateSettings { it.copy(scrollSensitivity = v) } },
             )
-            LabeledSlider(
-                label = "Gyro Sensitivity",
-                valueText = "${String.format("%.1f", settings.gyroSensitivity)}x",
-                value = settings.gyroSensitivity,
-                range = 0.3f..4.0f,
-                onValueChange = { v -> onUpdateSettings { it.copy(gyroSensitivity = v) } },
-            )
-            LabeledSlider(
-                label = "Gyro Deadzone",
-                valueText = String.format("%.2f", settings.gyroDeadzone),
-                value = settings.gyroDeadzone,
-                range = 0.0f..0.25f,
-                onValueChange = { v -> onUpdateSettings { it.copy(gyroDeadzone = v) } },
-            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("MOTION SENSOR", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    MicroBadge(
+                        text = sensorKind.label,
+                        textColor = if (sensorKind == MotionEngine.SensorKind.NONE) FlipPadColors.StatusRed else FlipPadColors.StatusCyan,
+                    )
+                    MicroBadge(
+                        text = sensorHealth.label,
+                        textColor = when (sensorHealth) {
+                            MotionEngine.SensorHealth.OK -> FlipPadColors.StatusGreen
+                            MotionEngine.SensorHealth.CALIBRATING,
+                            MotionEngine.SensorHealth.UNRELIABLE,
+                            -> FlipPadColors.FlipperAmber
+                            MotionEngine.SensorHealth.NO_SENSOR,
+                            MotionEngine.SensorHealth.REGISTER_FAILED,
+                            MotionEngine.SensorHealth.NO_DATA,
+                            -> FlipPadColors.StatusRed
+                        },
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            if (!airMouseAvailable && !tiltSteeringAvailable) {
+                Text(
+                    text = "No motion sensor detected — use Touchpad & virtual sticks.",
+                    color = FlipPadColors.TextMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 9.sp,
+                )
+            } else {
+                if (airMouseAvailable) {
+                    LabeledSlider(
+                        label = "Gyro Sensitivity",
+                        valueText = "${String.format("%.1f", settings.gyroSensitivity)}x",
+                        value = settings.gyroSensitivity,
+                        range = 0.3f..4.0f,
+                        onValueChange = { v -> onUpdateSettings { it.copy(gyroSensitivity = v) } },
+                    )
+                    LabeledSlider(
+                        label = "Gyro Deadzone",
+                        valueText = "${String.format("%.1f", settings.gyroDeadzone)} °/s",
+                        value = settings.gyroDeadzone,
+                        range = 0.0f..10.0f,
+                        onValueChange = { v -> onUpdateSettings { it.copy(gyroDeadzone = v) } },
+                    )
+                    SettingSwitchRow(
+                        label = "Invert Gyro X",
+                        checked = settings.gyroInvertX,
+                        onCheckedChange = { c -> onUpdateSettings { it.copy(gyroInvertX = c) } },
+                    )
+                    SettingSwitchRow(
+                        label = "Invert Gyro Y",
+                        checked = settings.gyroInvertY,
+                        onCheckedChange = { c -> onUpdateSettings { it.copy(gyroInvertY = c) } },
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    TactileButton(
+                        label = if (sensorKind == MotionEngine.SensorKind.GYROSCOPE) {
+                            "CALIBRATE GYRO (HOLD STILL)"
+                        } else {
+                            "RECENTER ORIENTATION"
+                        },
+                        onClick = onCalibrateGyro,
+                        hapticsEnabled = settings.hapticsEnabled,
+                        height = 32.dp,
+                        fontSize = 9.sp,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                } else {
+                    Text(
+                        text = "Tilt-only sensor — Air-Mouse disabled; use Touchpad for cursor.",
+                        color = FlipPadColors.FlipperAmber,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.sp,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
+                if (tiltSteeringAvailable) {
+                    LabeledSlider(
+                        label = "Tilt Max Angle",
+                        valueText = "${settings.tiltMaxAngleDeg.toInt()}°",
+                        value = settings.tiltMaxAngleDeg,
+                        range = 20f..65f,
+                        onValueChange = { v -> onUpdateSettings { it.copy(tiltMaxAngleDeg = v) } },
+                    )
+                    LabeledSlider(
+                        label = "Tilt Deadzone",
+                        valueText = "${String.format("%.1f", settings.tiltDeadzoneDeg)}°",
+                        value = settings.tiltDeadzoneDeg,
+                        range = 0f..10f,
+                        onValueChange = { v -> onUpdateSettings { it.copy(tiltDeadzoneDeg = v) } },
+                    )
+                }
+            }
             LabeledSlider(
                 label = "Chord Timing",
                 valueText = "${settings.chordIntervalMs} ms",

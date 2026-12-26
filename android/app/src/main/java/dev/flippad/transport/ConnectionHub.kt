@@ -86,6 +86,7 @@ class ConnectionHub(
         },
         onHostAuthenticated = { info ->
             val existing = prefs.findHostProfile(hostId = info.hostId, ip = info.ip)
+            val isTailscalePeer = !info.tailscaleIp.isNullOrBlank() && info.ip == info.tailscaleIp
             prefs.upsertHostProfile(
                 HostProfile(
                     id = info.hostId,
@@ -93,7 +94,7 @@ class ConnectionHub(
                     targetOs = existing?.targetOs ?: TargetOs.WINDOWS,
                     btAddress = existing?.btAddress.orEmpty(),
                     btDescriptorProfile = existing?.btDescriptorProfile ?: prefs.currentSettings().descriptorProfile,
-                    lanIp = info.ip,
+                    lanIp = if (isTailscalePeer) existing?.lanIp.orEmpty() else info.ip,
                     tailscaleIp = info.tailscaleIp ?: existing?.tailscaleIp.orEmpty(),
                     port = info.port,
                     wolMac = existing?.wolMac ?: prefs.currentSettings().savedWolMac,
@@ -105,6 +106,10 @@ class ConnectionHub(
                 "HOST",
                 "Saved profile '${info.hostName}' (${info.ip}${if (info.encrypted) ", E2E" else ""}${if (!info.authToken.isNullOrBlank()) ", token saved" else ""})",
             )
+        },
+        onAuthTokenInvalidated = { hostId, ip ->
+            prefs.clearHostAuthToken(hostId = hostId, ip = ip)
+            appendLog("HOST", "Cleared stale auth token for ${hostId ?: ip}")
         },
         onPassiveHostDiscovered = { host ->
             mergeDiscoveredHost(host)
@@ -265,9 +270,9 @@ class ConnectionHub(
             )
         }
         // Preserve existing pinned TOFU fingerprint and authToken so spoofed LAN announcements cannot poison trust.
+        val existing = prefs.findHostProfile(hostId = host.hostId, ip = host.ip)
+        val id = existing?.id ?: host.hostId?.takeIf { it.isNotBlank() } ?: host.ip
         if (!host.fingerprint.isNullOrBlank()) {
-            val existing = prefs.findHostProfile(hostId = host.hostId, ip = host.ip)
-            val id = existing?.id ?: host.hostId?.takeIf { it.isNotBlank() } ?: host.ip
             val pinnedFp = existing?.tofuFingerprint?.takeIf { it.isNotBlank() } ?: host.fingerprint
             prefs.upsertHostProfile(
                 HostProfile(
@@ -283,7 +288,7 @@ class ConnectionHub(
             )
         }
         switchMode(TransportMode.WIFI_UDP)
-        wifi.connect("${host.ip}:${host.port}")
+        wifi.connect("${host.ip}:${host.port}", expectedHostId = id)
     }
 
     fun connectProfile(profile: HostProfile) {
@@ -299,7 +304,7 @@ class ConnectionHub(
             )
         }
         switchMode(TransportMode.WIFI_UDP)
-        wifi.connect("$targetIp:${profile.port}")
+        wifi.connect("$targetIp:${profile.port}", expectedHostId = profile.id)
     }
 
     override fun connect(target: String?) {

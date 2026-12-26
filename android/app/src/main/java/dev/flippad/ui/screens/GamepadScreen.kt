@@ -92,6 +92,8 @@ import dev.flippad.data.GamepadLayoutPresets
 import dev.flippad.data.TrackpadMode
 import dev.flippad.domain.GamepadButtons
 import dev.flippad.domain.GamepadState
+import dev.flippad.sensors.MotionEngine
+import dev.flippad.sensors.MotionMath
 import dev.flippad.ui.components.AnalogStickPad
 import dev.flippad.ui.components.AnalogTriggerPad
 import dev.flippad.ui.components.DPadControl
@@ -237,6 +239,9 @@ fun GamepadScreen(
     onSaveCustomLayout: (String) -> Unit,
     onResetLayout: () -> Unit,
     modifier: Modifier = Modifier,
+    sensorHealth: MotionEngine.SensorHealth = MotionEngine.SensorHealth.OK,
+    sensorKind: MotionEngine.SensorKind = MotionEngine.SensorKind.GYROSCOPE,
+    btGamepadUnsupported: Boolean = false,
 ) {
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val density = LocalDensity.current
@@ -297,14 +302,15 @@ fun GamepadScreen(
         push()
     }
 
-    // Stream live tilt-steering updates in RACING mode without needing another button press.
-    LaunchedEffect(gyroEnabled, layoutPreset) {
+    // Stream live tilt-steering updates in RACING mode (gated on !editMode, always passing 0f!).
+    LaunchedEffect(gyroEnabled, layoutPreset, editMode) {
+        if (editMode) return@LaunchedEffect
         if (!gyroEnabled || layoutPreset != GamepadLayoutPreset.RACING) {
             push()
             return@LaunchedEffect
         }
         snapshotFlow { latestSteering.coerceIn(-1f, 1f) }
-            .distinctUntilChanged { a, b -> abs(a - b) < 0.008f }
+            .distinctUntilChanged { a, b -> MotionMath.isSteeringEquivalent(a, b, 0.008f) }
             .collect { push() }
     }
 
@@ -506,12 +512,39 @@ fun GamepadScreen(
                     fontSize = 9.sp,
                     modifier = Modifier.weight(0.8f),
                 )
+                val isRacingPreset = layoutPreset == GamepadLayoutPreset.RACING
+                val motionAccent = when {
+                    gyroEnabled && (
+                        sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED ||
+                            sensorHealth == MotionEngine.SensorHealth.NO_DATA
+                        ) -> FlipPadColors.StatusRed
+                    gyroEnabled && (
+                        sensorHealth == MotionEngine.SensorHealth.CALIBRATING ||
+                            sensorHealth == MotionEngine.SensorHealth.UNRELIABLE
+                        ) -> FlipPadColors.FlipperAmber
+                    else -> FlipPadColors.StatusCyan
+                }
                 TactileButton(
-                    label = if (gyroEnabled) "GYRO" else "TILT",
+                    label = when {
+                        !gyroAvailable && isRacingPreset -> "NO TILT"
+                        !gyroAvailable -> "NO GYRO"
+                        gyroEnabled && sensorHealth == MotionEngine.SensorHealth.CALIBRATING -> "CAL…"
+                        gyroEnabled && sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED -> "ERR"
+                        gyroEnabled && sensorHealth == MotionEngine.SensorHealth.NO_DATA -> "STALLED"
+                        gyroEnabled && sensorHealth == MotionEngine.SensorHealth.UNRELIABLE -> "UNREL."
+                        gyroEnabled && isRacingPreset -> "TILT ON"
+                        gyroEnabled -> "GYRO"
+                        isRacingPreset -> "TILT"
+                        else -> "GYRO"
+                    },
                     active = gyroEnabled,
-                    accent = FlipPadColors.StatusCyan,
+                    accent = motionAccent,
                     enabled = gyroAvailable,
-                    ledColor = if (gyroEnabled) FlipPadColors.StatusCyan else null,
+                    ledColor = when {
+                        !gyroAvailable -> FlipPadColors.StatusRed.copy(alpha = 0.6f)
+                        gyroEnabled -> motionAccent
+                        else -> null
+                    },
                     onClick = onToggleGyro,
                     hapticsEnabled = hapticsEnabled,
                     height = ctrlHeight,
@@ -547,6 +580,44 @@ fun GamepadScreen(
                     hapticsEnabled = hapticsEnabled,
                     height = ctrlHeight,
                     modifier = Modifier.width(34.dp),
+                )
+            }
+        }
+
+        if (!editMode) {
+            val motionHint: Pair<String, Color>? = when {
+                !gyroAvailable && layoutPreset == GamepadLayoutPreset.RACING ->
+                    "TILT UNAVAILABLE — NO MOTION SENSOR" to FlipPadColors.StatusRed
+                !gyroAvailable && sensorKind == MotionEngine.SensorKind.ACCELEROMETER ->
+                    "GYRO UNAVAILABLE — TILT-ONLY SENSOR (USE TOUCHPAD)" to FlipPadColors.FlipperAmber
+                !gyroAvailable ->
+                    "GYRO UNAVAILABLE — NO GYRO SENSOR" to FlipPadColors.StatusRed
+                gyroEnabled && layoutPreset == GamepadLayoutPreset.RACING && btGamepadUnsupported ->
+                    "BT KB+MOUSE PROFILE: SWITCH TO COMBO ALL FOR TILT STEERING" to FlipPadColors.FlipperAmber
+                gyroEnabled && sensorHealth == MotionEngine.SensorHealth.CALIBRATING ->
+                    "CALIBRATING — HOLD STILL…" to FlipPadColors.FlipperAmber
+                gyroEnabled && sensorHealth == MotionEngine.SensorHealth.NO_DATA ->
+                    "SENSOR STALLED — NO DATA" to FlipPadColors.StatusRed
+                gyroEnabled && sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED ->
+                    "SENSOR REGISTRATION FAILED" to FlipPadColors.StatusRed
+                gyroEnabled && sensorHealth == MotionEngine.SensorHealth.UNRELIABLE ->
+                    "SENSOR UNRELIABLE — MOVE IN FIGURE-8" to FlipPadColors.FlipperAmber
+                else -> null
+            }
+            if (motionHint != null) {
+                Text(
+                    text = motionHint.first,
+                    color = motionHint.second,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 8.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(FlipPadColors.SurfaceCharcoal, RoundedCornerShape(3.dp))
+                        .border(1.dp, motionHint.second.copy(alpha = 0.45f), RoundedCornerShape(3.dp))
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
                 )
             }
         }
@@ -878,15 +949,35 @@ private fun RenderGamepadControl(
     val badge = remapBadgeText(cfg.remap)
 
     when (cfg.id) {
-        GamepadControlId.LEFT_STICK -> AnalogStickPad(
-            label = "LS",
-            externalX = if (gyroEnabled && layoutPreset == GamepadLayoutPreset.RACING) steeringAngle else 0f,
-            size = scaledW,
-            hapticsEnabled = hapticsEnabled,
-            responseExponent = 1.0f,
-            innerDeadzone = 0.08f,
-            onMove = onStickLeft,
-        )
+        GamepadControlId.LEFT_STICK -> {
+            val tiltOwnsLeftStick = gyroEnabled && layoutPreset == GamepadLayoutPreset.RACING
+            Box(modifier = Modifier.size(scaledW, scaledH)) {
+                AnalogStickPad(
+                    label = if (tiltOwnsLeftStick) "TILT" else "LS",
+                    externalX = if (tiltOwnsLeftStick) steeringAngle else 0f,
+                    size = scaledW,
+                    accent = if (tiltOwnsLeftStick) FlipPadColors.StatusCyan else FlipPadColors.FlipperOrange,
+                    hapticsEnabled = hapticsEnabled && !tiltOwnsLeftStick,
+                    responseExponent = 1.0f,
+                    innerDeadzone = 0.08f,
+                    onMove = { x, y -> if (!tiltOwnsLeftStick) onStickLeft(x, y) },
+                )
+                if (tiltOwnsLeftStick) {
+                    // Block manual dragging while tilt steering owns lx
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitPointerEvent().changes.forEach { it.consume() }
+                                    }
+                                }
+                            },
+                    )
+                }
+            }
+        }
         GamepadControlId.RIGHT_STICK -> AnalogStickPad(
             label = "RS",
             size = scaledW,
@@ -1255,7 +1346,7 @@ private fun SteeringGaugeBar(
             )
         }
         Text(
-            text = "STEER ${String.format("%+d%%", (angle.coerceIn(-1f, 1f) * 100).toInt())}",
+            text = "STEER ${String.format("%+d%%", (angle.coerceIn(-1f, 1f) * 100).roundToInt())}",
             color = FlipPadColors.TextPrimary,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,

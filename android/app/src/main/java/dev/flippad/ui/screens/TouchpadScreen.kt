@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -54,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.flippad.domain.MouseButtons
 import dev.flippad.domain.PointerMath
+import dev.flippad.sensors.MotionEngine
 import dev.flippad.ui.components.CornerBracketOverlay
 import dev.flippad.ui.components.HoldTouchButton
 import dev.flippad.ui.components.MicroBadge
@@ -78,6 +80,9 @@ fun TouchpadScreen(
     onToggleGyro: () -> Unit,
     onCalibrateGyro: () -> Unit,
     modifier: Modifier = Modifier,
+    tiltSteeringAvailable: Boolean = false,
+    sensorHealth: MotionEngine.SensorHealth = MotionEngine.SensorHealth.OK,
+    sensorKind: MotionEngine.SensorKind = MotionEngine.SensorKind.GYROSCOPE,
 ) {
     val view: View = LocalView.current
     val coroutineScope = rememberCoroutineScope()
@@ -94,6 +99,9 @@ fun TouchpadScreen(
     val latestSens by rememberUpdatedState(pointerSensitivity)
     val latestScrollSens by rememberUpdatedState(scrollSensitivity)
     val latestGyroActive by rememberUpdatedState(gyroActive)
+    val latestGyroAvailable by rememberUpdatedState(gyroAvailable)
+    val latestTiltAvailable by rememberUpdatedState(tiltSteeringAvailable)
+    val latestSensorHealth by rememberUpdatedState(sensorHealth)
     val latestHaptics by rememberUpdatedState(hapticsEnabled)
     val latestOnDelta by rememberUpdatedState(onMouseDelta)
     val latestOnQuickClick by rememberUpdatedState(onQuickClick)
@@ -101,6 +109,24 @@ fun TouchpadScreen(
     val latestOnThreeFinger by rememberUpdatedState(onThreeFingerGesture)
     val latestOnBtnChange by rememberUpdatedState(onButtonChange)
     val latestHeldButtons by rememberUpdatedState(heldButtons)
+
+    fun idleStatusLabel(): String = when {
+        !latestGyroAvailable && latestTiltAvailable -> "TILT-ONLY"
+        !latestGyroAvailable -> "NO GYRO"
+        !latestGyroActive -> "READY"
+        latestSensorHealth == MotionEngine.SensorHealth.CALIBRATING -> "CALIBRATING…"
+        latestSensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED -> "SENSOR ERR"
+        latestSensorHealth == MotionEngine.SensorHealth.UNRELIABLE -> "UNRELIABLE"
+        latestSensorHealth == MotionEngine.SensorHealth.NO_DATA -> "STALLED"
+        else -> "GYRO AIR"
+    }
+
+    // Immediately sync gestureLabel when gyro toggles or sensor health changes
+    LaunchedEffect(gyroActive, sensorHealth, gyroAvailable, tiltSteeringAvailable) {
+        if (activePointers == 0 && !dragHoldActive && scrollThumbY < 0f) {
+            gestureLabel = idleStatusLabel()
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -350,7 +376,7 @@ fun TouchpadScreen(
                             if (isDoubleTapDrag) {
                                 gestureLabel = "DRAG END"
                             } else if (!gestureCompleted) {
-                                gestureLabel = if (latestGyroActive) "GYRO AIR" else "READY"
+                                gestureLabel = idleStatusLabel()
                             } else if (duration < 240L && totalTravel < 20f && !threeFingerFired) {
                                 when (maxFingerCount) {
                                     1 -> {
@@ -386,10 +412,10 @@ fun TouchpadScreen(
                                         vel *= 0.86f
                                         delay(16L)
                                     }
-                                    gestureLabel = if (latestGyroActive) "GYRO AIR" else "READY"
+                                    gestureLabel = idleStatusLabel()
                                 }
                             } else {
-                                gestureLabel = if (latestGyroActive) "GYRO AIR" else "READY"
+                                gestureLabel = idleStatusLabel()
                             }
                         }
                     },
@@ -444,13 +470,37 @@ fun TouchpadScreen(
                         textColor = when {
                             dragHoldActive -> FlipPadColors.FlipperOrange
                             activePointers > 0 -> FlipPadColors.FlipperAmber
+                            gyroActive && (
+                                sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED ||
+                                    sensorHealth == MotionEngine.SensorHealth.NO_DATA
+                                ) -> FlipPadColors.StatusRed
+                            gyroActive && (
+                                sensorHealth == MotionEngine.SensorHealth.CALIBRATING ||
+                                    sensorHealth == MotionEngine.SensorHealth.UNRELIABLE
+                                ) -> FlipPadColors.FlipperAmber
+                            !gyroAvailable -> FlipPadColors.StatusRed.copy(alpha = 0.85f)
                             gyroActive -> FlipPadColors.StatusCyan
                             else -> FlipPadColors.TextMuted
                         },
-                        borderColor = if (dragHoldActive) FlipPadColors.FlipperOrange else FlipPadColors.BorderHairline,
+                        borderColor = when {
+                            dragHoldActive -> FlipPadColors.FlipperOrange
+                            gyroActive && (
+                                sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED ||
+                                    sensorHealth == MotionEngine.SensorHealth.NO_DATA
+                                ) -> FlipPadColors.StatusRed.copy(alpha = 0.7f)
+                            gyroActive && (
+                                sensorHealth == MotionEngine.SensorHealth.CALIBRATING ||
+                                    sensorHealth == MotionEngine.SensorHealth.UNRELIABLE
+                                ) -> FlipPadColors.FlipperAmber.copy(alpha = 0.7f)
+                            else -> FlipPadColors.BorderHairline
+                        },
                     )
                     MicroBadge(
-                        text = "SENS ${String.format("%.1f", pointerSensitivity)}x",
+                        text = if (gyroActive && sensorKind != MotionEngine.SensorKind.NONE) {
+                            "${sensorKind.label} • ${String.format("%.1f", pointerSensitivity)}x"
+                        } else {
+                            "SENS ${String.format("%.1f", pointerSensitivity)}x"
+                        },
                         textColor = FlipPadColors.TextMuted,
                     )
                 }
@@ -512,7 +562,7 @@ fun TouchpadScreen(
                                 }
                             } finally {
                                 scrollThumbY = -1f
-                                gestureLabel = if (latestGyroActive) "GYRO AIR" else "READY"
+                                gestureLabel = idleStatusLabel()
                             }
                         }
                     },
@@ -624,13 +674,40 @@ fun TouchpadScreen(
                 modifier = Modifier.weight(1f),
             )
             TactileButton(
-                label = if (gyroActive) "AIR ON" else "GYRO AIR",
+                label = when {
+                    !gyroAvailable && tiltSteeringAvailable -> "TILT-ONLY"
+                    !gyroAvailable -> "NO GYRO"
+                    gyroActive && sensorHealth == MotionEngine.SensorHealth.CALIBRATING -> "CAL…"
+                    gyroActive && sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED -> "ERR"
+                    gyroActive && sensorHealth == MotionEngine.SensorHealth.NO_DATA -> "STALLED"
+                    gyroActive && sensorHealth == MotionEngine.SensorHealth.UNRELIABLE -> "UNREL."
+                    gyroActive -> "AIR ON"
+                    else -> "GYRO AIR"
+                },
                 icon = Icons.Rounded.ScreenRotation,
                 active = gyroActive,
-                accent = FlipPadColors.StatusCyan,
+                accent = when {
+                    gyroActive && (
+                        sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED ||
+                            sensorHealth == MotionEngine.SensorHealth.NO_DATA
+                        ) -> FlipPadColors.StatusRed
+                    gyroActive && (
+                        sensorHealth == MotionEngine.SensorHealth.CALIBRATING ||
+                            sensorHealth == MotionEngine.SensorHealth.UNRELIABLE
+                        ) -> FlipPadColors.FlipperAmber
+                    else -> FlipPadColors.StatusCyan
+                },
                 enabled = gyroAvailable,
                 ledColor = when {
-                    !gyroAvailable -> FlipPadColors.StatusRed.copy(alpha = 0.5f)
+                    !gyroAvailable -> FlipPadColors.StatusRed.copy(alpha = 0.6f)
+                    gyroActive && (
+                        sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED ||
+                            sensorHealth == MotionEngine.SensorHealth.NO_DATA
+                        ) -> FlipPadColors.StatusRed
+                    gyroActive && (
+                        sensorHealth == MotionEngine.SensorHealth.CALIBRATING ||
+                            sensorHealth == MotionEngine.SensorHealth.UNRELIABLE
+                        ) -> FlipPadColors.FlipperAmber
                     gyroActive -> FlipPadColors.StatusCyan
                     else -> null
                 },

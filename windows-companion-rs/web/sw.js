@@ -1,14 +1,47 @@
-// Minimal service worker to enable PWA installability on Android/Chrome.
-// FlipPad is a live LAN controller; all network requests pass straight through.
+// Minimal service worker to enable PWA installability on HTTPS origins.
+// FlipPad is a live LAN controller; API, cert, and WebSocket traffic bypass the SW.
 self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+      .catch(() => {})
+      .then(() => self.clients.claim())
+  );
 });
 
 self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET') return;
-  event.respondWith(fetch(event.request));
+  const req = event.request;
+  if (req.method !== 'GET') return;
+
+  let url;
+  try {
+    url = new URL(req.url);
+  } catch {
+    return;
+  }
+
+  if (url.origin !== self.location.origin) return;
+  const p = url.pathname;
+  if (
+    p.startsWith('/api/') ||
+    p === '/cert' ||
+    p === '/flippad-ca.crt' ||
+    p === '/ws' ||
+    p.startsWith('/ws/')
+  ) {
+    return;
+  }
+
+  event.respondWith(
+    fetch(req).catch(
+      () => new Response('FlipPad companion is restarting. Please reload in a moment.', {
+        status: 503,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+      })
+    )
+  );
 });

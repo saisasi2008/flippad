@@ -6,6 +6,8 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sign
 import kotlin.math.sin
@@ -57,7 +59,10 @@ class OneEuroFilter(
             initialized = true
             return value
         }
-        val dt = ((timestampNs - lastTimestampNs) * 1e-9f).coerceIn(1e-4f, 0.2f)
+        // Drop duplicate or backwards timestamps so derivative/cutoff never spikes
+        if (timestampNs <= lastTimestampNs) return xPrev
+        val dt = ((timestampNs - lastTimestampNs) * 1e-9f).coerceAtMost(0.2f)
+        if (!dt.isFinite() || dt <= 0f) return xPrev
         lastTimestampNs = timestampNs
 
         val dx = (value - xPrev) / dt
@@ -90,6 +95,112 @@ class OneEuroFilter(
  */
 object MotionMath {
     private const val TWO_PI = (2.0 * PI).toFloat()
+    const val RAD_TO_DEG = (180.0 / PI).toFloat()
+    const val DEG_TO_RAD = (PI / 180.0).toFloat()
+    const val DEFAULT_YAW_RELAX_FACTOR = 1.41f
+
+    /**
+     * GyroWiki / GamepadMotionHelpers Player-Space yaw projection (drops screen X to prevent
+     * pitch-into-yaw bleed), with +/-45 deg freedom buffer (`yawRelaxFactor = 1.41f`) capped
+     * by the Euclidean norm `hypot(sy, sz)`. Sign maps right-turn (CW around gravity) to +.
+     */
+    fun playerSpaceYawRate(
+        sy: Float,
+        sz: Float,
+        gravY: Float,
+        gravZ: Float,
+        hasGravity: Boolean,
+        yawRelaxFactor: Float = DEFAULT_YAW_RELAX_FACTOR,
+    ): Float {
+        if (!sy.isFinite() || !sz.isFinite()) return 0f
+        if (!hasGravity || !gravY.isFinite() || !gravZ.isFinite()) {
+            return -(sz * 0.75f + sy * 0.66f)
+        }
+        val worldYaw = sy * gravY + sz * gravZ
+        val combinedMag = hypot(sy, sz)
+        val playerYaw = sign(worldYaw) * min(abs(worldYaw) * yawRelaxFactor.coerceAtLeast(1f), combinedMag)
+        return -playerYaw
+    }
+
+    /**
+     * Signed gravity/accel tilt-steering angle (radians) matching [extractRelativeZTwistRad]
+     * negated (`-twistRad`): steering right (CW) tilts upward gravity screen-left (`sgx < 0`),
+     * so negating `wrapAngleRad(atan2(sgx, sgy) - zeroAngleRad)` maps CW/right turn to `+`.
+     */
+    fun gravitySteerAngleRad(sgx: Float, sgy: Float, zeroAngleRad: Float): Float {
+        if (!sgx.isFinite() || !sgy.isFinite() || !zeroAngleRad.isFinite()) return 0f
+        val rawAngleRad = atan2(sgx.toDouble(), sgy.toDouble()).toFloat()
+        return -wrapAngleRad(rawAngleRad - zeroAngleRad)
+    }
+
+    /**
+     * Unwraps a steering angle in degrees continuously across the +/-180 deg seam relative to
+     * [prevUnwrappedDeg] so downstream [OneEuroFilter] never snaps linearly through 0 deg.
+     */
+    fun unwrapAngleDegDelta(prevUnwrappedDeg: Float, nextWrappedDeg: Float): Float {
+        if (!prevUnwrappedDeg.isFinite() || !nextWrappedDeg.isFinite()) return 0f
+        val deltaDeg = wrapAngleRad((nextWrappedDeg - prevUnwrappedDeg) * DEG_TO_RAD) * RAD_TO_DEG
+        return prevUnwrappedDeg + deltaDeg
+    }
+
+    /**
+     * Equivalence comparator for Compose `distinctUntilChanged` that ALWAYS lets exact `0f`
+     * pass when transitioning from a non-zero steering value (prevents stuck `0.007f -> 0f`).
+     */
+    fun isSteeringEquivalent(prev: Float, next: Float, minDelta: Float = 0.008f): Boolean {
+        if (next == 0f && prev != 0f) return false
+        return abs(next - prev) < minDelta
+    }
+
+    /**
+     * Computes exact relative axis-angle rotation vector (radians) for `qDelta = qPrev* x qCurr`
+     * using `angle = 2 * atan2(|v|, w)` with hemisphere continuity (`dot < 0` flip).
+     * Writes `(rx, ry, rz)` into [out] (size >= 3) without heap allocation.
+     */
+    fun exactDeltaRotationVectorRad(
+        pw: Float,
+        px: Float,
+        py: Float,
+        pz: Float,
+        cw: Float,
+        cx: Float,
+        cy: Float,
+        cz: Float,
+        out: FloatArray,
+    ) {
+        if (out.size < 3) return
+        val dot = pw * cw + px * cx + py * cy + pz * cz
+        val signFlip = if (dot < 0f) -1f else 1f
+        val scw = cw * signFlip
+        val scx = cx * signFlip
+        val scy = cy * signFlip
+        val scz = cz * signFlip
+
+        // Conjugate of qPrev = (pw, -px, -py, -pz)
+        val ipx = -px
+        val ipy = -py
+        val ipz = -pz
+        var dqw = pw * scw - ipx * scx - ipy * scy - ipz * scz
+        var dqx = pw * scx + ipx * scw + ipy * scz - ipz * scy
+        var dqy = pw * scy - ipx * scz + ipy * scw + ipz * scx
+        var dqz = pw * scz + ipx * scy - ipy * scx + ipz * scw
+
+        if (dqw < 0f) {
+            dqw = -dqw
+            dqx = -dqx
+            dqy = -dqy
+            dqz = -dqz
+        }
+        val vNorm = sqrt(dqx * dqx + dqy * dqy + dqz * dqz)
+        val scale = if (vNorm > 1e-6f) {
+            (2f * atan2(vNorm.toDouble(), dqw.toDouble()).toFloat()) / vNorm
+        } else {
+            2f
+        }
+        out[0] = dqx * scale
+        out[1] = dqy * scale
+        out[2] = dqz * scale
+    }
 
     /**
      * Jibb Smart's Tightening Threshold: scales micro-tremor speeds smoothly toward 0
@@ -267,6 +378,73 @@ class MotionFilter(
                 return avg
             }
             return null
+        }
+    }
+
+    /**
+     * Zero-allocation 3-axis raw device-frame gyro bias calibrator with stillness variance gate.
+     * Collects `(gx, gy, gz)` in rad/s BEFORE screen remap / Player-Space projection so offsets
+     * stay invariant across phone tilts and `ROTATION_90` <-> `ROTATION_270` flips.
+     */
+    class BiasCalibrator3Axis(
+        private val targetSamples: Int = 30,
+        private val maxStdDevRadPerSec: Float = 0.03f,
+    ) {
+        enum class Status { COLLECTING, STABLE, MOVING }
+
+        private var sumX = 0.0
+        private var sumY = 0.0
+        private var sumZ = 0.0
+        private var sumSqX = 0.0
+        private var sumSqY = 0.0
+        private var sumSqZ = 0.0
+        private var count = 0
+
+        val isCollecting: Boolean
+            get() = count > 0 && count < targetSamples
+
+        fun reset() {
+            sumX = 0.0; sumY = 0.0; sumZ = 0.0
+            sumSqX = 0.0; sumSqY = 0.0; sumSqZ = 0.0
+            count = 0
+        }
+
+        /**
+         * Adds a raw device-frame sample (rad/s). When [targetSamples] are collected:
+         * - If per-axis stddev is strictly `< maxStdDevRadPerSec`, writes `(meanX, meanY, meanZ)`
+         *   into [outBias] (size >= 3) and returns [Status.STABLE].
+         * - Otherwise leaves [outBias] untouched and returns [Status.MOVING].
+         */
+        fun addSample(gx: Float, gy: Float, gz: Float, outBias: FloatArray? = null): Status {
+            if (!gx.isFinite() || !gy.isFinite() || !gz.isFinite()) return Status.COLLECTING
+            val dx = gx.toDouble()
+            val dy = gy.toDouble()
+            val dz = gz.toDouble()
+            sumX += dx; sumY += dy; sumZ += dz
+            sumSqX += dx * dx; sumSqY += dy * dy; sumSqZ += dz * dz
+            count++
+            if (count < targetSamples) return Status.COLLECTING
+
+            val n = count.toDouble()
+            val mx = sumX / n
+            val my = sumY / n
+            val mz = sumZ / n
+            val sx = sqrt(max(0.0, sumSqX / n - mx * mx))
+            val sy = sqrt(max(0.0, sumSqY / n - my * my))
+            val sz = sqrt(max(0.0, sumSqZ / n - mz * mz))
+            val maxStd = max(sx, max(sy, sz))
+            reset()
+
+            return if (maxStd.isFinite() && maxStd < maxStdDevRadPerSec.toDouble()) {
+                if (outBias != null && outBias.size >= 3) {
+                    outBias[0] = mx.toFloat()
+                    outBias[1] = my.toFloat()
+                    outBias[2] = mz.toFloat()
+                }
+                Status.STABLE
+            } else {
+                Status.MOVING
+            }
         }
     }
 }

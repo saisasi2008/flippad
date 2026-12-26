@@ -243,6 +243,41 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   border-color: rgba(255, 82, 85, 0.45);
   color: #ffb8ba;
 }
+.https-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--orange);
+  background: #171209;
+  color: var(--text);
+  flex-shrink: 0;
+}
+.https-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.https-copy strong {
+  color: var(--amber);
+  font-size: 12px;
+}
+.https-copy span {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+.https-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
 .banner-close {
   border: none;
   background: transparent;
@@ -314,6 +349,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   background: var(--keycap-pressed);
   border-color: var(--orange);
   color: var(--amber);
+}
+.hw-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
 }
 .hw-btn.primary {
   background: var(--wash);
@@ -785,7 +824,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   border-radius: 2px;
   background: var(--orange);
   color: var(--dark);
-  font-size: 9px;
+  font-size: 10px;
+  line-height: 1.2;
   font-weight: 900;
 }
 
@@ -1279,9 +1319,27 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 @media (orientation: landscape) and (max-height: 520px) {
-  .topbar { height: 38px; }
-  .tabbar { height: 48px; }
-  .steam-canvas { min-height: 210px; }
-  .stick-pad { width: 72px; height: 72px; }
-  .steam-trackpad { width: 78px; height: 78px; }
+  .topbar { height: 36px; }
+  .tabbar { height: 44px; }
+  .panel { padding: 4px 6px; gap: 4px; }
+  .game-toolbar {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+  }
+  .game-toolbar .chip-strip { flex: 1; min-width: 0; width: auto; }
+  .game-actions { width: auto; flex-shrink: 0; }
+  .steam-canvas { min-height: 0; flex: 1; }
+  .stick-pad { width: 64px; height: 64px; }
+  .stick-ring { width: 46px; height: 46px; }
+  .stick-knob { width: 28px; height: 28px; }
+  .steam-trackpad { width: 70px; height: 70px; }
+  .paddle-btn { min-width: 56px; height: 30px; padding: 0 6px; }
+  .dpad { grid-template-columns: repeat(3, 26px); grid-template-rows: repeat(3, 26px); }
+  .abxy { grid-template-columns: repeat(3, 28px); grid-template-rows: repeat(3, 28px); }
+  .game-note { display: none; }
+}
+@media (orientation: landscape) and (max-height: 360px) {
+  #panel-game { overflow-y: auto; }
+  .steam-canvas { min-height: 240px; }
 }

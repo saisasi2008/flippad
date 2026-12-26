@@ -32,6 +32,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.flippad.bluetooth.FlipPadHidDescriptor
+import dev.flippad.data.GamepadLayoutPreset
 import dev.flippad.domain.LinkState
 import dev.flippad.domain.TransportMode
 import dev.flippad.ui.components.BottomHardwareNav
@@ -61,7 +63,9 @@ fun FlipPadRoot(
     val activeMode by viewModel.activeMode.collectAsStateWithLifecycle()
     val status by viewModel.status.collectAsStateWithLifecycle()
     val batteryLevel by viewModel.batteryLevel.collectAsStateWithLifecycle()
-    val gyroActive by viewModel.gyroActive.collectAsStateWithLifecycle()
+    val airMouseActive by viewModel.airMouseActive.collectAsStateWithLifecycle()
+    val tiltSteeringActive by viewModel.tiltSteeringActive.collectAsStateWithLifecycle()
+    val sensorHealth by viewModel.sensorHealth.collectAsStateWithLifecycle()
     val steeringAngle by viewModel.steeringAngle.collectAsStateWithLifecycle()
     val landscapeLocked by viewModel.landscapeLocked.collectAsStateWithLifecycle()
     val bondedHosts by viewModel.bondedHosts.collectAsStateWithLifecycle()
@@ -119,8 +123,11 @@ fun FlipPadRoot(
                     FlipPadTab.PAD -> TouchpadScreen(
                         pointerSensitivity = settings.pointerSensitivity,
                         scrollSensitivity = settings.scrollSensitivity,
-                        gyroActive = gyroActive,
-                        gyroAvailable = viewModel.motionEngine.isAvailable,
+                        gyroActive = airMouseActive,
+                        gyroAvailable = viewModel.motionEngine.airMouseAvailable,
+                        tiltSteeringAvailable = viewModel.motionEngine.tiltSteeringAvailable,
+                        sensorHealth = sensorHealth,
+                        sensorKind = viewModel.motionEngine.sensorKind,
                         hapticsEnabled = settings.hapticsEnabled,
                         onMouseDelta = viewModel::sendMouseDelta,
                         onButtonChange = viewModel::setMouseButton,
@@ -135,6 +142,12 @@ fun FlipPadRoot(
                         val activeLayout = remember(activeLayouts, settings.gamepadLayoutPreset, isLandscape) {
                             viewModel.activeGamepadLayout(settings.gamepadLayoutPreset, isLandscape)
                         }
+                        val isRacing = settings.gamepadLayoutPreset == GamepadLayoutPreset.RACING
+                        val btGamepadUnsupported = activeMode == TransportMode.BLUETOOTH_HID &&
+                            !FlipPadHidDescriptor.supportsReportId(
+                                settings.descriptorProfile,
+                                FlipPadHidDescriptor.REPORT_ID_GAMEPAD,
+                            )
                         GamepadScreen(
                             activeLayout = activeLayout,
                             customLayouts = customLayouts,
@@ -143,8 +156,15 @@ fun FlipPadRoot(
                             editMode = gamepadEditMode,
                             selectedControlId = selectedControlId,
                             landscapeLocked = landscapeLocked,
-                            gyroEnabled = gyroActive,
-                            gyroAvailable = viewModel.motionEngine.isAvailable,
+                            gyroEnabled = if (isRacing) tiltSteeringActive else airMouseActive,
+                            gyroAvailable = if (isRacing) {
+                                viewModel.motionEngine.tiltSteeringAvailable
+                            } else {
+                                viewModel.motionEngine.airMouseAvailable
+                            },
+                            sensorHealth = sensorHealth,
+                            sensorKind = viewModel.motionEngine.sensorKind,
+                            btGamepadUnsupported = btGamepadUnsupported,
                             steeringAngle = steeringAngle,
                             pointerSensitivity = settings.pointerSensitivity,
                             scrollSensitivity = settings.scrollSensitivity,
@@ -161,7 +181,9 @@ fun FlipPadRoot(
                             onDeleteCustomLayout = viewModel::deleteCustomGamepadLayout,
                             onToggleLandscapeLock = viewModel::toggleLandscapeLock,
                             onToggleGyro = viewModel::toggleGyro,
-                            onRecenterGyro = viewModel::calibrateGyro,
+                            onRecenterGyro = {
+                                if (isRacing) viewModel.recenterTilt() else viewModel.calibrateGyro()
+                            },
                             onToggleEditMode = viewModel::toggleGamepadEditMode,
                             onSelectControl = viewModel::selectGamepadControl,
                             onUpdateControl = { cfg -> viewModel.updateGamepadControl(isLandscape, cfg) },
@@ -234,6 +256,11 @@ fun FlipPadRoot(
                         onTriggerOledDim = { viewModel.setOledDim(true) },
                         onClearLog = viewModel::clearLog,
                         onShowMessage = viewModel::showMessage,
+                        sensorKind = viewModel.motionEngine.sensorKind,
+                        sensorHealth = sensorHealth,
+                        airMouseAvailable = viewModel.motionEngine.airMouseAvailable,
+                        tiltSteeringAvailable = viewModel.motionEngine.tiltSteeringAvailable,
+                        onCalibrateGyro = viewModel::calibrateGyro,
                     )
                 }
 

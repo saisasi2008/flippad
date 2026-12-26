@@ -255,7 +255,32 @@ impl DeviceRegistry {
     }
 
     pub fn active_device_count(&self) -> usize {
-        self.devices.values().filter(|r| !r.revoked).count()
+        self.devices
+            .values()
+            .filter(|r| !r.revoked && !r.blocked)
+            .count()
+    }
+
+    fn backup_corrupt_file(path: &Path) {
+        let Some(file_name) = path.file_name() else {
+            return;
+        };
+        let mut backup_name = file_name.to_os_string();
+        backup_name.push(".corrupt");
+        let backup_path = path.with_file_name(backup_name);
+        if let Err(err) = fs::rename(path, &backup_path) {
+            eprintln!(
+                "[registry] Failed to back up corrupt {} to {}: {err}",
+                path.display(),
+                backup_path.display()
+            );
+        } else {
+            eprintln!(
+                "[registry] Backed up corrupt {} to {}",
+                path.display(),
+                backup_path.display()
+            );
+        }
     }
 
     fn load_from_disk(&mut self) {
@@ -265,22 +290,60 @@ impl DeviceRegistry {
         if !path.exists() {
             return;
         }
-        let Ok(raw) = fs::read_to_string(path) else {
-            return;
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                eprintln!("[registry] Failed to read {}: {err}", path.display());
+                return;
+            }
         };
-        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-            return;
+        let parsed = match serde_json::from_str::<Value>(&raw) {
+            Ok(val) => val,
+            Err(err) => {
+                eprintln!(
+                    "[registry] Corrupt JSON in {} ({err}); backing up.",
+                    path.display()
+                );
+                Self::backup_corrupt_file(path);
+                return;
+            }
         };
         let Some(list) = parsed.get("devices").and_then(Value::as_array) else {
+            eprintln!(
+                "[registry] Missing 'devices' array in {}; backing up.",
+                path.display()
+            );
+            Self::backup_corrupt_file(path);
             return;
         };
+        let mut had_bad_record = false;
         for item in list {
             if item.get("deviceId").and_then(Value::as_str).is_none() {
+                had_bad_record = true;
+                eprintln!(
+                    "[registry] Skipping device record without deviceId in {}",
+                    path.display()
+                );
                 continue;
             }
-            if let Ok(record) = serde_json::from_value::<DeviceRecord>(item.clone()) {
-                self.devices.insert(record.device_id.clone(), record);
+            match serde_json::from_value::<DeviceRecord>(item.clone()) {
+                Ok(record) => {
+                    self.devices.insert(record.device_id.clone(), record);
+                }
+                Err(err) => {
+                    had_bad_record = true;
+                    eprintln!(
+                        "[registry] Skipping malformed device record in {}: {err}",
+                        path.display()
+                    );
+                }
             }
+        }
+        if had_bad_record {
+            eprintln!(
+                "[registry] One or more device records were skipped while loading {}",
+                path.display()
+            );
         }
     }
 
@@ -293,10 +356,16 @@ impl DeviceRegistry {
             updated_at: crypto::format_iso8601_utc_now(),
             devices: self.devices.values().collect(),
         };
-        let Ok(bytes) = serde_json::to_vec_pretty(&payload) else {
-            return;
+        let bytes = match serde_json::to_vec_pretty(&payload) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("[registry] Failed to serialize {}: {err}", path.display());
+                return;
+            }
         };
-        let _ = crypto::atomic_write_json(path, &bytes);
+        if let Err(err) = crypto::atomic_write_json(path, &bytes) {
+            eprintln!("[registry] Failed to write {}: {err}", path.display());
+        }
     }
 }
 
@@ -389,5 +458,33 @@ mod tests {
             rec.revoked = false;
         }
         assert!(reg.verify_token("manual-block", &token).is_none());
+        assert_eq!(reg.active_device_count(), 0);
+    }
+
+    #[test]
+    fn corrupt_registry_is_backed_up_instead_of_overwritten() {
+        let temp_dir = std::env::temp_dir().join(format!("flippad-reg-test-{}", Uuid::new_v4()));
+        let _ = fs::create_dir_all(&temp_dir);
+        let reg_path = temp_dir.join(REGISTRY_FILE);
+        let corrupt_path = temp_dir.join(format!("{REGISTRY_FILE}.corrupt"));
+        let bad_json = "{ not valid json";
+        assert!(fs::write(&reg_path, bad_json).is_ok());
+
+        let mut reg = DeviceRegistry::load(Some(&temp_dir));
+        assert_eq!(reg.active_device_count(), 0);
+        assert!(!reg_path.exists());
+        assert_eq!(
+            fs::read_to_string(&corrupt_path).ok().as_deref(),
+            Some(bad_json)
+        );
+
+        let (_dev, _tok) = reg.pair_device(Some("after-corrupt"), Some("Phone"), None, None);
+        assert!(reg_path.exists());
+        assert_eq!(
+            fs::read_to_string(&corrupt_path).ok().as_deref(),
+            Some(bad_json)
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

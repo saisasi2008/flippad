@@ -42,9 +42,12 @@ data class FlipPadSettings(
     val descriptorProfile: HidDescriptorProfile = HidDescriptorProfile.COMBO_ALL,
     val pointerSensitivity: Float = 1.4f,
     val scrollSensitivity: Float = 1.0f,
-    val gyroEnabled: Boolean = false,
     val gyroSensitivity: Float = 1.2f,
-    val gyroDeadzone: Float = 0.04f,
+    val gyroDeadzone: Float = 1.5f,
+    val gyroInvertX: Boolean = false,
+    val gyroInvertY: Boolean = false,
+    val tiltMaxAngleDeg: Float = 38f,
+    val tiltDeadzoneDeg: Float = 2.5f,
     val chordIntervalMs: Long = ChordScheduler.DEFAULT_INTERVAL_MS,
     val hapticsEnabled: Boolean = true,
     val soundProfile: SwitchSoundProfile = SwitchSoundProfile.TACTILE_BROWN,
@@ -197,11 +200,21 @@ class FlipPadPrefs(context: Context) {
     fun upsertHostProfile(profile: HostProfile, allowFingerprintOverride: Boolean = false) = synchronized(prefsLock) {
         if (profile.id.isBlank()) return@synchronized
         val current = _hostProfiles.value.toMutableList()
-        val idx = current.indexOfFirst { existing ->
-            existing.id == profile.id ||
-                (profile.lanIp.isNotBlank() && existing.lanIp == profile.lanIp) ||
-                (profile.tailscaleIp.isNotBlank() && existing.tailscaleIp == profile.tailscaleIp)
-        }
+        val idx = current.indexOfFirst { existing -> existing.id == profile.id }
+            .takeIf { it >= 0 }
+            ?: current.indexOfFirst { existing ->
+                profile.tofuFingerprint.isNotBlank() &&
+                    existing.tofuFingerprint.equals(profile.tofuFingerprint, ignoreCase = true)
+            }.takeIf { it >= 0 }
+            ?: current.indexOfFirst { existing ->
+                val isLegacyIpKeyed = existing.id.isBlank() ||
+                    existing.id == existing.lanIp ||
+                    existing.id == existing.tailscaleIp
+                isLegacyIpKeyed && (
+                    (profile.lanIp.isNotBlank() && existing.lanIp == profile.lanIp) ||
+                        (profile.tailscaleIp.isNotBlank() && existing.tailscaleIp == profile.tailscaleIp)
+                    )
+            }
         if (idx >= 0) {
             val prev = current[idx]
             val fpChanged = profile.tofuFingerprint.isNotBlank() &&
@@ -234,6 +247,27 @@ class FlipPadPrefs(context: Context) {
         } else {
             current.add(0, profile)
         }
+        val encryptedForDisk = current.map { it.copy(authToken = KeystoreSecretBox.encrypt(it.authToken)) }
+        prefs.edit().putString(KEY_HOST_PROFILES, HostProfile.encodeList(encryptedForDisk)).apply()
+        _hostProfiles.value = current
+    }
+
+    fun clearHostAuthToken(hostId: String? = null, ip: String? = null) = synchronized(prefsLock) {
+        val current = _hostProfiles.value.toMutableList()
+        val idx = (if (!hostId.isNullOrBlank()) {
+            current.indexOfFirst { it.id.equals(hostId, ignoreCase = true) }
+        } else {
+            -1
+        }).takeIf { it >= 0 } ?: run {
+            val cleanIp = ip?.trim().orEmpty()
+            if (cleanIp.isNotEmpty()) {
+                current.indexOfFirst { it.lanIp == cleanIp || it.tailscaleIp == cleanIp }
+            } else {
+                -1
+            }
+        }
+        if (idx < 0 || current[idx].authToken.isEmpty()) return@synchronized
+        current[idx] = current[idx].copy(authToken = "")
         val encryptedForDisk = current.map { it.copy(authToken = KeystoreSecretBox.encrypt(it.authToken)) }
         prefs.edit().putString(KEY_HOST_PROFILES, HostProfile.encodeList(encryptedForDisk)).apply()
         _hostProfiles.value = current
@@ -396,7 +430,9 @@ class FlipPadPrefs(context: Context) {
         pointerSensitivity = s.pointerSensitivity.takeIf { it.isFinite() }?.coerceIn(0.2f, 5.0f) ?: 1.4f,
         scrollSensitivity = s.scrollSensitivity.takeIf { it.isFinite() }?.coerceIn(0.2f, 5.0f) ?: 1.0f,
         gyroSensitivity = s.gyroSensitivity.takeIf { it.isFinite() }?.coerceIn(0.2f, 5.0f) ?: 1.2f,
-        gyroDeadzone = s.gyroDeadzone.takeIf { it.isFinite() }?.coerceIn(0.0f, 0.35f) ?: 0.04f,
+        gyroDeadzone = s.gyroDeadzone.takeIf { it.isFinite() }?.coerceIn(0.0f, 10.0f) ?: 1.5f,
+        tiltMaxAngleDeg = s.tiltMaxAngleDeg.takeIf { it.isFinite() }?.coerceIn(15.0f, 80.0f) ?: 38f,
+        tiltDeadzoneDeg = s.tiltDeadzoneDeg.takeIf { it.isFinite() }?.coerceIn(0.0f, 15.0f) ?: 2.5f,
         chordIntervalMs = ChordScheduler.clampInterval(s.chordIntervalMs),
         wifiPort = s.wifiPort.coerceIn(1, 65535),
         usbPort = s.usbPort.coerceIn(1, 65535),
@@ -409,9 +445,12 @@ class FlipPadPrefs(context: Context) {
         obj.put("descriptorProfile", s.descriptorProfile.name)
         obj.put("pointerSensitivity", s.pointerSensitivity.toDouble())
         obj.put("scrollSensitivity", s.scrollSensitivity.toDouble())
-        obj.put("gyroEnabled", s.gyroEnabled)
         obj.put("gyroSensitivity", s.gyroSensitivity.toDouble())
-        obj.put("gyroDeadzone", s.gyroDeadzone.toDouble())
+        obj.put("gyroDeadzoneDegPerSec", s.gyroDeadzone.toDouble())
+        obj.put("gyroInvertX", s.gyroInvertX)
+        obj.put("gyroInvertY", s.gyroInvertY)
+        obj.put("tiltMaxAngleDeg", s.tiltMaxAngleDeg.toDouble())
+        obj.put("tiltDeadzoneDeg", s.tiltDeadzoneDeg.toDouble())
         obj.put("chordIntervalMs", s.chordIntervalMs)
         obj.put("hapticsEnabled", s.hapticsEnabled)
         obj.put("soundProfile", s.soundProfile.name)
@@ -451,9 +490,12 @@ class FlipPadPrefs(context: Context) {
                 descriptorProfile = enumOrDefault(obj.optString("descriptorProfile"), defaults.descriptorProfile),
                 pointerSensitivity = obj.optDouble("pointerSensitivity", defaults.pointerSensitivity.toDouble()).toFloat(),
                 scrollSensitivity = obj.optDouble("scrollSensitivity", defaults.scrollSensitivity.toDouble()).toFloat(),
-                gyroEnabled = obj.optBoolean("gyroEnabled", defaults.gyroEnabled),
                 gyroSensitivity = obj.optDouble("gyroSensitivity", defaults.gyroSensitivity.toDouble()).toFloat(),
-                gyroDeadzone = obj.optDouble("gyroDeadzone", defaults.gyroDeadzone.toDouble()).toFloat(),
+                gyroDeadzone = obj.optDouble("gyroDeadzoneDegPerSec", defaults.gyroDeadzone.toDouble()).toFloat(),
+                gyroInvertX = obj.optBoolean("gyroInvertX", defaults.gyroInvertX),
+                gyroInvertY = obj.optBoolean("gyroInvertY", defaults.gyroInvertY),
+                tiltMaxAngleDeg = obj.optDouble("tiltMaxAngleDeg", defaults.tiltMaxAngleDeg.toDouble()).toFloat(),
+                tiltDeadzoneDeg = obj.optDouble("tiltDeadzoneDeg", defaults.tiltDeadzoneDeg.toDouble()).toFloat(),
                 chordIntervalMs = obj.optLong("chordIntervalMs", defaults.chordIntervalMs),
                 hapticsEnabled = obj.optBoolean("hapticsEnabled", defaults.hapticsEnabled),
                 soundProfile = enumOrDefault(obj.optString("soundProfile"), defaults.soundProfile),

@@ -70,7 +70,9 @@ mod platform {
     const WM_APP_BALLOON: u32 = WM_USER + 3;
     const ID_PAIR_POLL_TIMER: usize = 1;
     const PAIR_POLL_INTERVAL_MS: u32 = 1_200;
-    const PAIR_PROMPT_COOLDOWN: Duration = Duration::from_secs(12);
+    /// Matches `PAIR_PENDING_TTL_MS` (30s) in `server.rs` so a device retrying right after
+    /// expiry does not hit a leftover suppression window before re-prompting.
+    const PAIR_PROMPT_COOLDOWN: Duration = Duration::from_secs(30);
 
     const IDM_OPEN_CONTROL: usize = 1001;
     const IDM_OPEN_WEB: usize = 1002;
@@ -361,10 +363,17 @@ mod platform {
                                 ))
                                 .unwrap_or(false);
                             let balloon = if ok {
+                                let suffix = if info.encrypted { " (P-256 E2E)" } else { "" };
                                 BalloonMessage {
                                     title: String::from("FlipPad Connected"),
+                                    body: format!("\"{safe_name}\" is now trusted{suffix}."),
+                                    warning: false,
+                                }
+                            } else if srv.is_device_trusted(&info.device_id) {
+                                BalloonMessage {
+                                    title: String::from("FlipPad Already Paired"),
                                     body: format!(
-                                        "\"{safe_name}\" is now trusted (P-256 E2E)."
+                                        "\"{safe_name}\" was already approved."
                                     ),
                                     warning: false,
                                 }
@@ -552,7 +561,8 @@ mod platform {
     }
 
     /// Elevates via UAC to add idempotent Windows Defender Firewall inbound rules
-    /// for FlipPad UDP (37284) and Web/WS TCP (37285) on Private/Domain profiles.
+    /// for FlipPad UDP (37284), Web/WS TCP (37285), and HTTPS/WSS TCP (37286)
+    /// on Private/Domain profiles.
     pub fn run_firewall_setup() {
         let sys_dir = std::env::var_os("SystemRoot")
             .map(|root| PathBuf::from(root).join("System32"))
@@ -573,7 +583,9 @@ mod platform {
             "/d /s /c \"{netsh} advfirewall firewall delete rule name=\"FlipPad Companion UDP (37284)\" >nul 2>&1 \
 & {netsh} advfirewall firewall add rule name=\"FlipPad Companion UDP (37284)\" dir=in action=allow protocol=UDP localport=37284 profile=private,domain >nul 2>&1 \
 & {netsh} advfirewall firewall delete rule name=\"FlipPad Companion Web/WS (37285)\" >nul 2>&1 \
-& {netsh} advfirewall firewall add rule name=\"FlipPad Companion Web/WS (37285)\" dir=in action=allow protocol=TCP localport=37285 profile=private,domain >nul 2>&1\""
+& {netsh} advfirewall firewall add rule name=\"FlipPad Companion Web/WS (37285)\" dir=in action=allow protocol=TCP localport=37285 profile=private,domain >nul 2>&1 \
+& {netsh} advfirewall firewall delete rule name=\"FlipPad Companion HTTPS/WSS (37286)\" >nul 2>&1 \
+& {netsh} advfirewall firewall add rule name=\"FlipPad Companion HTTPS/WSS (37286)\" dir=in action=allow protocol=TCP localport=37286 profile=private,domain >nul 2>&1\""
         );
 
         let wide_cmd = os_to_wide_nul(cmd_path.as_os_str());

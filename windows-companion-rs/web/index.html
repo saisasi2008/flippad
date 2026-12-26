@@ -8,13 +8,13 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="FlipPad" />
-  <link rel="manifest" href="/manifest.json?v=1.0.2" />
-  <link rel="icon" href="/favicon.ico?v=1.0.2" sizes="any" />
-  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.2" />
-  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.2" />
-  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.2" />
+  <link rel="manifest" href="/manifest.json?v=1.0.3" />
+  <link rel="icon" href="/favicon.ico?v=1.0.3" sizes="any" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.3" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.3" />
+  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.3" />
   <title>FlipPad</title>
-  <link rel="stylesheet" href="/style.css?v=1.0.2" />
+  <link rel="stylesheet" href="/style.css?v=1.0.3" />
 </head>
 <body>
   <div class="app" id="appRoot">
@@ -65,6 +65,18 @@
     <div class="alert-banner hidden" id="alertBanner" role="alert">
       <span id="alertText"></span>
       <button type="button" class="banner-close" id="alertClose" aria-label="Dismiss">&times;</button>
+    </div>
+
+    <div class="https-banner hidden" id="httpsBanner" role="status">
+      <div class="https-copy">
+        <strong id="httpsTitle">HTTPS needed for Gyro &amp; Wake Lock</strong>
+        <span id="httpsHint">Plain HTTP blocks motion sensors on most phones.</span>
+      </div>
+      <div class="https-actions">
+        <button type="button" class="hw-btn xs primary hidden" id="httpsSwitchBtn">SWITCH TO HTTPS</button>
+        <a class="hw-btn xs hidden" id="httpsCertLink" href="/cert">CA SETUP</a>
+        <button type="button" class="banner-close" id="httpsCloseBtn" aria-label="Dismiss">&times;</button>
+      </div>
     </div>
 
     <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
@@ -614,6 +626,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=1.0.2"></script>
+  <script src="/app.js?v=1.0.3"></script>
 </body>
 </html>

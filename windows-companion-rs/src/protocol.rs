@@ -15,9 +15,10 @@ use sha1::{Digest as _, Sha1};
 use subtle::ConstantTimeEq as _;
 
 pub const PROTO_VERSION: u32 = 1;
-pub const SERVER_VERSION: &str = "1.0.2";
+pub const SERVER_VERSION: &str = "1.0.3";
 pub const DEFAULT_PORT: u16 = 37_284;
 pub const DEFAULT_WEB_PORT: u16 = 37_285;
+pub const DEFAULT_HTTPS_PORT: u16 = 37_286;
 pub const MAX_FRAME_SIZE: usize = 65_536;
 pub const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub const WHEEL_DELTA: i32 = 120;

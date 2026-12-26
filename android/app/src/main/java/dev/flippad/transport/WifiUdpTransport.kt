@@ -80,6 +80,7 @@ class WifiUdpTransport(
     private val authTokenProvider: (hostId: String?, ip: String) -> String? = { _, _ -> null },
     private val expectedFingerprintProvider: (hostId: String?, ip: String) -> String? = { _, _ -> null },
     private val onHostAuthenticated: (AuthenticatedHostInfo) -> Unit = {},
+    private val onAuthTokenInvalidated: (hostId: String?, ip: String) -> Unit = { _, _ -> },
     private val onPassiveHostDiscovered: (DiscoveredHost) -> Unit = {},
     private val onTelemetryReceived: (WireMessage.Telemetry) -> Unit = {},
     private val onClipboardReceived: (String) -> Unit = {},
@@ -120,6 +121,15 @@ class WifiUdpTransport(
 
     @Volatile
     private var targetHostRaw: String = ""
+
+    @Volatile
+    private var targetHostId: String? = null
+
+    @Volatile
+    private var lastSentAuthToken: Boolean = false
+
+    @Volatile
+    private var lastSentPin: Boolean = false
 
     @Volatile
     private var lastRequestedTarget: String? = null
@@ -175,7 +185,14 @@ class WifiUdpTransport(
     private fun nowMs(): Long = System.nanoTime() / 1_000_000L
 
     override fun connect(target: String?) {
+        connect(target = target, expectedHostId = null)
+    }
+
+    fun connect(target: String?, expectedHostId: String?) {
         lastRequestedTarget = target
+        targetHostId = expectedHostId?.trim()?.takeIf { it.isNotEmpty() }
+        lastSentAuthToken = false
+        lastSentPin = false
         val rawHost = (target?.takeIf { it.isNotBlank() } ?: hostProvider()).trim()
         if (rawHost.isEmpty()) {
             _status.value = TransportStatus(
@@ -254,6 +271,9 @@ class WifiUdpTransport(
         }
         wantConnected = false
         _pendingApproval.value = null
+        targetHostId = null
+        lastSentAuthToken = false
+        lastSentPin = false
         stopLoopsOnly()
         cryptoSession = null
         connectedHostName = null
@@ -601,11 +621,23 @@ class WifiUdpTransport(
                 _pendingApproval.value = null
                 wantConnected = false
                 val blocked = msg.reason.equals("blocked", ignoreCase = true)
+                val revoked = msg.reason.equals("revoked", ignoreCase = true)
+                if ((blocked || revoked) && lastSentAuthToken) {
+                    onAuthTokenInvalidated(targetHostId, targetHostRaw)
+                }
                 _status.value = TransportStatus(
                     mode = mode,
                     state = LinkState.ERROR,
-                    label = if (blocked) "Blocked on PC" else "Declined on PC",
-                    detail = if (blocked) "Unblock this phone in FlipPad PC settings." else "Tap Connect to try again.",
+                    label = when {
+                        blocked -> "Blocked on PC"
+                        revoked -> "Revoked on PC"
+                        else -> "Declined on PC"
+                    },
+                    detail = when {
+                        blocked -> "Unblock this phone in FlipPad PC settings."
+                        revoked -> "Re-pair this phone in FlipPad PC settings."
+                        else -> "Tap Connect to try again."
+                    },
                 )
                 log("Wi-Fi pairing rejected: ${msg.reason}")
                 stopLoopsOnly()
@@ -613,6 +645,9 @@ class WifiUdpTransport(
             is WireMessage.Welcome -> {
                 _pendingApproval.value = null
                 if (!msg.pinOk) {
+                    if (lastSentAuthToken && !lastSentPin) {
+                        onAuthTokenInvalidated(msg.hostId ?: targetHostId, targetHostRaw)
+                    }
                     log("Wi-Fi welcome rejected: invalid PIN/token")
                     wantConnected = false
                     _status.value = TransportStatus(
@@ -710,6 +745,7 @@ class WifiUdpTransport(
                 val resolvedIp = targetAddress?.hostAddress ?: targetHostRaw
                 val hostId = msg.hostId?.takeIf { it.isNotBlank() }
                     ?: serverFp.replace(":", "").lowercase().ifBlank { resolvedIp }
+                targetHostId = hostId
                 onHostAuthenticated(
                     AuthenticatedHostInfo(
                         hostId = hostId,
@@ -762,7 +798,9 @@ class WifiUdpTransport(
         val pin = pinProvider().trim().ifEmpty { null }
         val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "FlipPad-Android"
         val session = cryptoSession
-        val savedToken = authTokenProvider(null, targetHostRaw)?.takeIf { it.isNotBlank() }
+        val savedToken = authTokenProvider(targetHostId, targetHostRaw)?.takeIf { it.isNotBlank() }
+        lastSentAuthToken = savedToken != null
+        lastSentPin = pin != null
         sendMessageAsync(
             WireMessage.Hello(
                 name = deviceName,

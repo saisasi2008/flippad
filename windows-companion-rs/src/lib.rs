@@ -10,4 +10,5 @@ pub mod protocol;
 pub mod qr;
 pub mod registry;
 pub mod server;
+pub mod tls;
 pub mod tray;

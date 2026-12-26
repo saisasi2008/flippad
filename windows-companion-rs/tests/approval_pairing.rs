@@ -3,8 +3,13 @@
 
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use flippad_companion::crypto::EncryptedSession;
+use flippad_companion::protocol::{WsDecoder, compute_ws_accept_key};
 use flippad_companion::server::{FlipPadServer, ServerConfig};
+use rand::RngCore as _;
+use rand::rngs::OsRng;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -184,6 +189,261 @@ async fn one_tap_approval_pairing_queues_allows_and_blocks() -> TestResult {
             .send_to(&stranger_hello, ("127.0.0.1", ports.udp))
             .await?;
         assert_eq!(recv_udp_json(&sock2).await?["reason"], "blocked");
+        Ok(())
+    }
+    .await;
+
+    server.close().await;
+    result
+}
+
+struct TestWs {
+    stream: TcpStream,
+    decoder: WsDecoder,
+    queued: Vec<Value>,
+}
+
+impl TestWs {
+    async fn connect(port: u16) -> TestResult<Self> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+        let mut key_raw = [0u8; 16];
+        OsRng.fill_bytes(&mut key_raw);
+        let ws_key = STANDARD.encode(key_raw);
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await?;
+
+        let mut head = Vec::new();
+        let mut buf = [0u8; 2048];
+        let split_at = loop {
+            let n = timeout(Duration::from_secs(2), stream.read(&mut buf)).await??;
+            if n == 0 {
+                return Err("WS handshake closed early".into());
+            }
+            head.extend_from_slice(&buf[..n]);
+            if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let header_text = std::str::from_utf8(&head[..split_at])?;
+        assert!(
+            header_text.starts_with("HTTP/1.1 101"),
+            "unexpected WS response: {header_text}"
+        );
+        let expected_accept = compute_ws_accept_key(&ws_key);
+        assert!(
+            header_text
+                .to_ascii_lowercase()
+                .contains(&expected_accept.to_ascii_lowercase()),
+            "missing matching Sec-WebSocket-Accept"
+        );
+
+        let mut decoder = WsDecoder::new(64 * 1024);
+        let mut queued = Vec::new();
+        let trailing = &head[split_at + 4..];
+        if !trailing.is_empty() {
+            for frame in decoder.push(trailing)? {
+                if frame.opcode == 1 {
+                    queued.push(serde_json::from_slice(&frame.payload)?);
+                }
+            }
+        }
+        Ok(Self {
+            stream,
+            decoder,
+            queued,
+        })
+    }
+
+    async fn send_json(&mut self, msg: &Value) -> TestResult {
+        let payload = serde_json::to_vec(msg)?;
+        let mut mask = [0u8; 4];
+        OsRng.fill_bytes(&mut mask);
+        let mut frame = Vec::with_capacity(10 + payload.len());
+        frame.push(0x81);
+        if payload.len() < 126 {
+            frame.push(0x80 | payload.len() as u8);
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i & 3]);
+        }
+        self.stream.write_all(&frame).await?;
+        Ok(())
+    }
+
+    async fn recv_json(&mut self) -> TestResult<Value> {
+        if !self.queued.is_empty() {
+            return Ok(self.queued.remove(0));
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = timeout(Duration::from_millis(1500), self.stream.read(&mut buf)).await??;
+            if n == 0 {
+                return Err("WS connection closed before JSON message".into());
+            }
+            for frame in self.decoder.push(&buf[..n])? {
+                if frame.opcode == 1 {
+                    self.queued.push(serde_json::from_slice(&frame.payload)?);
+                }
+            }
+            if !self.queued.is_empty() {
+                return Ok(self.queued.remove(0));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ws_approval_persists_device_id_and_reconnects_without_reprompt() -> TestResult {
+    let mut server = FlipPadServer::start(ServerConfig {
+        host: String::from("127.0.0.1"),
+        tcp_host: String::from("127.0.0.1"),
+        port: 0,
+        tcp_port: 0,
+        web_port: 0,
+        pair_mode: String::from("approval"),
+        pin: Some(String::from("7777")),
+        dry_run: true,
+        quiet: true,
+        beacon: false,
+        ..ServerConfig::default()
+    })
+    .await?;
+    let ports = server.ports();
+
+    let result: TestResult = async {
+        // 1. Browser connects with persistent deviceId and no PIN -> queued for 1-tap approval.
+        let mut ws1 = TestWs::connect(ports.web).await?;
+        ws1.send_json(&json!({
+            "t": "hello",
+            "name": "FlipPad Web",
+            "proto": 1,
+            "deviceId": "web-test-persist-1",
+        }))
+        .await?;
+        let pending = ws1.recv_json().await?;
+        assert_eq!(pending["t"], "pair_pending");
+
+        // 2. Desktop approves once -> receives welcome with pinOk=true and persistent authToken.
+        let approve_res = http_request(
+            ports.web,
+            "POST",
+            "/api/pair/approve",
+            Some(&json!({ "deviceId": "web-test-persist-1" })),
+        )
+        .await?;
+        assert_eq!(approve_res.status, 200);
+        let welcome = ws1.recv_json().await?;
+        assert_eq!(welcome["t"], "welcome");
+        assert_eq!(welcome["pinOk"], true);
+        let auth_token = welcome["authToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("missing authToken in WS welcome")?
+            .to_string();
+        drop(ws1);
+
+        // 3. Reconnect with same deviceId + authToken -> immediate welcome without pending popup.
+        let mut ws2 = TestWs::connect(ports.web).await?;
+        ws2.send_json(&json!({
+            "t": "hello",
+            "name": "FlipPad Web",
+            "proto": 1,
+            "deviceId": "web-test-persist-1",
+            "authToken": auth_token,
+        }))
+        .await?;
+        let welcome2 = ws2.recv_json().await?;
+        assert_eq!(welcome2["t"], "welcome");
+        assert_eq!(welcome2["pinOk"], true);
+
+        let list_res = http_request(ports.web, "GET", "/api/pair/pending", None).await?;
+        assert_eq!(list_res.status, 200);
+        let list_json: Value = serde_json::from_str(&list_res.body)?;
+        assert_eq!(
+            list_json["pending"].as_array().map(Vec::len),
+            Some(0),
+            "trusted browser reconnect should not queue another approval request"
+        );
+        Ok(())
+    }
+    .await;
+
+    server.close().await;
+    result
+}
+
+#[tokio::test]
+async fn ws_anonymous_approval_deduplicates_pending_and_honors_block() -> TestResult {
+    let mut server = FlipPadServer::start(ServerConfig {
+        host: String::from("127.0.0.1"),
+        tcp_host: String::from("127.0.0.1"),
+        port: 0,
+        tcp_port: 0,
+        web_port: 0,
+        pair_mode: String::from("approval"),
+        pin: Some(String::from("7777")),
+        dry_run: true,
+        quiet: true,
+        beacon: false,
+        ..ServerConfig::default()
+    })
+    .await?;
+    let ports = server.ports();
+
+    let result: TestResult = async {
+        // Two anonymous reconnects from different ephemeral TCP ports collapse into 1 pending row.
+        let mut ws1 = TestWs::connect(ports.web).await?;
+        ws1.send_json(&json!({ "t": "hello", "name": "FlipPad Web", "proto": 1 }))
+            .await?;
+        assert_eq!(ws1.recv_json().await?["t"], "pair_pending");
+        drop(ws1);
+
+        let mut ws2 = TestWs::connect(ports.web).await?;
+        ws2.send_json(&json!({ "t": "hello", "name": "FlipPad Web", "proto": 1 }))
+            .await?;
+        assert_eq!(ws2.recv_json().await?["t"], "pair_pending");
+
+        let list_res = http_request(ports.web, "GET", "/api/pair/pending", None).await?;
+        assert_eq!(list_res.status, 200);
+        let list_json: Value = serde_json::from_str(&list_res.body)?;
+        let pending = list_json["pending"]
+            .as_array()
+            .ok_or("missing pending array")?;
+        assert_eq!(pending.len(), 1);
+        let anon_id = pending[0]["deviceId"]
+            .as_str()
+            .ok_or("missing fallback deviceId")?
+            .to_string();
+        assert_eq!(anon_id, "anon-127.0.0.1-flippad-web");
+
+        // Block that fallback ID -> future anonymous reconnects are immediately rejected.
+        let rej_res = http_request(
+            ports.web,
+            "POST",
+            "/api/pair/reject",
+            Some(&json!({ "deviceId": anon_id, "block": true })),
+        )
+        .await?;
+        assert_eq!(rej_res.status, 200);
+        assert_eq!(ws2.recv_json().await?["reason"], "blocked");
+        drop(ws2);
+
+        let mut ws3 = TestWs::connect(ports.web).await?;
+        ws3.send_json(&json!({ "t": "hello", "name": "FlipPad Web", "proto": 1 }))
+            .await?;
+        let rej2 = ws3.recv_json().await?;
+        assert_eq!(rej2["t"], "pair_rejected");
+        assert_eq!(rej2["reason"], "blocked");
+
+        let list_after = http_request(ports.web, "GET", "/api/pair/pending", None).await?;
+        let after_json: Value = serde_json::from_str(&list_after.body)?;
+        assert_eq!(after_json["pending"].as_array().map(Vec::len), Some(0));
         Ok(())
     }
     .await;
