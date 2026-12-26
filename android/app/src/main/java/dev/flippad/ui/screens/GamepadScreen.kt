@@ -84,9 +84,11 @@ import dev.flippad.data.ControlRemapKind
 import dev.flippad.data.GamepadControlConfig
 import dev.flippad.data.GamepadControlId
 import dev.flippad.data.GamepadGlyphStyle
+import dev.flippad.data.GamepadGyroMode
 import dev.flippad.data.GamepadLayoutConfig
 import dev.flippad.data.GamepadLayoutPreset
 import dev.flippad.data.GamepadLayoutPresets
+import dev.flippad.data.GyroActivationMode
 import dev.flippad.data.TrackpadMode
 import dev.flippad.domain.GamepadButtons
 import dev.flippad.domain.GamepadState
@@ -273,6 +275,10 @@ fun GamepadScreen(
     onSaveCustomLayout: (String) -> Unit,
     onResetLayout: () -> Unit,
     modifier: Modifier = Modifier,
+    gamepadGyroMode: GamepadGyroMode = GamepadGyroMode.AIR_MOUSE,
+    gyroActivationMode: GyroActivationMode = GyroActivationMode.TOGGLE,
+    currentSteeringProvider: () -> Float = { steeringAngle },
+    onCycleGyroMode: () -> Unit = {},
     steeringAngleDeg: Float = 0f,
     switchSwapFaceButtons: Boolean = false,
     sensorHealth: MotionEngine.SensorHealth = MotionEngine.SensorHealth.OK,
@@ -307,14 +313,14 @@ fun GamepadScreen(
     var showCustomRemapDialog by remember { mutableStateOf(false) }
     var customRemapText by remember { mutableStateOf("") }
 
-    val latestSteering by rememberUpdatedState(steeringAngle)
+    val latestSteeringProvider by rememberUpdatedState(currentSteeringProvider)
     val latestOnGamepadState by rememberUpdatedState(onGamepadState)
     val latestGyroEnabled by rememberUpdatedState(gyroEnabled)
-    val latestLayoutPreset by rememberUpdatedState(layoutPreset)
+    val latestGamepadGyroMode by rememberUpdatedState(gamepadGyroMode)
 
     fun push() {
-        val effectiveLx = if (latestGyroEnabled && latestLayoutPreset == GamepadLayoutPreset.RACING) {
-            latestSteering.coerceIn(-1f, 1f)
+        val effectiveLx = if (latestGyroEnabled && latestGamepadGyroMode == GamepadGyroMode.TILT_STEER) {
+            latestSteeringProvider().coerceIn(-1f, 1f)
         } else {
             live.lx
         }
@@ -340,9 +346,9 @@ fun GamepadScreen(
 
     // Sync gamepad state when leaving tilt-steering mode; live 250Hz steering streams directly from
     // MotionEngine.setSteeringListener off the Main UI thread (bypassing Compose VSync!).
-    LaunchedEffect(gyroEnabled, layoutPreset, editMode) {
+    LaunchedEffect(gyroEnabled, gamepadGyroMode, editMode) {
         if (editMode) return@LaunchedEffect
-        if (!gyroEnabled || layoutPreset != GamepadLayoutPreset.RACING) {
+        if (!gyroEnabled || gamepadGyroMode != GamepadGyroMode.TILT_STEER) {
             push()
         }
     }
@@ -546,7 +552,9 @@ fun GamepadScreen(
                     fontSize = 9.sp,
                     modifier = Modifier.weight(0.8f),
                 )
-                val isRacingPreset = layoutPreset == GamepadLayoutPreset.RACING
+                val isTiltMode = gamepadGyroMode == GamepadGyroMode.TILT_STEER
+                val isRightStickMode = gamepadGyroMode == GamepadGyroMode.RIGHT_STICK
+                val isGyroOff = gamepadGyroMode == GamepadGyroMode.OFF
                 val motionAccent = when {
                     gyroEnabled && (
                         sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED ||
@@ -556,30 +564,35 @@ fun GamepadScreen(
                         sensorHealth == MotionEngine.SensorHealth.CALIBRATING ||
                             sensorHealth == MotionEngine.SensorHealth.UNRELIABLE
                         ) -> FlipPadColors.FlipperAmber
+                    isRightStickMode -> FlipPadColors.FlipperAmber
                     else -> FlipPadColors.StatusCyan
                 }
                 TactileButton(
                     label = when {
-                        !gyroAvailable && isRacingPreset -> "NO TILT"
+                        isGyroOff -> "G:OFF"
+                        !gyroAvailable && isTiltMode -> "NO TILT"
                         !gyroAvailable -> "NO GYRO"
                         gyroEnabled && sensorHealth == MotionEngine.SensorHealth.CALIBRATING -> "CAL…"
                         gyroEnabled && sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED -> "ERR"
                         gyroEnabled && sensorHealth == MotionEngine.SensorHealth.NO_DATA -> "STALLED"
                         gyroEnabled && sensorHealth == MotionEngine.SensorHealth.UNRELIABLE -> "UNREL."
-                        gyroEnabled && isRacingPreset -> "TILT ON"
+                        gyroEnabled && isTiltMode -> "TILT ON"
+                        gyroEnabled && isRightStickMode -> "RS ON"
                         gyroEnabled -> "GYRO"
-                        isRacingPreset -> "TILT"
+                        isTiltMode -> "TILT"
+                        isRightStickMode -> "RS GYR"
                         else -> "GYRO"
                     },
                     active = gyroEnabled,
                     accent = motionAccent,
-                    enabled = gyroAvailable,
+                    enabled = isGyroOff || gyroAvailable,
                     ledColor = when {
+                        isGyroOff -> null
                         !gyroAvailable -> FlipPadColors.StatusRed.copy(alpha = 0.6f)
                         gyroEnabled -> motionAccent
                         else -> null
                     },
-                    onClick = onToggleGyro,
+                    onClick = if (isGyroOff) onCycleGyroMode else onToggleGyro,
                     hapticsEnabled = hapticsEnabled,
                     height = ctrlHeight,
                     fontSize = 9.sp,
@@ -619,15 +632,17 @@ fun GamepadScreen(
         }
 
         if (!editMode) {
+            val isTiltMode = gamepadGyroMode == GamepadGyroMode.TILT_STEER
             val motionHint: Pair<String, Color>? = when {
-                !gyroAvailable && layoutPreset == GamepadLayoutPreset.RACING ->
+                btGamepadUnsupported ->
+                    "BT KB+MOUSE PROFILE: SWITCH TO COMBO ALL FOR GAMEPAD" to FlipPadColors.FlipperAmber
+                gamepadGyroMode == GamepadGyroMode.OFF -> null
+                !gyroAvailable && isTiltMode ->
                     "TILT UNAVAILABLE — NO MOTION SENSOR" to FlipPadColors.StatusRed
                 !gyroAvailable && sensorKind == MotionEngine.SensorKind.ACCELEROMETER ->
                     "GYRO UNAVAILABLE — TILT-ONLY SENSOR (USE TOUCHPAD)" to FlipPadColors.FlipperAmber
                 !gyroAvailable ->
                     "GYRO UNAVAILABLE — NO GYRO SENSOR" to FlipPadColors.StatusRed
-                gyroEnabled && layoutPreset == GamepadLayoutPreset.RACING && btGamepadUnsupported ->
-                    "BT KB+MOUSE PROFILE: SWITCH TO COMBO ALL FOR TILT STEERING" to FlipPadColors.FlipperAmber
                 gyroEnabled && sensorHealth == MotionEngine.SensorHealth.CALIBRATING ->
                     "CALIBRATING — HOLD STILL…" to FlipPadColors.FlipperAmber
                 gyroEnabled && sensorHealth == MotionEngine.SensorHealth.NO_DATA ->
@@ -636,6 +651,8 @@ fun GamepadScreen(
                     "SENSOR REGISTRATION FAILED" to FlipPadColors.StatusRed
                 gyroEnabled && sensorHealth == MotionEngine.SensorHealth.UNRELIABLE ->
                     "SENSOR UNRELIABLE — MOVE IN FIGURE-8" to FlipPadColors.FlipperAmber
+                gyroEnabled && gyroActivationMode != GyroActivationMode.TOGGLE ->
+                    "${gamepadGyroMode.label.uppercase()} • ${gyroActivationMode.label.uppercase()}" to FlipPadColors.StatusCyan
                 else -> null
             }
             if (motionHint != null) {
@@ -656,7 +673,7 @@ fun GamepadScreen(
             }
         }
 
-        if (layoutPreset == GamepadLayoutPreset.RACING && gyroEnabled && !editMode) {
+        if (gamepadGyroMode == GamepadGyroMode.TILT_STEER && gyroEnabled && !editMode) {
             SteeringGaugeBar(
                 angle = steeringAngle,
                 angleDeg = steeringAngleDeg,
@@ -762,6 +779,7 @@ fun GamepadScreen(
                         glyphLabels = glyphLabels,
                         isLandscape = isLandscape,
                         layoutPreset = layoutPreset,
+                        gamepadGyroMode = gamepadGyroMode,
                         gyroEnabled = gyroEnabled,
                         steeringAngle = steeringAngle,
                         pointerSensitivity = pointerSensitivity,
@@ -967,6 +985,7 @@ private fun RenderGamepadControl(
     glyphLabels: GlyphLabels,
     isLandscape: Boolean,
     layoutPreset: GamepadLayoutPreset,
+    gamepadGyroMode: GamepadGyroMode,
     gyroEnabled: Boolean,
     steeringAngle: Float,
     pointerSensitivity: Float,
@@ -990,7 +1009,7 @@ private fun RenderGamepadControl(
 
     when (cfg.id) {
         GamepadControlId.LEFT_STICK -> {
-            val tiltOwnsLeftStick = gyroEnabled && layoutPreset == GamepadLayoutPreset.RACING
+            val tiltOwnsLeftStick = gyroEnabled && gamepadGyroMode == GamepadGyroMode.TILT_STEER
             Box(modifier = Modifier.size(scaledW, scaledH)) {
                 AnalogStickPad(
                     label = if (tiltOwnsLeftStick) "TILT" else glyphLabels.ls,

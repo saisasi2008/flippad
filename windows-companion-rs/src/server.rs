@@ -20,12 +20,13 @@ use crate::crypto::{
     CryptoError, EncryptedSession, HostIdentity, compute_verify_code, decode_base64_strict,
     default_data_dir, format_fingerprint, load_or_create_host_identity, sign_ecdh_transcript,
 };
+use crate::dsu::{DsuGamepadState, DsuMotionSample, DsuServer};
 use crate::input::{InputConfig, WinInputController};
 use crate::protocol::{
-    DEFAULT_HTTPS_PORT, DEFAULT_PORT, DEFAULT_WEB_PORT, FrameDecoder, GamepadInput, MAX_FRAME_SIZE,
-    NetworkInfo, SERVER_VERSION, WsDecoder, compute_ws_accept_key, detect_network_interfaces,
-    encode_frame, encode_ws_frame, is_loopback_address, parse_message, resolve_pin_config,
-    verify_pin,
+    DEFAULT_DSU_PORT, DEFAULT_HTTPS_PORT, DEFAULT_PORT, DEFAULT_WEB_PORT, FrameDecoder,
+    GamepadInput, MAX_FRAME_SIZE, NetworkInfo, SERVER_VERSION, WsDecoder, compute_ws_accept_key,
+    detect_network_interfaces, encode_frame, encode_ws_frame, is_loopback_address, parse_message,
+    resolve_pin_config, verify_pin,
 };
 use crate::qr::{build_connect_uri, render_ascii_qr, render_svg_qr};
 use crate::registry::{DeviceRegistry, SanitizedDevice};
@@ -72,6 +73,8 @@ const BASE_RATE_LIMIT_MS: u64 = 30_000;
 const PIN_LOCKOUT_THRESHOLD: u32 = 5;
 
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; base-uri 'none'; frame-ancestors 'none'";
+const PERMISSIONS_POLICY_HEADER: &str =
+    "accelerometer=(self), gyroscope=(self), magnetometer=(self)";
 const QR_FG_COLOR: &str = "#FF8C00";
 const QR_BG_COLOR: &str = "#0B0B0D";
 
@@ -96,6 +99,9 @@ pub struct ServerConfig {
     pub tcp_port: u16,
     pub web_port: u16,
     pub https_port: Option<u16>,
+    /// Optional loopback-only Cemuhook DSU port (`None` in `default()` for parallel tests;
+    /// `Some(DEFAULT_DSU_PORT)` in `parse_args()` unless `--no-dsu` or `--dsu-port 0`).
+    pub dsu_port: Option<u16>,
     pub pin: Option<String>,
     pub no_pin: bool,
     pub pair_mode: String,
@@ -119,6 +125,7 @@ impl Default for ServerConfig {
             tcp_port: DEFAULT_PORT,
             web_port: DEFAULT_WEB_PORT,
             https_port: None,
+            dsu_port: None,
             pin: Some(String::from("auto")),
             no_pin: false,
             pair_mode: String::from("pin"),
@@ -271,6 +278,7 @@ struct HelloOutcome {
 struct ServerState {
     registry: DeviceRegistry,
     battery: Option<u8>,
+    last_gamepad: DsuGamepadState,
     last_client: Option<String>,
     udp_sessions: HashMap<SocketAddr, Arc<Mutex<ClientCtx>>>,
     pending_pairs: HashMap<String, PendingPairEntry>,
@@ -298,6 +306,7 @@ struct SharedServer {
     network_profile: Mutex<Option<String>>,
     lan_firewall_warning: AtomicBool,
     tls: Option<Arc<crate::tls::TlsManager>>,
+    dsu: Option<Arc<DsuServer>>,
     updater: Arc<crate::updater::UpdateManager>,
     started_at: Instant,
     input: Arc<WinInputController>,
@@ -430,6 +439,8 @@ impl SharedServer {
             "activeClients": active_clients,
             "usbAdbDevices": self.usb_adb_devices.load(Ordering::Relaxed),
             "vigem": false,
+            "dsuEnabled": self.dsu.is_some(),
+            "dsuPort": self.dsu.as_ref().map(|d| d.port()),
             "gamepadMode": self.gamepad_mode,
             "dryRun": self.dry_run,
             "battery": battery,
@@ -1070,26 +1081,62 @@ impl SharedServer {
                     seq: strict_u64_field(&msg, "seq").unwrap_or(0),
                 };
                 self.input.handle_gamepad_for(input_session_id, &gp);
+                if let Some(dsu) = &self.dsu {
+                    let usb = lock_unpoisoned(ctx_arc).transport == Transport::TcpAdb;
+                    let pad = {
+                        let mut st = lock_unpoisoned(&self.state);
+                        let pad = DsuGamepadState {
+                            lx: gp.lx,
+                            ly: gp.ly,
+                            rx: gp.rx,
+                            ry: gp.ry,
+                            lt: gp.lt,
+                            rt: gp.rt,
+                            dx: gp.dx,
+                            dy: gp.dy,
+                            btn: gp.btn,
+                            battery: st.battery,
+                            usb,
+                        };
+                        st.last_gamepad = pad;
+                        pad
+                    };
+                    dsu.update_gamepad(pad);
+                }
+            }
+            "motion" => {
+                if let Some(sample) = parse_motion_sample(&msg)
+                    && let Some(dsu) = &self.dsu
+                {
+                    dsu.update_motion(sample);
+                }
             }
             "battery" => {
                 if let Some(raw_lvl) = msg.get("lvl").and_then(Value::as_f64)
                     && raw_lvl.is_finite()
                 {
                     let lvl = raw_lvl.round().clamp(0.0, 100.0) as u8;
-                    let log_line = {
+                    let (log_line, dsu_pad) = {
                         let mut st = lock_unpoisoned(&self.state);
                         if st.battery != Some(lvl) {
                             st.battery = Some(lvl);
+                            st.last_gamepad.battery = Some(lvl);
                             let client_suffix = st
                                 .last_client
                                 .as_deref()
                                 .map(|c| format!(" | Client: {c}"))
                                 .unwrap_or_default();
-                            Some(format!("[status] Phone battery: {lvl}%{client_suffix}"))
+                            (
+                                Some(format!("[status] Phone battery: {lvl}%{client_suffix}")),
+                                Some(st.last_gamepad),
+                            )
                         } else {
-                            None
+                            (None, None)
                         }
                     };
+                    if let (Some(dsu), Some(pad)) = (&self.dsu, dsu_pad) {
+                        dsu.update_gamepad(pad);
+                    }
                     if let Some(line) = log_line {
                         self.log(&line);
                     }
@@ -1611,6 +1658,12 @@ impl SharedServer {
             "  TCP ADB   : :{} (auto-trusted loopback)",
             self.ports.tcp
         ));
+        if let Some(dsu) = &self.dsu {
+            lines.push(format!(
+                "  DSU Gyro  : 127.0.0.1:{} (Cemuhook v1001, zero-driver)",
+                dsu.port()
+            ));
+        }
         if !net_info.lan_ips.is_empty() {
             lines.push(format!("  LAN IP(s) : {}", net_info.lan_ips.join(", ")));
             lines.push(format!(
@@ -1802,6 +1855,21 @@ impl FlipPadServer {
             (None, None, None)
         };
 
+        let dsu_server = match config.dsu_port {
+            Some(requested_port) => match DsuServer::start(requested_port) {
+                Ok(srv) => Some(Arc::new(srv)),
+                Err(err) => {
+                    if !config.quiet {
+                        eprintln!(
+                            "[dsu] Could not bind 127.0.0.1:{requested_port} ({err}); continuing without DSU server"
+                        );
+                    }
+                    None
+                }
+            },
+            None => None,
+        };
+
         let ports = BoundPorts {
             udp: udp_port,
             tcp: tcp_port,
@@ -1845,12 +1913,14 @@ impl FlipPadServer {
                 network_profile: Mutex::new(None),
                 lan_firewall_warning: AtomicBool::new(false),
                 tls: tls_manager,
+                dsu: dsu_server,
                 updater,
                 started_at: Instant::now(),
                 input: Arc::clone(&input),
                 state: Mutex::new(ServerState {
                     registry,
                     battery: None,
+                    last_gamepad: DsuGamepadState::default(),
                     last_client: None,
                     udp_sessions: HashMap::new(),
                     pending_pairs: HashMap::new(),
@@ -1927,6 +1997,10 @@ impl FlipPadServer {
 
     pub fn ports(&self) -> BoundPorts {
         self.ports
+    }
+
+    pub fn dsu_port(&self) -> Option<u16> {
+        self.shared.dsu.as_ref().map(|d| d.port())
     }
 
     pub fn fingerprint(&self) -> &str {
@@ -2023,6 +2097,9 @@ impl FlipPadServer {
             }
         }
 
+        if let Some(dsu) = &self.shared.dsu {
+            dsu.close();
+        }
         self.input.release_all();
         self.input.close();
     }
@@ -2037,6 +2114,7 @@ where
     let mut opts = ServerConfig {
         pair_mode: String::from("approval"),
         https_port: Some(DEFAULT_HTTPS_PORT),
+        dsu_port: Some(DEFAULT_DSU_PORT),
         ..ServerConfig::default()
     };
     let mut iter = args.into_iter().map(Into::into);
@@ -2057,6 +2135,11 @@ where
                 opts.https_port = if p == 0 { None } else { Some(p) };
             }
             "--no-https" => opts.https_port = None,
+            "--dsu-port" => {
+                let p = parse_port(&next_val("--dsu-port")?, "--dsu-port")?;
+                opts.dsu_port = if p == 0 { None } else { Some(p) };
+            }
+            "--no-dsu" => opts.dsu_port = None,
             "--pin" => {
                 opts.pin = Some(next_val("--pin")?);
                 opts.no_pin = false;
@@ -2092,6 +2175,8 @@ pub fn print_help() {
            --web-port <num>    HTTP/WebSocket port (default: {DEFAULT_WEB_PORT})\n\
            --https-port <num>  HTTPS/WSS port (default: {DEFAULT_HTTPS_PORT}; 0 disables)\n\
            --no-https          Disable local HTTPS/WSS server\n\
+           --dsu-port <num>    Local Cemuhook DSU port (default: {DEFAULT_DSU_PORT}; 0 disables)\n\
+           --no-dsu            Disable local Cemuhook DSU gyro server\n\
            --pin <auto|PIN>    Pairing PIN for Wi-Fi/WS (default: auto)\n\
            --no-pin            Disable PIN requirement for Wi-Fi/WS\n\
            --pair-mode <m>     approval | pin | open (default: approval)\n\
@@ -2155,6 +2240,34 @@ fn finite_f64(msg: &Value, key: &str) -> f64 {
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite())
         .unwrap_or(0.0)
+}
+
+fn strict_finite_f32(msg: &Value, key: &str) -> Option<f32> {
+    let f = msg.get(key)?.as_f64()?;
+    if f.is_finite() && f.abs() <= f64::from(f32::MAX) {
+        Some(f as f32)
+    } else {
+        None
+    }
+}
+
+fn parse_motion_sample(msg: &Value) -> Option<DsuMotionSample> {
+    let ax = strict_finite_f32(msg, "ax")?.clamp(-16.0, 16.0);
+    let ay = strict_finite_f32(msg, "ay")?.clamp(-16.0, 16.0);
+    let az = strict_finite_f32(msg, "az")?.clamp(-16.0, 16.0);
+    let gx = strict_finite_f32(msg, "gx")?.clamp(-4000.0, 4000.0);
+    let gy = strict_finite_f32(msg, "gy")?.clamp(-4000.0, 4000.0);
+    let gz = strict_finite_f32(msg, "gz")?.clamp(-4000.0, 4000.0);
+    let ts_us = strict_u64_field(msg, "ts").unwrap_or(0);
+    Some(DsuMotionSample {
+        ts_us,
+        ax,
+        ay,
+        az,
+        gx,
+        gy,
+        gz,
+    })
 }
 
 fn strict_u32_field(msg: &Value, key: &str) -> Option<u32> {
@@ -3234,6 +3347,7 @@ async fn write_http_response_with_headers<S>(
          X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
          Referrer-Policy: no-referrer\r\n\
+         Permissions-Policy: {PERMISSIONS_POLICY_HEADER}\r\n\
          Content-Security-Policy: {CSP_HEADER}\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
@@ -4911,6 +5025,149 @@ mod tests {
         assert_eq!(code, 409);
         let install_resp: Value = serde_json::from_str(&body)?;
         assert!(install_resp["error"].as_str().is_some());
+
+        srv.close().await;
+        Ok(())
+    }
+
+    #[test]
+    fn motion_validation_and_dsu_cli_flags() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(parse_motion_sample(&json!({ "t": "motion", "ax": 0.0 })).is_none());
+        assert!(
+            parse_motion_sample(&json!({
+                "t": "motion", "ax": "bad", "ay": 0, "az": 1, "gx": 0, "gy": 0, "gz": 0
+            }))
+            .is_none()
+        );
+        let clamped = parse_motion_sample(&json!({
+            "t": "motion", "ts": 55_000, "ax": 99.0, "ay": -99.0, "az": 1.0,
+            "gx": 9999.0, "gy": -9999.0, "gz": 12.5
+        }))
+        .ok_or("expected valid clamped motion sample")?;
+        assert_eq!(clamped.ts_us, 55_000);
+        assert_eq!(clamped.ax, 16.0);
+        assert_eq!(clamped.ay, -16.0);
+        assert_eq!(clamped.az, 1.0);
+        assert_eq!(clamped.gx, 4000.0);
+        assert_eq!(clamped.gy, -4000.0);
+        assert_eq!(clamped.gz, 12.5);
+
+        let default_cfg = ServerConfig::default();
+        assert_eq!(default_cfg.dsu_port, None);
+        let cli_default = parse_args(Vec::<String>::new())?;
+        assert_eq!(cli_default.dsu_port, Some(DEFAULT_DSU_PORT));
+        let cli_disabled = parse_args(["--no-dsu"])?;
+        assert_eq!(cli_disabled.dsu_port, None);
+        let cli_zero = parse_args(["--dsu-port", "0"])?;
+        assert_eq!(cli_zero.dsu_port, None);
+        let cli_custom = parse_args(["--dsu-port", "26761"])?;
+        assert_eq!(cli_custom.dsu_port, Some(26_761));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn permissions_policy_header_and_motion_dsu_forwarding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut srv = FlipPadServer::start(ServerConfig {
+            host: String::from("127.0.0.1"),
+            tcp_host: String::from("127.0.0.1"),
+            port: 0,
+            tcp_port: 0,
+            web_port: 0,
+            dsu_port: Some(0),
+            pin: Some(String::from("1234")),
+            dry_run: true,
+            quiet: true,
+            beacon: false,
+            data_dir: None,
+            ..ServerConfig::default()
+        })
+        .await?;
+        let web_port = srv.ports().web;
+        let udp_port = srv.ports().udp;
+        let dsu_port = srv.dsu_port().ok_or("expected DSU server port")?;
+
+        // Check Permissions-Policy header and absence of HSTS + /api/info DSU fields.
+        let mut stream = TcpStream::connect(("127.0.0.1", web_port)).await?;
+        stream
+            .write_all(
+                format!("GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\n\r\n").as_bytes(),
+            )
+            .await?;
+        let mut raw_resp = Vec::new();
+        stream.read_to_end(&mut raw_resp).await?;
+        let resp_text = String::from_utf8(raw_resp)?;
+        let (hdr, body) = resp_text
+            .split_once("\r\n\r\n")
+            .ok_or("missing HTTP header terminator")?;
+        assert!(
+            hdr.contains(
+                "Permissions-Policy: accelerometer=(self), gyroscope=(self), magnetometer=(self)"
+            ),
+            "missing Permissions-Policy header in:\n{hdr}"
+        );
+        assert!(
+            !hdr.to_ascii_lowercase()
+                .contains("strict-transport-security"),
+            "HSTS must not be emitted"
+        );
+        let info: Value = serde_json::from_str(body)?;
+        assert_eq!(info["dsuEnabled"], true);
+        assert_eq!(info["dsuPort"], dsu_port);
+
+        // Unauthenticated motion packet must receive AUTH_REQUIRED.
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await?;
+        let motion_pkt = serde_json::to_vec(&json!({
+            "t": "motion", "ts": 1000, "ax": 0.1, "ay": 0.2, "az": 0.9,
+            "gx": 1.0, "gy": 2.0, "gz": 3.0
+        }))?;
+        client_udp
+            .send_to(&motion_pkt, ("127.0.0.1", udp_port))
+            .await?;
+        let mut rbuf = [0u8; 2048];
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(1), client_udp.recv_from(&mut rbuf)).await??;
+        let err_resp: Value = serde_json::from_slice(&rbuf[..n])?;
+        assert_eq!(err_resp["code"], "AUTH_REQUIRED");
+
+        // Authenticate and verify motion reaches a subscribed DSU client.
+        let hello = serde_json::to_vec(&json!({ "t": "hello", "name": "Phone", "pin": "1234" }))?;
+        client_udp.send_to(&hello, ("127.0.0.1", udp_port)).await?;
+        let _ =
+            tokio::time::timeout(Duration::from_secs(1), client_udp.recv_from(&mut rbuf)).await??;
+
+        let dsu_client = UdpSocket::bind("127.0.0.1:0").await?;
+        let mut reg = Vec::with_capacity(28);
+        reg.extend_from_slice(b"DSUC");
+        reg.extend_from_slice(&1001u16.to_le_bytes());
+        reg.extend_from_slice(&12u16.to_le_bytes());
+        reg.extend_from_slice(&0u32.to_le_bytes());
+        reg.extend_from_slice(&1u32.to_le_bytes());
+        reg.extend_from_slice(&0x0010_0002u32.to_le_bytes());
+        reg.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+        let reg_crc = crate::dsu::crc32_ieee(&reg);
+        reg[8..12].copy_from_slice(&reg_crc.to_le_bytes());
+        dsu_client.send_to(&reg, ("127.0.0.1", dsu_port)).await?;
+        // Consume immediate registration snapshot.
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(1), dsu_client.recv_from(&mut rbuf)).await??;
+        assert_eq!(n, 100);
+
+        // Send authenticated motion packet.
+        client_udp
+            .send_to(&motion_pkt, ("127.0.0.1", udp_port))
+            .await?;
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(1), dsu_client.recv_from(&mut rbuf)).await??;
+        assert_eq!(n, 100);
+        assert_eq!(
+            f32::from_le_bytes([rbuf[76], rbuf[77], rbuf[78], rbuf[79]]),
+            0.1
+        );
+        assert_eq!(
+            f32::from_le_bytes([rbuf[96], rbuf[97], rbuf[98], rbuf[99]]),
+            3.0
+        );
 
         srv.close().await;
         Ok(())

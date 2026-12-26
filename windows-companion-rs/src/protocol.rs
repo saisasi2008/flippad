@@ -15,10 +15,13 @@ use sha1::{Digest as _, Sha1};
 use subtle::ConstantTimeEq as _;
 
 pub const PROTO_VERSION: u32 = 1;
-pub const SERVER_VERSION: &str = "1.0.5";
+pub const SERVER_VERSION: &str = "1.0.6";
 pub const DEFAULT_PORT: u16 = 37_284;
 pub const DEFAULT_WEB_PORT: u16 = 37_285;
 pub const DEFAULT_HTTPS_PORT: u16 = 37_286;
+pub const DEFAULT_DSU_PORT: u16 = 26_760;
+pub const STICK_HYSTERESIS_ENTER: f64 = 0.25;
+pub const STICK_HYSTERESIS_EXIT: f64 = 0.19;
 pub const MAX_FRAME_SIZE: usize = 65_536;
 pub const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub const WHEEL_DELTA: i32 = 120;
@@ -1075,18 +1078,52 @@ fn js_round(v: f64) -> i32 {
     (v + 0.5).floor() as i32
 }
 
-/// Translates a gamepad snapshot into keyboard keys, discrete look deltas, and
-/// smooth right-stick velocities using default FlipPad deadzone parameters.
-pub fn gamepad_to_keyboard_state(input: &GamepadInput) -> GamepadKbState {
-    const STICK_DEADZONE: f64 = 0.25;
+/// Applies Schmitt-trigger hysteresis to a normalized axis (`-1.0..=1.0`),
+/// returning `-1` (negative held), `0` (released), or `1` (positive held).
+pub fn apply_axis_hysteresis(val: f64, prev_dir: i8, enter: f64, exit: f64) -> i8 {
+    if !val.is_finite() {
+        return 0;
+    }
+    let enter = enter.abs();
+    let exit = exit.abs().min(enter);
+    match prev_dir {
+        ..=-1 => {
+            if val > enter {
+                1
+            } else if val <= -exit {
+                -1
+            } else {
+                0
+            }
+        }
+        1.. => {
+            if val < -enter {
+                -1
+            } else if val >= exit {
+                1
+            } else {
+                0
+            }
+        }
+        _ => {
+            if val < -enter {
+                -1
+            } else if val > enter {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn finish_gamepad_kb_state(input: &GamepadInput, dir_x: i8, dir_y: i8) -> GamepadKbState {
     const LOOK_DEADZONE: f64 = 0.25;
     const SMOOTH_LOOK_DEADZONE: f64 = 0.08;
     const SMOOTH_LOOK_OUTER: f64 = 0.04;
     const SMOOTH_LOOK_EXP: f64 = 1.55;
     const LOOK_SPEED: f64 = 12.0;
 
-    let lx = normalize_axis(input.lx);
-    let ly = normalize_axis(input.ly);
     let rx = normalize_axis(input.rx);
     let ry = normalize_axis(input.ry);
     let lt = normalize_trigger(input.lt);
@@ -1099,22 +1136,15 @@ pub fn gamepad_to_keyboard_state(input: &GamepadInput) -> GamepadKbState {
         }
     };
 
-    // Left stick -> WASD with radial deadzone guard.
-    let l_mag = lx.hypot(ly);
-    if l_mag > STICK_DEADZONE {
-        let axis_thresh = STICK_DEADZONE * 0.85;
-        if lx < -axis_thresh {
-            add_key(0x41, false); // A
-        }
-        if lx > axis_thresh {
-            add_key(0x44, false); // D
-        }
-        if ly < -axis_thresh {
-            add_key(0x57, false); // W
-        }
-        if ly > axis_thresh {
-            add_key(0x53, false); // S
-        }
+    if dir_x < 0 {
+        add_key(0x41, false); // A
+    } else if dir_x > 0 {
+        add_key(0x44, false); // D
+    }
+    if dir_y < 0 {
+        add_key(0x57, false); // W
+    } else if dir_y > 0 {
+        add_key(0x53, false); // S
     }
 
     // D-pad -> arrow keys.
@@ -1172,6 +1202,59 @@ pub fn gamepad_to_keyboard_state(input: &GamepadInput) -> GamepadKbState {
         smooth_rx,
         smooth_ry,
     }
+}
+
+/// Translates a gamepad snapshot into keyboard keys, discrete look deltas, and
+/// smooth right-stick velocities using default FlipPad deadzone parameters.
+pub fn gamepad_to_keyboard_state(input: &GamepadInput) -> GamepadKbState {
+    const STICK_DEADZONE: f64 = 0.25;
+
+    let lx = normalize_axis(input.lx);
+    let ly = normalize_axis(input.ly);
+
+    // Left stick -> WASD with radial deadzone guard.
+    let mut dir_x = 0i8;
+    let mut dir_y = 0i8;
+    let l_mag = lx.hypot(ly);
+    if l_mag > STICK_DEADZONE {
+        let axis_thresh = STICK_DEADZONE * 0.85;
+        if lx < -axis_thresh {
+            dir_x = -1;
+        } else if lx > axis_thresh {
+            dir_x = 1;
+        }
+        if ly < -axis_thresh {
+            dir_y = -1;
+        } else if ly > axis_thresh {
+            dir_y = 1;
+        }
+    }
+
+    finish_gamepad_kb_state(input, dir_x, dir_y)
+}
+
+/// Translates a gamepad snapshot into keyboard keys using Schmitt-trigger axis
+/// hysteresis (`enter = 0.25`, `exit = 0.19`) to prevent `A`/`D`/`W`/`S` chatter
+/// near the deadzone boundary (such as tilt steering around `0.22..0.24`).
+pub fn gamepad_to_keyboard_state_with_hysteresis(
+    input: &GamepadInput,
+    prev_dir: (i8, i8),
+) -> (GamepadKbState, (i8, i8)) {
+    let lx = normalize_axis(input.lx);
+    let ly = normalize_axis(input.ly);
+    let dir_x = apply_axis_hysteresis(
+        lx,
+        prev_dir.0,
+        STICK_HYSTERESIS_ENTER,
+        STICK_HYSTERESIS_EXIT,
+    );
+    let dir_y = apply_axis_hysteresis(
+        ly,
+        prev_dir.1,
+        STICK_HYSTERESIS_ENTER,
+        STICK_HYSTERESIS_EXIT,
+    );
+    (finish_gamepad_kb_state(input, dir_x, dir_y), (dir_x, dir_y))
 }
 
 /// Generates a random 4-digit zero-padded pairing PIN using the OS CSPRNG.
@@ -1868,6 +1951,62 @@ mod tests {
         assert_eq!(active.look_dy, -6);
         assert!(active.smooth_rx > 0.0);
         assert!(active.smooth_ry < 0.0);
+    }
+
+    #[test]
+    fn axis_hysteresis_prevents_deadzone_oscillation() {
+        assert_eq!(apply_axis_hysteresis(0.22, 0, 0.25, 0.19), 0);
+        assert_eq!(apply_axis_hysteresis(0.24, 0, 0.25, 0.19), 0);
+        assert_eq!(apply_axis_hysteresis(0.25, 0, 0.25, 0.19), 0);
+        assert_eq!(apply_axis_hysteresis(0.26, 0, 0.25, 0.19), 1);
+        assert_eq!(apply_axis_hysteresis(0.24, 1, 0.25, 0.19), 1);
+        assert_eq!(apply_axis_hysteresis(0.22, 1, 0.25, 0.19), 1);
+        assert_eq!(apply_axis_hysteresis(0.19, 1, 0.25, 0.19), 1);
+        assert_eq!(apply_axis_hysteresis(0.18, 1, 0.25, 0.19), 0);
+        assert_eq!(apply_axis_hysteresis(-0.26, 1, 0.25, 0.19), -1);
+        assert_eq!(apply_axis_hysteresis(-0.22, -1, 0.25, 0.19), -1);
+        assert_eq!(apply_axis_hysteresis(-0.18, -1, 0.25, 0.19), 0);
+        assert_eq!(apply_axis_hysteresis(f64::NAN, 1, 0.25, 0.19), 0);
+
+        let (s0, d0) = gamepad_to_keyboard_state_with_hysteresis(
+            &GamepadInput {
+                lx: 0.23,
+                ..Default::default()
+            },
+            (0, 0),
+        );
+        assert_eq!(d0, (0, 0));
+        assert!(s0.keys.is_empty());
+
+        let (s1, d1) = gamepad_to_keyboard_state_with_hysteresis(
+            &GamepadInput {
+                lx: 0.28,
+                ..Default::default()
+            },
+            d0,
+        );
+        assert_eq!(d1, (1, 0));
+        assert!(s1.keys.iter().any(|k| k.vk == 0x44));
+
+        let (s2, d2) = gamepad_to_keyboard_state_with_hysteresis(
+            &GamepadInput {
+                lx: 0.22,
+                ..Default::default()
+            },
+            d1,
+        );
+        assert_eq!(d2, (1, 0));
+        assert!(s2.keys.iter().any(|k| k.vk == 0x44));
+
+        let (s3, d3) = gamepad_to_keyboard_state_with_hysteresis(
+            &GamepadInput {
+                lx: 0.18,
+                ..Default::default()
+            },
+            d2,
+        );
+        assert_eq!(d3, (0, 0));
+        assert!(s3.keys.is_empty());
     }
 
     #[test]

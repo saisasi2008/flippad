@@ -1,5 +1,5 @@
 //! Native Win32 input injection (`SendInput`), DPI awareness, held-VK source
-//! isolation, 60 Hz camera-look ticker, dead-man watchdog, clipboard sync,
+//! isolation, 250 Hz camera-look ticker, dead-man watchdog, clipboard sync,
 //! system commands, and host telemetry.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
     ConsumerAction, GamepadInput, WHEEL_DELTA, consumer_action, diff_bitmask, diff_keys,
-    gamepad_to_keyboard_state, is_modifier_vk,
+    gamepad_to_keyboard_state_with_hysteresis, is_modifier_vk,
 };
 
 pub type SessionId = u64;
@@ -27,6 +27,7 @@ const DEFAULT_LOOK_MAX_PX_PER_SEC: f64 = 950.0;
 const LOOK_TICK_INTERVAL: Duration = Duration::from_millis(4); // 250 Hz ultra-smooth camera look
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const GAMEPAD_SEQ_STALE_WINDOW: Duration = Duration::from_millis(1000);
+const GAMEPAD_SEQ_RESET_IDLE_WINDOW: Duration = Duration::from_millis(250);
 const DEFAULT_CHORD_HOLD_MS: u64 = 15;
 const MAX_MOUSE_DELTA: i32 = 2000;
 const MAX_WHEEL_STEPS: i32 = 24;
@@ -116,8 +117,7 @@ struct InputState {
     held_kb_vks: HashMap<u16, (bool, HashSet<SessionId>)>,
     held_gamepad_vks: HashMap<u16, (bool, HashSet<SessionId>)>,
 
-    mouse_rem_x: f64,
-    mouse_rem_y: f64,
+    session_mouse_rem: HashMap<SessionId, (f64, f64)>,
 
     active_look_session: Option<SessionId>,
     gamepad_look_rx: f64,
@@ -129,6 +129,7 @@ struct InputState {
     next_watchdog_at: Option<Instant>,
     last_gamepad_at: Option<Instant>,
     session_gamepad_seq: HashMap<SessionId, (u64, Instant)>,
+    session_gamepad_stick_dir: HashMap<SessionId, (i8, i8)>,
 
     chord_gen: u64,
     pending_chords: Vec<PendingChord>,
@@ -187,9 +188,11 @@ struct ControllerInner {
     record_events: bool,
     on_event: Option<EventCallback>,
     /// Serializes mutating operations and OS emissions. Lock order: `op_lock` -> `state`.
+    /// `state` is always dropped before calling `SendInput` / OS dispatch.
     op_lock: Mutex<()>,
     state: Mutex<InputState>,
     wake_cv: Condvar,
+    wake_event: Option<Arc<platform::WakeEvent>>,
     events: Mutex<VecDeque<InputEvent>>,
     telemetry: Mutex<TelemetryState>,
     dry_clipboard: Mutex<String>,
@@ -212,6 +215,13 @@ impl ControllerInner {
         !self.config.dry_run && !self.suppress_os
     }
 
+    fn notify_wake(&self) {
+        if let Some(ev) = &self.wake_event {
+            ev.signal();
+        }
+        self.wake_cv.notify_all();
+    }
+
     fn emit_event(&self, event: InputEvent) {
         if let Some(cb) = &self.on_event {
             cb(&event);
@@ -224,29 +234,30 @@ impl ControllerInner {
             }
         }
         if self.effective_os_enabled() {
-            self.dispatch_os_event(&event);
+            platform::dispatch_batch(std::slice::from_ref(&event));
         }
     }
 
     fn emit_events(&self, events: Vec<InputEvent>) {
-        for event in events {
-            self.emit_event(event);
+        if events.is_empty() {
+            return;
         }
-    }
-
-    fn dispatch_os_event(&self, event: &InputEvent) {
-        match event {
-            InputEvent::Move { dx, dy } => platform::move_mouse(*dx, *dy),
-            InputEvent::MouseBtn { btn, down } => platform::mouse_button(*btn, *down),
-            InputEvent::Wheel { delta } => platform::wheel(*delta, false),
-            InputEvent::HWheel { delta } => platform::wheel(*delta, true),
-            InputEvent::Key { vk, down, ext } => platform::key(*vk, *down, *ext),
-            InputEvent::Text { s } => platform::type_text(s),
-            InputEvent::System { cmd } => match cmd.as_str() {
-                "lock" => platform::lock_workstation(),
-                "sleep" => platform::suspend_system(),
-                _ => {}
-            },
+        if let Some(cb) = &self.on_event {
+            for event in &events {
+                cb(event);
+            }
+        }
+        if self.record_events {
+            let mut recorded = lock_unpoison(&self.events);
+            for event in &events {
+                recorded.push_back(event.clone());
+            }
+            while recorded.len() > MAX_RECORDED_EVENTS {
+                recorded.pop_front();
+            }
+        }
+        if self.effective_os_enabled() {
+            platform::dispatch_batch(&events);
         }
     }
 
@@ -270,6 +281,14 @@ impl ControllerInner {
     }
 
     fn worker_loop(self: Arc<Self>) {
+        // Prefer a high-resolution waitable timer + event on Windows 10/11 so the 4 ms (250 Hz)
+        // active look ticker is not quantized to the 15.625 ms default OS tick even in the tray.
+        let high_res_timer = if self.wake_event.is_some() {
+            platform::HighResTimer::new()
+        } else {
+            None
+        };
+
         loop {
             let state = lock_unpoison(&self.state);
             if state.closed {
@@ -283,15 +302,26 @@ impl ControllerInner {
             if !look_due && !watchdog_due && !chord_due {
                 match state.earliest_deadline() {
                     None => {
-                        let _guard = self.wake_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                        if let (Some(ev), Some(_)) = (&self.wake_event, &high_res_timer) {
+                            drop(state);
+                            ev.wait_timeout(None);
+                        } else {
+                            let _guard =
+                                self.wake_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
                     }
                     Some(deadline) => {
                         let wait_dur = deadline.saturating_duration_since(now);
                         if !wait_dur.is_zero() {
-                            let (_guard, _) = self
-                                .wake_cv
-                                .wait_timeout(state, wait_dur)
-                                .unwrap_or_else(|e| e.into_inner());
+                            if let (Some(ev), Some(timer)) = (&self.wake_event, &high_res_timer) {
+                                drop(state);
+                                timer.wait_or_wake(ev, wait_dur);
+                            } else {
+                                let (_guard, _) = self
+                                    .wake_cv
+                                    .wait_timeout(state, wait_dur)
+                                    .unwrap_or_else(|e| e.into_inner());
+                            }
                         }
                     }
                 }
@@ -349,7 +379,7 @@ impl ControllerInner {
                 }
             }
 
-            // 3. 60 Hz continuous right-stick camera look ticker.
+            // 3. 250 Hz continuous right-stick camera look ticker.
             if state.next_look_at.is_some_and(|t| now >= t) {
                 if state.gamepad_look_rx == 0.0 && state.gamepad_look_ry == 0.0 {
                     state.stop_look_locked();
@@ -372,7 +402,12 @@ impl ControllerInner {
                     if ix != 0 || iy != 0 {
                         out.push(InputEvent::Move { dx: ix, dy: iy });
                     }
-                    state.next_look_at = Some(now + LOOK_TICK_INTERVAL);
+                    let scheduled = state.next_look_at.unwrap_or(now) + LOOK_TICK_INTERVAL;
+                    state.next_look_at = Some(if scheduled <= now {
+                        now + LOOK_TICK_INTERVAL
+                    } else {
+                        scheduled
+                    });
                 }
             }
 
@@ -449,7 +484,7 @@ impl WinInputController {
     }
 
     /// Creates a controller with an event observer callback and optional OS suppression
-    /// (used for testing 60 Hz camera look ticks and dead-man watchdog behavior safely).
+    /// (used for testing 250 Hz camera look ticks and dead-man watchdog behavior safely).
     pub fn new_with_callback(
         config: InputConfig,
         on_event: EventCallback,
@@ -497,6 +532,7 @@ impl WinInputController {
             op_lock: Mutex::new(()),
             state: Mutex::new(InputState::default()),
             wake_cv: Condvar::new(),
+            wake_event: platform::WakeEvent::new().map(Arc::new),
             events: Mutex::new(VecDeque::new()),
             telemetry: Mutex::new(telemetry),
             dry_clipboard: Mutex::new(String::new()),
@@ -575,20 +611,32 @@ impl WinInputController {
                 return;
             }
             let (dx_i, dy_i) = {
-                let fx = if dx.is_finite() { dx } else { 0.0 } + state.mouse_rem_x;
-                let fy = if dy.is_finite() { dy } else { 0.0 } + state.mouse_rem_y;
+                let (rem_x, rem_y) = state
+                    .session_mouse_rem
+                    .get(&session_id)
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
+                let fx = if dx.is_finite() { dx } else { 0.0 } + rem_x;
+                let fy = if dy.is_finite() { dy } else { 0.0 } + rem_y;
                 let ix = clamp_trunc_i32(fx, -MAX_MOUSE_DELTA, MAX_MOUSE_DELTA);
                 let iy = clamp_trunc_i32(fy, -MAX_MOUSE_DELTA, MAX_MOUSE_DELTA);
-                state.mouse_rem_x = if fx.abs() > f64::from(MAX_MOUSE_DELTA) {
+                let next_rem_x = if fx.abs() > f64::from(MAX_MOUSE_DELTA) {
                     0.0
                 } else {
                     fx - f64::from(ix)
                 };
-                state.mouse_rem_y = if fy.abs() > f64::from(MAX_MOUSE_DELTA) {
+                let next_rem_y = if fy.abs() > f64::from(MAX_MOUSE_DELTA) {
                     0.0
                 } else {
                     fy - f64::from(iy)
                 };
+                if next_rem_x == 0.0 && next_rem_y == 0.0 {
+                    state.session_mouse_rem.remove(&session_id);
+                } else {
+                    state
+                        .session_mouse_rem
+                        .insert(session_id, (next_rem_x, next_rem_y));
+                }
                 (ix, iy)
             };
             if let Some(b) = btn {
@@ -784,9 +832,10 @@ impl WinInputController {
             let seq = input.seq;
             if seq > 0 {
                 if let Some(&(last_seq, last_at)) = state.session_gamepad_seq.get(&session_id) {
-                    let stale_window_expired =
-                        now.duration_since(last_at) > GAMEPAD_SEQ_STALE_WINDOW;
-                    if last_seq > 0 && !stale_window_expired {
+                    let idle = now.duration_since(last_at);
+                    let stale_window_expired = idle > GAMEPAD_SEQ_STALE_WINDOW;
+                    let client_restarted = seq == 1 && idle > GAMEPAD_SEQ_RESET_IDLE_WINDOW;
+                    if last_seq > 0 && !stale_window_expired && !client_restarted {
                         let diff = seq.wrapping_sub(last_seq) as i32;
                         if diff <= 0 {
                             return;
@@ -797,7 +846,17 @@ impl WinInputController {
             }
             state.last_gamepad_at = Some(now);
 
-            let next = gamepad_to_keyboard_state(input);
+            let prev_dir = state
+                .session_gamepad_stick_dir
+                .get(&session_id)
+                .copied()
+                .unwrap_or((0, 0));
+            let (next, next_dir) = gamepad_to_keyboard_state_with_hysteresis(input, prev_dir);
+            if next_dir == (0, 0) {
+                state.session_gamepad_stick_dir.remove(&session_id);
+            } else {
+                state.session_gamepad_stick_dir.insert(session_id, next_dir);
+            }
             let mut next_map: HashMap<u16, bool> = HashMap::with_capacity(next.keys.len());
             for k in &next.keys {
                 next_map.entry(k.vk).or_insert(k.ext);
@@ -884,7 +943,7 @@ impl WinInputController {
             }
         }
         if should_wake {
-            self.inner.wake_cv.notify_all();
+            self.inner.notify_wake();
         }
         self.inner.emit_events(out);
     }
@@ -987,7 +1046,7 @@ impl WinInputController {
             }
         }
         if should_wake {
-            self.inner.wake_cv.notify_all();
+            self.inner.notify_wake();
         }
         self.inner.emit_events(out);
     }
@@ -1123,7 +1182,7 @@ impl WinInputController {
                 state.closed = true;
                 state.worker_handle.take()
             };
-            self.inner.wake_cv.notify_all();
+            self.inner.notify_wake();
             self.inner.emit_events(out);
             handle
         };
@@ -1298,7 +1357,9 @@ fn release_session_locked(
         apply_key_locked(state, vk, false, ext, KeySource::Kb, session_id, out);
     }
 
+    state.session_mouse_rem.remove(&session_id);
     state.session_gamepad_seq.remove(&session_id);
+    state.session_gamepad_stick_dir.remove(&session_id);
     let mut gp_ups: Vec<(u16, bool)> = state
         .held_gamepad_vks
         .iter()
@@ -1322,6 +1383,7 @@ fn release_gamepad_locked(state: &mut InputState, out: &mut Vec<InputEvent>) {
     state.stop_look_locked();
     state.next_watchdog_at = None;
     state.session_gamepad_seq.clear();
+    state.session_gamepad_stick_dir.clear();
 
     if !state.held_gamepad_vks.is_empty() {
         let mut up_list: Vec<(u16, bool)> = state
@@ -1344,12 +1406,12 @@ fn release_gamepad_locked(state: &mut InputState, out: &mut Vec<InputEvent>) {
 
 fn release_all_locked(state: &mut InputState, out: &mut Vec<InputEvent>) {
     state.stop_look_locked();
-    state.mouse_rem_x = 0.0;
-    state.mouse_rem_y = 0.0;
+    state.session_mouse_rem.clear();
     state.next_watchdog_at = None;
     state.pending_chords.clear();
     state.chord_gen = state.chord_gen.wrapping_add(1);
     state.session_gamepad_seq.clear();
+    state.session_gamepad_stick_dir.clear();
 
     if state.prev_mouse_buttons != 0 {
         for bit in MOUSE_BUTTON_BITS {
@@ -1415,8 +1477,10 @@ mod platform {
     use windows_sys::Win32::System::Shutdown::LockWorkStation;
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, GetSystemTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        CREATE_NO_WINDOW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW,
+        CreateWaitableTimerExW, GetSystemTimes, INFINITE, OpenProcess, OpenProcessToken,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        SetEvent, SetWaitableTimerEx, TIMER_ALL_ACCESS, WaitForMultipleObjects,
     };
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -1434,7 +1498,107 @@ mod platform {
         XBUTTON1, XBUTTON2,
     };
 
-    use super::{MAX_CLIPBOARD_UTF16_UNITS, truncate_utf16_no_split};
+    use super::{InputEvent, MAX_CLIPBOARD_UTF16_UNITS, truncate_utf16_no_split};
+
+    pub(crate) struct WakeEvent(HANDLE);
+
+    // SAFETY: Win32 auto-reset event kernel handles are thread-safe for `SetEvent` and waits;
+    // `WakeEvent` owns the handle exclusively and closes it once in `Drop`.
+    unsafe impl Send for WakeEvent {}
+    // SAFETY: See `Send` impl; Win32 event signaling/waiting is thread-safe.
+    unsafe impl Sync for WakeEvent {}
+
+    impl WakeEvent {
+        pub(crate) fn new() -> Option<Self> {
+            // SAFETY: Creates an unnamed auto-reset, initially non-signaled event handle; null is
+            // checked and mapped to `None`.
+            let h = unsafe { CreateEventW(ptr::null(), FALSE, FALSE, ptr::null()) };
+            if h.is_null() { None } else { Some(Self(h)) }
+        }
+
+        pub(crate) fn signal(&self) {
+            // SAFETY: `self.0` is a valid owned event handle for the lifetime of `self`.
+            unsafe {
+                SetEvent(self.0);
+            }
+        }
+
+        pub(crate) fn wait_timeout(&self, timeout: Option<Duration>) {
+            let ms = match timeout {
+                None => INFINITE,
+                Some(d) => d.as_millis().min(u128::from(u32::MAX - 1)) as u32,
+            };
+            let handles = [self.0];
+            // SAFETY: `handles` holds 1 valid live event handle for the duration of the wait.
+            unsafe {
+                WaitForMultipleObjects(1, handles.as_ptr(), FALSE, ms);
+            }
+        }
+    }
+
+    impl Drop for WakeEvent {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `WakeEvent` exclusively owns this non-null Win32 event handle.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub(crate) struct HighResTimer(HANDLE);
+
+    // SAFETY: Win32 waitable timer handles may be moved to and waited on by the worker thread;
+    // `HighResTimer` owns the handle exclusively and closes it once in `Drop`.
+    unsafe impl Send for HighResTimer {}
+
+    impl HighResTimer {
+        pub(crate) fn new() -> Option<Self> {
+            // SAFETY: Requests a Windows 10 1803+ high-resolution auto-reset waitable timer; null
+            // falls back cleanly to `Condvar::wait_timeout`.
+            let h = unsafe {
+                CreateWaitableTimerExW(
+                    ptr::null(),
+                    ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            if h.is_null() { None } else { Some(Self(h)) }
+        }
+
+        pub(crate) fn wait_or_wake(&self, wake: &WakeEvent, duration: Duration) {
+            let ticks_100ns = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+            let due_time = -ticks_100ns;
+            // SAFETY: `self.0` is a valid owned timer handle and `due_time` points to a valid
+            // stack `i64` relative interval in negative 100ns units.
+            let armed = unsafe {
+                SetWaitableTimerEx(self.0, &due_time, 0, None, ptr::null(), ptr::null(), 0)
+            };
+            if armed == 0 {
+                wake.wait_timeout(Some(duration));
+                return;
+            }
+            let handles = [wake.0, self.0];
+            // SAFETY: `handles` references 2 live owned Win32 kernel handles (`wake` and `self`)
+            // for the synchronous duration of `WaitForMultipleObjects`.
+            unsafe {
+                WaitForMultipleObjects(2, handles.as_ptr(), FALSE, INFINITE);
+            }
+        }
+    }
+
+    impl Drop for HighResTimer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `HighResTimer` exclusively owns this non-null Win32 timer handle.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
 
     /// `Win32::System::Ole::CF_UNICODETEXT` (= 13) kept local to avoid an extra crate feature.
     const CF_UNICODETEXT: u32 = 13;
@@ -1555,6 +1719,153 @@ mod platform {
         }
     }
 
+    pub(crate) fn dispatch_batch(events: &[InputEvent]) {
+        let mut batch: Vec<INPUT> = Vec::with_capacity(events.len());
+        let mut cached_enter_scan: Option<u16> = None;
+
+        for event in events {
+            match event {
+                InputEvent::Move { dx, dy } => {
+                    if *dx != 0 || *dy != 0 {
+                        batch.push(INPUT {
+                            r#type: INPUT_MOUSE,
+                            Anonymous: INPUT_0 {
+                                mi: MOUSEINPUT {
+                                    dx: *dx,
+                                    dy: *dy,
+                                    mouseData: 0,
+                                    dwFlags: MOUSEEVENTF_MOVE,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        });
+                    }
+                }
+                InputEvent::Wheel { delta } => {
+                    if *delta != 0 {
+                        batch.push(INPUT {
+                            r#type: INPUT_MOUSE,
+                            Anonymous: INPUT_0 {
+                                mi: MOUSEINPUT {
+                                    dx: 0,
+                                    dy: 0,
+                                    mouseData: *delta as u32,
+                                    dwFlags: MOUSEEVENTF_WHEEL,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        });
+                    }
+                }
+                InputEvent::HWheel { delta } => {
+                    if *delta != 0 {
+                        batch.push(INPUT {
+                            r#type: INPUT_MOUSE,
+                            Anonymous: INPUT_0 {
+                                mi: MOUSEINPUT {
+                                    dx: 0,
+                                    dy: 0,
+                                    mouseData: *delta as u32,
+                                    dwFlags: MOUSEEVENTF_HWHEEL,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        });
+                    }
+                }
+                InputEvent::MouseBtn { btn, down } => {
+                    let flags_opt = match *btn {
+                        1 => Some((
+                            if *down {
+                                MOUSEEVENTF_LEFTDOWN
+                            } else {
+                                MOUSEEVENTF_LEFTUP
+                            },
+                            0u32,
+                        )),
+                        2 => Some((
+                            if *down {
+                                MOUSEEVENTF_RIGHTDOWN
+                            } else {
+                                MOUSEEVENTF_RIGHTUP
+                            },
+                            0u32,
+                        )),
+                        4 => Some((
+                            if *down {
+                                MOUSEEVENTF_MIDDLEDOWN
+                            } else {
+                                MOUSEEVENTF_MIDDLEUP
+                            },
+                            0u32,
+                        )),
+                        8 => Some((
+                            if *down {
+                                MOUSEEVENTF_XDOWN
+                            } else {
+                                MOUSEEVENTF_XUP
+                            },
+                            u32::from(XBUTTON1),
+                        )),
+                        16 => Some((
+                            if *down {
+                                MOUSEEVENTF_XDOWN
+                            } else {
+                                MOUSEEVENTF_XUP
+                            },
+                            u32::from(XBUTTON2),
+                        )),
+                        _ => None,
+                    };
+                    if let Some((dw_flags, mouse_data)) = flags_opt {
+                        batch.push(INPUT {
+                            r#type: INPUT_MOUSE,
+                            Anonymous: INPUT_0 {
+                                mi: MOUSEINPUT {
+                                    dx: 0,
+                                    dy: 0,
+                                    mouseData: mouse_data,
+                                    dwFlags: dw_flags,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        });
+                    }
+                }
+                InputEvent::Key { vk, down, ext } => {
+                    batch.push(build_key_input(*vk, *down, *ext, None));
+                }
+                InputEvent::Text { s } => {
+                    if !s.is_empty() {
+                        let enter_scan = *cached_enter_scan.get_or_insert_with(|| {
+                            // SAFETY: `MapVirtualKeyW` takes scalar integers with no pointers.
+                            unsafe { MapVirtualKeyW(0x0D, MAPVK_VK_TO_VSC) as u16 }
+                        });
+                        batch.extend(build_text_inputs(s, enter_scan));
+                    }
+                }
+                InputEvent::System { cmd } => {
+                    if !batch.is_empty() {
+                        send_inputs(&batch);
+                        batch.clear();
+                    }
+                    match cmd.as_str() {
+                        "lock" => lock_workstation(),
+                        "sleep" => suspend_system(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !batch.is_empty() {
+            send_inputs(&batch);
+        }
+    }
+
     pub(crate) fn init_dpi_awareness() {
         // SAFETY: `SetProcessDpiAwarenessContext` and `SetProcessDPIAware` take no pointers and
         // are safe to invoke once at startup.
@@ -1563,110 +1874,6 @@ mod platform {
                 SetProcessDPIAware();
             }
         }
-    }
-
-    pub(crate) fn move_mouse(dx: i32, dy: i32) {
-        if dx == 0 && dy == 0 {
-            return;
-        }
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx,
-                    dy,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        send_inputs(&[input]);
-    }
-
-    pub(crate) fn wheel(delta: i32, horizontal: bool) {
-        if delta == 0 {
-            return;
-        }
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: delta as u32,
-                    dwFlags: if horizontal {
-                        MOUSEEVENTF_HWHEEL
-                    } else {
-                        MOUSEEVENTF_WHEEL
-                    },
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        send_inputs(&[input]);
-    }
-
-    pub(crate) fn mouse_button(btn: u32, down: bool) {
-        let (dw_flags, mouse_data) = match btn {
-            1 => (
-                if down {
-                    MOUSEEVENTF_LEFTDOWN
-                } else {
-                    MOUSEEVENTF_LEFTUP
-                },
-                0u32,
-            ),
-            2 => (
-                if down {
-                    MOUSEEVENTF_RIGHTDOWN
-                } else {
-                    MOUSEEVENTF_RIGHTUP
-                },
-                0u32,
-            ),
-            4 => (
-                if down {
-                    MOUSEEVENTF_MIDDLEDOWN
-                } else {
-                    MOUSEEVENTF_MIDDLEUP
-                },
-                0u32,
-            ),
-            8 => (
-                if down {
-                    MOUSEEVENTF_XDOWN
-                } else {
-                    MOUSEEVENTF_XUP
-                },
-                u32::from(XBUTTON1),
-            ),
-            16 => (
-                if down {
-                    MOUSEEVENTF_XDOWN
-                } else {
-                    MOUSEEVENTF_XUP
-                },
-                u32::from(XBUTTON2),
-            ),
-            _ => return,
-        };
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: mouse_data,
-                    dwFlags: dw_flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        send_inputs(&[input]);
     }
 
     pub(crate) fn build_key_input(
@@ -1719,11 +1926,6 @@ mod platform {
         }
     }
 
-    pub(crate) fn key(vk: u16, down: bool, ext: bool) {
-        let input = build_key_input(vk, down, ext, None);
-        send_inputs(&[input]);
-    }
-
     pub(crate) fn build_text_inputs(text: &str, enter_scan: u16) -> Vec<INPUT> {
         let units: Vec<u16> = text.encode_utf16().collect();
         let mut inputs = Vec::with_capacity(units.len() * 2);
@@ -1774,16 +1976,6 @@ mod platform {
             i += 1;
         }
         inputs
-    }
-
-    pub(crate) fn type_text(text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        // SAFETY: `MapVirtualKeyW` takes scalar integer arguments with no pointers.
-        let enter_scan = unsafe { MapVirtualKeyW(0x0D, MAPVK_VK_TO_VSC) as u16 };
-        let inputs = build_text_inputs(text, enter_scan);
-        send_inputs(&inputs);
     }
 
     pub(crate) fn lock_workstation() {
@@ -2125,14 +2317,34 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
+    use std::time::Duration;
+
+    use super::InputEvent;
+
+    pub(crate) struct WakeEvent;
+
+    impl WakeEvent {
+        pub(crate) fn new() -> Option<Self> {
+            None
+        }
+
+        pub(crate) fn signal(&self) {}
+
+        pub(crate) fn wait_timeout(&self, _timeout: Option<Duration>) {}
+    }
+
+    pub(crate) struct HighResTimer;
+
+    impl HighResTimer {
+        pub(crate) fn new() -> Option<Self> {
+            None
+        }
+
+        pub(crate) fn wait_or_wake(&self, _wake: &WakeEvent, _duration: Duration) {}
+    }
+
+    pub(crate) fn dispatch_batch(_events: &[InputEvent]) {}
     pub(crate) fn init_dpi_awareness() {}
-    pub(crate) fn move_mouse(_dx: i32, _dy: i32) {}
-    pub(crate) fn wheel(_delta: i32, _horizontal: bool) {}
-    pub(crate) fn mouse_button(_btn: u32, _down: bool) {}
-    pub(crate) fn key(_vk: u16, _down: bool, _ext: bool) {}
-    pub(crate) fn type_text(_text: &str) {}
-    pub(crate) fn lock_workstation() {}
-    pub(crate) fn suspend_system() {}
     pub(crate) fn adjust_brightness(_delta: i32) {}
     pub(crate) fn read_system_times() -> Option<(u64, u64, u64)> {
         None
@@ -2400,6 +2612,101 @@ mod tests {
         });
         assert!(w_up, "expected watchdog to release W (0x57)");
         ctrl.close();
+    }
+
+    #[test]
+    fn mouse_remainder_is_scoped_per_session_and_reset_on_release() {
+        let ctrl = WinInputController::new(InputConfig {
+            dry_run: true,
+            ..InputConfig::default()
+        });
+        // Session 1 accumulates +0.6 sub-pixel remainder.
+        ctrl.handle_mouse_for(1, 0.6, 0.0, 0.0, 0.0, None);
+        assert!(ctrl.recorded_events().is_empty());
+
+        // Session 2 sending +0.6 must NOT inherit session 1's remainder (0.6 < 1.0).
+        ctrl.handle_mouse_for(2, 0.6, 0.0, 0.0, 0.0, None);
+        assert!(ctrl.recorded_events().is_empty());
+
+        // Releasing session 1 clears only session 1's remainder.
+        ctrl.release_session(1);
+        ctrl.handle_mouse_for(1, 0.6, 0.0, 0.0, 0.0, None);
+        assert!(ctrl.recorded_events().is_empty());
+
+        // Session 2 still keeps its own 0.6 remainder -> 0.6 + 0.6 = 1.2 -> emits dx=1.
+        ctrl.handle_mouse_for(2, 0.6, 0.0, 0.0, 0.0, None);
+        assert_eq!(
+            ctrl.recorded_events(),
+            vec![InputEvent::Move { dx: 1, dy: 0 }]
+        );
+    }
+
+    #[test]
+    fn gamepad_seq_one_accepted_after_idle_reset_and_hysteresis_holds_key() {
+        let ctrl = WinInputController::new(InputConfig {
+            dry_run: true,
+            ..InputConfig::default()
+        });
+        ctrl.handle_gamepad(&GamepadInput {
+            seq: 50,
+            lx: 0.30,
+            ..GamepadInput::default()
+        });
+        assert!(ctrl.is_gamepad_vk_held(0x44)); // D entered above 0.25
+
+        // Oscillating in 0.22..=0.24 must keep D held without chatter.
+        ctrl.handle_gamepad(&GamepadInput {
+            seq: 51,
+            lx: 0.22,
+            ..GamepadInput::default()
+        });
+        assert!(ctrl.is_gamepad_vk_held(0x44));
+        ctrl.handle_gamepad(&GamepadInput {
+            seq: 52,
+            lx: 0.24,
+            ..GamepadInput::default()
+        });
+        assert!(ctrl.is_gamepad_vk_held(0x44));
+
+        // Dropping below exit threshold 0.19 releases D.
+        ctrl.handle_gamepad(&GamepadInput {
+            seq: 53,
+            lx: 0.18,
+            ..GamepadInput::default()
+        });
+        assert!(!ctrl.is_gamepad_vk_held(0x44));
+
+        // Wait >250ms idle (still <1000ms stale window) then send seq=1 -> must be accepted.
+        thread::sleep(Duration::from_millis(280));
+        ctrl.handle_gamepad(&GamepadInput {
+            seq: 1,
+            btn: 1,
+            ..GamepadInput::default()
+        });
+        assert!(ctrl.is_gamepad_vk_held(0x20));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_high_res_timer_achieves_near_250hz_cadence() {
+        let Some(wake) = platform::WakeEvent::new() else {
+            return;
+        };
+        let Some(timer) = platform::HighResTimer::new() else {
+            return;
+        };
+        let start = Instant::now();
+        let mut ticks = 0u32;
+        while ticks < 25 {
+            timer.wait_or_wake(&wake, LOOK_TICK_INTERVAL);
+            ticks += 1;
+        }
+        let elapsed = start.elapsed();
+        // 25 x 4ms = ~100ms (stock 15.625ms OS tick would take ~390ms).
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "expected high-res 4ms ticks to complete 25 ticks in <200ms, took {elapsed:?}"
+        );
     }
 
     #[test]

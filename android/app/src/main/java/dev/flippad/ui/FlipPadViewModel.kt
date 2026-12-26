@@ -14,9 +14,11 @@ import dev.flippad.data.FlipPadSettings
 import dev.flippad.data.GamepadControlConfig
 import dev.flippad.data.GamepadControlId
 import dev.flippad.data.GamepadGlyphStyle
+import dev.flippad.data.GamepadGyroMode
 import dev.flippad.data.GamepadLayoutConfig
 import dev.flippad.data.GamepadLayoutPreset
 import dev.flippad.data.GamepadLayoutPresets
+import dev.flippad.data.GyroActivationMode
 import dev.flippad.data.HostProfile
 import dev.flippad.data.UpdateMode
 import dev.flippad.updater.UpdateManager
@@ -39,7 +41,11 @@ import dev.flippad.domain.PointerMath
 import dev.flippad.domain.TransportMode
 import dev.flippad.domain.TransportStatus
 import dev.flippad.sensors.MotionEngine
+import dev.flippad.sensors.MotionMath
 import dev.flippad.domain.LinkState
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import dev.flippad.transport.ConnectionHub
 import dev.flippad.transport.DiscoveredHost
 import dev.flippad.transport.ParsedConnectUri
@@ -92,6 +98,9 @@ class FlipPadViewModel(
     private val _tiltSteeringActive = MutableStateFlow(false)
     val tiltSteeringActive: StateFlow<Boolean> = _tiltSteeringActive.asStateFlow()
 
+    private val _clutchActive = MutableStateFlow(false)
+    val clutchActive: StateFlow<Boolean> = _clutchActive.asStateFlow()
+
     private val _landscapeLocked = MutableStateFlow(false)
     val landscapeLocked: StateFlow<Boolean> = _landscapeLocked.asStateFlow()
 
@@ -135,13 +144,9 @@ class FlipPadViewModel(
     @Volatile
     private var mouseButtons: Int = 0
 
-    @Volatile
+    private val gamepadStateLock = Any()
     private var latestGamepadState: GamepadState = GamepadState.NEUTRAL
-
-    @Volatile
     private var faceButtonsMask: Int = 0
-
-    @Volatile
     private var paddleButtonsMask: Int = 0
 
     private val heldControlButtons = LinkedHashMap<GamepadControlId, Int>()
@@ -156,30 +161,80 @@ class FlipPadViewModel(
     private val accLock = Any()
     private val gyroXAcc = PointerMath.FractionalAccumulator()
     private val gyroYAcc = PointerMath.FractionalAccumulator()
+    private val lastDeltaNs = AtomicLong(0L)
+    private val lastRightStickNs = AtomicLong(0L)
+    private val rightStickActive = AtomicBoolean(false)
+    private var rightStickResetJob: Job? = null
+
+    @Volatile
+    private var l2HeldForGyro: Boolean = false
+
+    @Volatile
+    private var r2HeldForGyro: Boolean = false
+
+    @Volatile
+    private var dsuListenerAttached: Boolean = false
+
+    private val motionSampleListener = MotionEngine.MotionSampleListener { tsUs, axG, ayG, azG, gxDps, gyDps, gzDps ->
+        if (!prefs.currentSettings().dsuStreamEnabled ||
+            !appInForeground ||
+            status.value.state != LinkState.CONNECTED ||
+            settings.value.oledDimMode
+        ) {
+            return@MotionSampleListener
+        }
+        when (activeMode.value) {
+            TransportMode.WIFI_UDP -> hub.wifi.sendMotion(tsUs, axG, ayG, azG, gxDps, gyDps, gzDps)
+            TransportMode.USB_ADB -> hub.usb.sendMotion(tsUs, axG, ayG, azG, gxDps, gyDps, gzDps)
+            TransportMode.BLUETOOTH_HID -> Unit
+        }
+    }
 
     init {
-        keySound.profile = prefs.currentSettings().soundProfile
+        val initialSettings = prefs.currentSettings()
+        keySound.profile = initialSettings.soundProfile
         bluetooth.setLogCallback { msg -> hub.appendLog("BT", msg.removePrefix("[BT] ")) }
-        bluetooth.setDescriptorProfile(prefs.currentSettings().descriptorProfile)
-        applyMotionConfig(prefs.currentSettings())
+        bluetooth.setDescriptorProfile(initialSettings.descriptorProfile)
+        if (initialSettings.gyroBiasX != 0f || initialSettings.gyroBiasY != 0f || initialSettings.gyroBiasZ != 0f) {
+            motionEngine.setInitialGyroBias(
+                initialSettings.gyroBiasX,
+                initialSettings.gyroBiasY,
+                initialSettings.gyroBiasZ,
+            )
+        }
+        applyMotionConfig(initialSettings)
 
         // Zero-boxing primitive callback invoked directly on FlipPad-Sensors off the Main thread.
         motionEngine.setMotionDeltaListener { degX, degY ->
+            val cur = prefs.currentSettings()
             if (!_airMouseActive.value ||
+                _clutchActive.value ||
                 !appInForeground ||
                 status.value.state != LinkState.CONNECTED ||
-                settings.value.oledDimMode
+                cur.oledDimMode
             ) {
                 return@setMotionDeltaListener
             }
+            val nowNs = System.nanoTime()
+            val prevNs = lastDeltaNs.getAndSet(nowNs)
+            val dtSec = if (prevNs > 0L && nowNs > prevNs) {
+                ((nowNs - prevNs) * 1e-9f).coerceIn(0.002f, 0.05f)
+            } else {
+                0.01f
+            }
+
             val tab = _selectedTab.value
             val isPadAirMouse = tab == FlipPadTab.PAD
-            val isGameGyroAim = tab == FlipPadTab.GAME &&
-                !_gamepadEditMode.value &&
-                settings.value.gamepadLayoutPreset != GamepadLayoutPreset.RACING
-            if (isPadAirMouse || isGameGyroAim) {
+            val isGameActive = tab == FlipPadTab.GAME && !_gamepadEditMode.value
+            val gameMode = cur.gamepadGyroMode
+            if (isGameActive && !isGamepadGyroGateOpen(cur.gyroActivationMode)) {
+                zeroRightStickIfActive()
+                return@setMotionDeltaListener
+            }
+
+            if (isPadAirMouse || (isGameActive && gameMode == GamepadGyroMode.AIR_MOUSE)) {
                 // 1.0 sensitivity ≈ 16 px per degree of physical turn (smooth tracking + fast flicks)
-                val scale = prefs.currentSettings().gyroSensitivity * 16f
+                val scale = cur.gyroSensitivity * 16f
                 val dx: Int
                 val dy: Int
                 synchronized(accLock) {
@@ -189,32 +244,68 @@ class FlipPadViewModel(
                 if (dx != 0 || dy != 0) {
                     sendMouseDelta(dx, dy, 0, 0, null)
                 }
+            } else if (isGameActive && gameMode == GamepadGyroMode.RIGHT_STICK) {
+                val yawDps = (degX / dtSec) * cur.gyroSensitivity
+                val pitchDps = (degY / dtSec) * cur.gyroSensitivity
+                val (rx, ry) = MotionMath.gyroRateToRightStick(
+                    yawDegPerSec = yawDps,
+                    pitchDegPerSec = pitchDps,
+                    maxTurnRateDegPerSec = 90f,
+                    antiDeadzone = 0.24f,
+                    curveGamma = 1.0f,
+                    maxOutput = 0.98f,
+                )
+                synchronized(gamepadStateLock) {
+                    val next = latestGamepadState.copy(
+                        rx = rx.coerceIn(-1f, 1f),
+                        ry = ry.coerceIn(-1f, 1f),
+                        buttons = faceButtonsMask or paddleButtonsMask,
+                    )
+                    latestGamepadState = next
+                    hub.sendGamepad(next)
+                }
+                if (rx != 0f || ry != 0f) {
+                    lastRightStickNs.set(nowNs)
+                    rightStickActive.set(true)
+                    ensureRightStickResetWatcher()
+                } else {
+                    rightStickActive.set(false)
+                }
             }
         }
 
         // Zero-latency direct tilt-steering callback on FlipPad-Sensors (bypasses Main UI thread & Compose VSync!)
         motionEngine.setSteeringListener { steer, _ ->
+            val cur = prefs.currentSettings()
             if (!_tiltSteeringActive.value ||
                 !appInForeground ||
                 status.value.state != LinkState.CONNECTED ||
-                settings.value.oledDimMode ||
+                cur.oledDimMode ||
                 _gamepadEditMode.value ||
                 _selectedTab.value != FlipPadTab.GAME ||
-                settings.value.gamepadLayoutPreset != GamepadLayoutPreset.RACING
+                cur.gamepadGyroMode != GamepadGyroMode.TILT_STEER
             ) {
                 return@setSteeringListener
             }
-            val next = latestGamepadState.copy(
-                lx = steer.coerceIn(-1f, 1f),
-                buttons = faceButtonsMask or paddleButtonsMask,
-            )
-            latestGamepadState = next
-            hub.sendGamepad(next)
+            if (!isGamepadGyroGateOpen(cur.gyroActivationMode)) {
+                return@setSteeringListener
+            }
+            synchronized(gamepadStateLock) {
+                val next = latestGamepadState.copy(
+                    lx = steer.coerceIn(-1f, 1f),
+                    buttons = faceButtonsMask or paddleButtonsMask,
+                )
+                latestGamepadState = next
+                hub.sendGamepad(next)
+            }
         }
 
         motionEngine.setCalibrationListener { event ->
             when (event) {
-                MotionEngine.CalibrationEvent.DONE -> showMessage("Gyro calibrated")
+                MotionEngine.CalibrationEvent.DONE -> {
+                    persistGyroBiasIfChanged(force = true)
+                    showMessage("Gyro calibrated")
+                }
                 MotionEngine.CalibrationEvent.MOVED_ABORTED -> showMessage("Hold still to calibrate gyro")
                 MotionEngine.CalibrationEvent.RECENTERED -> Unit
             }
@@ -250,7 +341,153 @@ class FlipPadViewModel(
             antiDeadzone = cur.tiltAntiDeadzone,
             exponent = cur.tiltExponent,
             gyroAccel = cur.gyroAccel,
+            gyroSpace = cur.gyroSpace,
+            gyroFilterMode = cur.gyroFilterMode,
+            verticalScale = cur.gyroVerticalScale,
+            smoothThresholdDegPerSec = cur.gyroSmoothThresholdDps,
+            leadCompMs = cur.gyroLeadCompMs,
+            triggerDampening = cur.gyroTriggerDampening,
+            clickFreezeEnabled = cur.gyroClickFreeze,
+            autoSleepFlat = cur.gyroAutoSleepFlat,
         )
+    }
+
+    private fun isGamepadGyroGateOpen(activation: GyroActivationMode): Boolean = when (activation) {
+        GyroActivationMode.TOGGLE -> true
+        GyroActivationMode.HOLD_L2 -> l2HeldForGyro
+        GyroActivationMode.HOLD_R2 -> r2HeldForGyro
+        GyroActivationMode.HOLD_L2_OR_R2 -> l2HeldForGyro || r2HeldForGyro
+    }
+
+    private fun updateTriggerGyroFlags(state: GamepadState) {
+        val l2 = state.lt > 0.20f || (state.buttons and GamepadButtons.LT_BTN) != 0
+        val r2 = state.rt > 0.20f || (state.buttons and GamepadButtons.RT_BTN) != 0
+        l2HeldForGyro = l2
+        r2HeldForGyro = r2
+        val act = prefs.currentSettings().gyroActivationMode
+        val dampenHeld = when (act) {
+            GyroActivationMode.HOLD_L2 -> r2
+            else -> l2 || r2
+        }
+        motionEngine.setTriggerHeld(dampenHeld)
+        if (!isGamepadGyroGateOpen(act)) {
+            zeroRightStickIfActive()
+        }
+    }
+
+    private fun zeroRightStickIfActive() {
+        if (!rightStickActive.getAndSet(false)) return
+        synchronized(gamepadStateLock) {
+            if (latestGamepadState.rx != 0f || latestGamepadState.ry != 0f) {
+                val cleared = latestGamepadState.copy(
+                    rx = 0f,
+                    ry = 0f,
+                    buttons = faceButtonsMask or paddleButtonsMask,
+                )
+                latestGamepadState = cleared
+                hub.sendGamepad(cleared)
+            }
+        }
+    }
+
+    private fun ensureRightStickResetWatcher() {
+        if (rightStickResetJob?.isActive == true) return
+        rightStickResetJob = viewModelScope.launch {
+            while (rightStickActive.get()) {
+                delay(20L)
+                if (System.nanoTime() - lastRightStickNs.get() >= 28_000_000L) {
+                    zeroRightStickIfActive()
+                    break
+                }
+            }
+        }
+    }
+
+    private fun persistGyroBiasIfChanged(force: Boolean = false) {
+        val b = motionEngine.getGyroBiasDegPerSec()
+        if (b.size < 3 || !b[0].isFinite() || !b[1].isFinite() || !b[2].isFinite()) return
+        val cur = prefs.currentSettings()
+        val delta = maxOf(
+            abs(b[0] - cur.gyroBiasX),
+            abs(b[1] - cur.gyroBiasY),
+            abs(b[2] - cur.gyroBiasZ),
+        )
+        if (force || delta > 0.02f) {
+            prefs.updateSettings {
+                it.copy(gyroBiasX = b[0], gyroBiasY = b[1], gyroBiasZ = b[2])
+            }
+        }
+    }
+
+    private fun emitClickStartRollback() {
+        val cur = prefs.currentSettings()
+        if (!cur.gyroClickFreeze || !_airMouseActive.value || _clutchActive.value) return
+        val tab = _selectedTab.value
+        val isAim = tab == FlipPadTab.PAD ||
+            (tab == FlipPadTab.GAME && !_gamepadEditMode.value && cur.gamepadGyroMode == GamepadGyroMode.AIR_MOUSE)
+        if (!isAim || status.value.state != LinkState.CONNECTED || cur.oledDimMode) return
+        val packed = motionEngine.onClickStart()
+        val rx = MotionEngine.unpackRollbackX(packed)
+        val ry = MotionEngine.unpackRollbackY(packed)
+        if (rx == 0f && ry == 0f) return
+        val scale = cur.gyroSensitivity * 16f
+        val dx: Int
+        val dy: Int
+        synchronized(accLock) {
+            dx = gyroXAcc.apply(rx, scale)
+            dy = gyroYAcc.apply(ry, scale)
+        }
+        if (dx != 0 || dy != 0) {
+            sendMouseDelta(dx, dy, 0, 0, null)
+        }
+    }
+
+    fun currentSteering(): Float = motionEngine.currentSteering()
+
+    fun setClutchActive(active: Boolean) {
+        if (_clutchActive.value == active) return
+        _clutchActive.value = active
+        if (active) {
+            resetGyroAccumulators()
+        }
+    }
+
+    fun resetGyroBias() {
+        motionEngine.clearGyroBias()
+        prefs.updateSettings { it.copy(gyroBiasX = 0f, gyroBiasY = 0f, gyroBiasZ = 0f) }
+        showMessage("Saved gyro bias cleared")
+    }
+
+    fun changeGamepadGyroMode(mode: GamepadGyroMode) {
+        val prev = prefs.currentSettings().gamepadGyroMode
+        if (prev != mode) {
+            _clutchActive.value = false
+            resetGyroAccumulators()
+            zeroRightStickIfActive()
+            if (prev == GamepadGyroMode.TILT_STEER) {
+                _tiltSteeringActive.value = false
+                synchronized(gamepadStateLock) {
+                    val cleared = latestGamepadState.copy(
+                        lx = 0f,
+                        buttons = faceButtonsMask or paddleButtonsMask,
+                    )
+                    latestGamepadState = cleared
+                    hub.sendGamepad(cleared)
+                }
+            }
+            if (mode == GamepadGyroMode.OFF || mode == GamepadGyroMode.TILT_STEER) {
+                _airMouseActive.value = false
+            }
+        }
+        updateSettings { it.copy(gamepadGyroMode = mode) }
+    }
+
+    fun cycleGamepadGyroMode() {
+        val entries = GamepadGyroMode.entries
+        val cur = prefs.currentSettings().gamepadGyroMode
+        val next = entries[(cur.ordinal + 1) % entries.size]
+        changeGamepadGyroMode(next)
+        showMessage("Gamepad gyro: ${next.label}")
     }
 
     private fun resetGyroAccumulators() {
@@ -258,6 +495,7 @@ class FlipPadViewModel(
             gyroXAcc.reset()
             gyroYAcc.reset()
         }
+        lastDeltaNs.set(0L)
     }
 
     fun builtInMacrosForCurrentOs(): List<MacroPreset> = BuiltInMacros.forOs(settings.value.targetOs)
@@ -269,6 +507,8 @@ class FlipPadViewModel(
         val prevTab = _selectedTab.value
         _selectedTab.value = tab
         if (prevTab != tab) {
+            _clutchActive.value = false
+            zeroRightStickIfActive()
             // Keep air-mouse and tilt-steering roles strictly separate across tab switches
             if (prevTab == FlipPadTab.PAD && tab != FlipPadTab.PAD) {
                 _airMouseActive.value = false
@@ -277,17 +517,22 @@ class FlipPadViewModel(
             if (prevTab == FlipPadTab.GAME && tab != FlipPadTab.GAME) {
                 _airMouseActive.value = false
                 _tiltSteeringActive.value = false
+                l2HeldForGyro = false
+                r2HeldForGyro = false
+                motionEngine.setTriggerHeld(false)
                 resetGyroAccumulators()
             }
         }
         if (prevTab == FlipPadTab.GAME && tab != FlipPadTab.GAME) {
             releaseAllRemapKeys()
             synchronized(controlBtnLock) { heldControlButtons.clear() }
-            if (faceButtonsMask != 0 || paddleButtonsMask != 0 || latestGamepadState != GamepadState.NEUTRAL) {
-                faceButtonsMask = 0
-                paddleButtonsMask = 0
-                latestGamepadState = GamepadState.NEUTRAL
-                hub.sendGamepad(GamepadState.NEUTRAL)
+            synchronized(gamepadStateLock) {
+                if (faceButtonsMask != 0 || paddleButtonsMask != 0 || latestGamepadState != GamepadState.NEUTRAL) {
+                    faceButtonsMask = 0
+                    paddleButtonsMask = 0
+                    latestGamepadState = GamepadState.NEUTRAL
+                    hub.sendGamepad(GamepadState.NEUTRAL)
+                }
             }
         }
         if ((prevTab == FlipPadTab.PAD || prevTab == FlipPadTab.GAME) && prevTab != tab && mouseButtons != 0) {
@@ -324,7 +569,18 @@ class FlipPadViewModel(
         if (bluetooth.descriptorProfile.value != cur.descriptorProfile) {
             bluetooth.setDescriptorProfile(cur.descriptorProfile)
         }
-        if (prev.oledDimMode != cur.oledDimMode || prev.gamepadLayoutPreset != cur.gamepadLayoutPreset) {
+        if (prev.oledDimMode != cur.oledDimMode) {
+            if (cur.oledDimMode) {
+                _clutchActive.value = false
+                resetGyroAccumulators()
+                zeroRightStickIfActive()
+            }
+            syncMotionEngineState()
+        } else if (prev.gamepadLayoutPreset != cur.gamepadLayoutPreset ||
+            prev.gamepadGyroMode != cur.gamepadGyroMode ||
+            prev.gyroActivationMode != cur.gyroActivationMode ||
+            prev.dsuStreamEnabled != cur.dsuStreamEnabled
+        ) {
             syncMotionEngineState()
         }
     }
@@ -411,9 +667,14 @@ class FlipPadViewModel(
     }
 
     fun toggleGyro() {
-        val isRacingTiltMode = _selectedTab.value == FlipPadTab.GAME &&
-            settings.value.gamepadLayoutPreset == GamepadLayoutPreset.RACING
-        if (isRacingTiltMode) {
+        val cur = prefs.currentSettings()
+        val isGameTab = _selectedTab.value == FlipPadTab.GAME
+        if (isGameTab && cur.gamepadGyroMode == GamepadGyroMode.OFF) {
+            showMessage("Set Gamepad Gyro mode (Mouse / R-Stick / Tilt)")
+            return
+        }
+        val isTiltMode = isGameTab && cur.gamepadGyroMode == GamepadGyroMode.TILT_STEER
+        if (isTiltMode) {
             if (!motionEngine.tiltSteeringAvailable) {
                 showMessage("No tilt/motion sensor detected")
                 return
@@ -429,12 +690,14 @@ class FlipPadViewModel(
                 }
             } else {
                 // Zero only steering axis lx; preserve held gas/brake/face/paddle buttons!
-                val cleared = latestGamepadState.copy(
-                    lx = 0f,
-                    buttons = faceButtonsMask or paddleButtonsMask,
-                )
-                latestGamepadState = cleared
-                hub.sendGamepad(cleared)
+                synchronized(gamepadStateLock) {
+                    val cleared = latestGamepadState.copy(
+                        lx = 0f,
+                        buttons = faceButtonsMask or paddleButtonsMask,
+                    )
+                    latestGamepadState = cleared
+                    hub.sendGamepad(cleared)
+                }
                 syncMotionEngineState()
                 showMessage("Tilt steering off")
             }
@@ -452,17 +715,22 @@ class FlipPadViewModel(
         }
         val next = !_airMouseActive.value
         _airMouseActive.value = next
+        _clutchActive.value = false
         resetGyroAccumulators()
+        if (!next) {
+            zeroRightStickIfActive()
+        }
         if (next) {
             val started = syncMotionEngineState()
             if (status.value.state != LinkState.CONNECTED) {
                 showMessage("Gyro armed — connect PC to start")
             } else if (started) {
+                val modeLabel = if (isGameTab) cur.gamepadGyroMode.label else "Air-mouse"
                 if (motionEngine.sensorKind == MotionEngine.SensorKind.GYROSCOPE) {
                     motionEngine.calibrateGyroBias()
                     showMessage("Calibrating — hold still…")
                 } else {
-                    showMessage("Air-mouse active (${motionEngine.sensorKind.label})")
+                    showMessage("$modeLabel active (${motionEngine.sensorKind.label})")
                 }
             }
         } else {
@@ -493,17 +761,25 @@ class FlipPadViewModel(
         val wasBackground = !appInForeground
         appInForeground = inForeground
         if (!inForeground) {
+            _clutchActive.value = false
+            l2HeldForGyro = false
+            r2HeldForGyro = false
+            motionEngine.setTriggerHeld(false)
+            zeroRightStickIfActive()
+            resetGyroAccumulators()
             releaseAllRemapKeys()
             if (mouseButtons != 0) {
                 mouseButtons = 0
                 hub.sendMouse(MouseState())
             }
             synchronized(controlBtnLock) { heldControlButtons.clear() }
-            if (faceButtonsMask != 0 || paddleButtonsMask != 0 || latestGamepadState != GamepadState.NEUTRAL) {
-                faceButtonsMask = 0
-                paddleButtonsMask = 0
-                latestGamepadState = GamepadState.NEUTRAL
-                hub.sendGamepad(GamepadState.NEUTRAL)
+            synchronized(gamepadStateLock) {
+                if (faceButtonsMask != 0 || paddleButtonsMask != 0 || latestGamepadState != GamepadState.NEUTRAL) {
+                    faceButtonsMask = 0
+                    paddleButtonsMask = 0
+                    latestGamepadState = GamepadState.NEUTRAL
+                    hub.sendGamepad(GamepadState.NEUTRAL)
+                }
             }
         }
         val started = syncMotionEngineState()
@@ -592,23 +868,43 @@ class FlipPadViewModel(
     }
 
     private fun syncMotionEngineState(): Boolean {
+        val cur = prefs.currentSettings()
+        val connected = status.value.state == LinkState.CONNECTED
         val activeAllowed = appInForeground &&
-            status.value.state == LinkState.CONNECTED &&
+            connected &&
             !_gamepadEditMode.value &&
-            !settings.value.oledDimMode
+            !cur.oledDimMode
         val tab = _selectedTab.value
-        val preset = settings.value.gamepadLayoutPreset
+        val gameMode = cur.gamepadGyroMode
+        val wantDsu = appInForeground &&
+            connected &&
+            !cur.oledDimMode &&
+            cur.dsuStreamEnabled &&
+            activeMode.value != TransportMode.BLUETOOTH_HID &&
+            (motionEngine.airMouseAvailable || motionEngine.tiltSteeringAvailable)
+
+        if (wantDsu && !dsuListenerAttached) {
+            motionEngine.setMotionSampleListener(motionSampleListener)
+            dsuListenerAttached = true
+        } else if (!wantDsu && dsuListenerAttached) {
+            motionEngine.setMotionSampleListener(null)
+            dsuListenerAttached = false
+        }
+
         val needAirMouse = activeAllowed && _airMouseActive.value && motionEngine.airMouseAvailable &&
-            (tab == FlipPadTab.PAD || (tab == FlipPadTab.GAME && preset != GamepadLayoutPreset.RACING))
+            (tab == FlipPadTab.PAD || (tab == FlipPadTab.GAME && (gameMode == GamepadGyroMode.AIR_MOUSE || gameMode == GamepadGyroMode.RIGHT_STICK)))
         val needTilt = activeAllowed && _tiltSteeringActive.value && motionEngine.tiltSteeringAvailable &&
-            tab == FlipPadTab.GAME && preset == GamepadLayoutPreset.RACING
-        if (!needAirMouse && !needTilt) {
+            tab == FlipPadTab.GAME && gameMode == GamepadGyroMode.TILT_STEER
+        val startAir = needAirMouse || (wantDsu && motionEngine.airMouseAvailable)
+        val startTilt = needTilt || (wantDsu && motionEngine.tiltSteeringAvailable && !startAir)
+        if (!startAir && !startTilt) {
+            persistGyroBiasIfChanged()
             motionEngine.stop()
             return false
         }
         val ok = motionEngine.start(
-            includeAirMouse = needAirMouse,
-            includeTiltSteering = needTilt,
+            includeAirMouse = startAir,
+            includeTiltSteering = startTilt,
         )
         if (!ok) {
             if (needAirMouse) _airMouseActive.value = false
@@ -620,10 +916,19 @@ class FlipPadViewModel(
 
     fun sendMouseDelta(dx: Int, dy: Int, wheel: Int, pan: Int, buttonsOverride: Int?) {
         val mask = buttonsOverride ?: mouseButtons
-        val dxList = PointerMath.chunks(dx)
-        val dyList = PointerMath.chunks(dy)
-        val wList = PointerMath.scrollChunks(wheel)
-        val pList = PointerMath.panChunks(pan)
+        val isBt = activeMode.value == TransportMode.BLUETOOTH_HID
+        val moveLimit = if (isBt) PointerMath.MAX_AXIS_DELTA else MAX_NET_MOUSE_DELTA
+        val scrollLimit = if (isBt) PointerMath.MAX_AXIS_DELTA else MAX_NET_SCROLL_DELTA
+        if (!isBt && dx in -moveLimit..moveLimit && dy in -moveLimit..moveLimit &&
+            wheel in -scrollLimit..scrollLimit && pan in -scrollLimit..scrollLimit
+        ) {
+            hub.sendMouse(MouseState(dx = dx, dy = dy, wheel = wheel, pan = pan, buttons = mask))
+            return
+        }
+        val dxList = PointerMath.chunks(dx, moveLimit)
+        val dyList = PointerMath.chunks(dy, moveLimit)
+        val wList = PointerMath.scrollChunks(wheel, scrollLimit)
+        val pList = PointerMath.panChunks(pan, scrollLimit)
         val steps = maxOf(dxList.size, dyList.size, wList.size, pList.size)
         if (steps == 0) {
             hub.sendMouse(MouseState(buttons = mask))
@@ -643,11 +948,15 @@ class FlipPadViewModel(
     }
 
     fun setMouseButton(mask: Int, pressed: Boolean) {
+        if (pressed && (mouseButtons and mask) == 0) {
+            emitClickStartRollback()
+        }
         mouseButtons = if (pressed) mouseButtons or mask else mouseButtons and mask.inv()
         hub.sendMouse(MouseState(buttons = mouseButtons))
     }
 
     fun quickClick(mask: Int) {
+        emitClickStartRollback()
         viewModelScope.launch {
             try {
                 hub.sendMouse(MouseState(buttons = mouseButtons or mask))
@@ -685,16 +994,22 @@ class FlipPadViewModel(
     fun sendGamepad(state: GamepadState) {
         if (state == GamepadState.NEUTRAL) {
             synchronized(controlBtnLock) { heldControlButtons.clear() }
-            faceButtonsMask = 0
-            paddleButtonsMask = 0
-            latestGamepadState = GamepadState.NEUTRAL
-            hub.sendGamepad(GamepadState.NEUTRAL)
+            synchronized(gamepadStateLock) {
+                faceButtonsMask = 0
+                paddleButtonsMask = 0
+                latestGamepadState = GamepadState.NEUTRAL
+                updateTriggerGyroFlags(GamepadState.NEUTRAL)
+                hub.sendGamepad(GamepadState.NEUTRAL)
+            }
             return
         }
-        faceButtonsMask = state.buttons
-        val merged = state.copy(buttons = faceButtonsMask or paddleButtonsMask)
-        latestGamepadState = merged
-        hub.sendGamepad(merged)
+        synchronized(gamepadStateLock) {
+            faceButtonsMask = state.buttons
+            val merged = state.copy(buttons = faceButtonsMask or paddleButtonsMask)
+            latestGamepadState = merged
+            updateTriggerGyroFlags(merged)
+            hub.sendGamepad(merged)
+        }
     }
 
     private fun updateHeldControlButton(id: GamepadControlId, mask: Int, pressed: Boolean) {
@@ -708,10 +1023,13 @@ class FlipPadViewModel(
             for (m in heldControlButtons.values) combined = combined or m
             combined
         }
-        paddleButtonsMask = nextMask
-        val merged = latestGamepadState.copy(buttons = faceButtonsMask or paddleButtonsMask)
-        latestGamepadState = merged
-        hub.sendGamepad(merged)
+        synchronized(gamepadStateLock) {
+            paddleButtonsMask = nextMask
+            val merged = latestGamepadState.copy(buttons = faceButtonsMask or paddleButtonsMask)
+            latestGamepadState = merged
+            updateTriggerGyroFlags(merged)
+            hub.sendGamepad(merged)
+        }
     }
 
     /**
@@ -819,21 +1137,30 @@ class FlipPadViewModel(
 
     fun changeLayoutPreset(preset: GamepadLayoutPreset) {
         val prevPreset = settings.value.gamepadLayoutPreset
+        val prevGyroMode = settings.value.gamepadGyroMode
+        var nextGyroMode = prevGyroMode
         if (prevPreset != preset) {
             if (preset == GamepadLayoutPreset.RACING) {
                 _airMouseActive.value = false
+                zeroRightStickIfActive()
                 resetGyroAccumulators()
+                nextGyroMode = GamepadGyroMode.TILT_STEER
             } else if (prevPreset == GamepadLayoutPreset.RACING) {
                 _tiltSteeringActive.value = false
-                val cleared = latestGamepadState.copy(
-                    lx = 0f,
-                    buttons = faceButtonsMask or paddleButtonsMask,
-                )
-                latestGamepadState = cleared
-                hub.sendGamepad(cleared)
+                synchronized(gamepadStateLock) {
+                    val cleared = latestGamepadState.copy(
+                        lx = 0f,
+                        buttons = faceButtonsMask or paddleButtonsMask,
+                    )
+                    latestGamepadState = cleared
+                    hub.sendGamepad(cleared)
+                }
+                if (prevGyroMode == GamepadGyroMode.TILT_STEER) {
+                    nextGyroMode = GamepadGyroMode.AIR_MOUSE
+                }
             }
         }
-        updateSettings { it.copy(gamepadLayoutPreset = preset) }
+        updateSettings { it.copy(gamepadLayoutPreset = preset, gamepadGyroMode = nextGyroMode) }
     }
 
     fun tapKey(modifiers: Int, usageId: Int) {
@@ -904,6 +1231,7 @@ class FlipPadViewModel(
     fun switchMode(mode: TransportMode) {
         hub.switchMode(mode)
         if (mode == TransportMode.BLUETOOTH_HID) refreshBluetoothState()
+        syncMotionEngineState()
     }
 
     fun connect(target: String?) {
@@ -911,6 +1239,7 @@ class FlipPadViewModel(
     }
 
     fun disconnect() {
+        resetGyroAccumulators()
         hub.disconnect()
     }
 
@@ -1047,6 +1376,9 @@ class FlipPadViewModel(
             mouseButtons = 0
             hub.sendMouse(MouseState())
         }
+        rightStickResetJob?.cancel()
+        rightStickResetJob = null
+        persistGyroBiasIfChanged()
         updaterCollectJob?.cancel()
         updaterCollectJob = null
         updaterCancelCollectJob?.cancel()
@@ -1054,9 +1386,17 @@ class FlipPadViewModel(
         updateManager?.release()
         updateManager = null
         motionEngine.setMotionDeltaListener(null)
+        motionEngine.setSteeringListener(null)
+        motionEngine.setMotionSampleListener(null)
+        dsuListenerAttached = false
         motionEngine.setCalibrationListener(null)
         motionEngine.stop()
         super.onCleared()
+    }
+
+    companion object {
+        private const val MAX_NET_MOUSE_DELTA = 2_000
+        private const val MAX_NET_SCROLL_DELTA = 24
     }
 
     class Factory(

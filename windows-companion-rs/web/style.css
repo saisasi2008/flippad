@@ -655,12 +655,41 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .pad-util-row {
   display: flex;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
 }
-.pad-util-row > .hw-btn { flex: 1; }
-.pad-util-row > .hw-btn.icon-only { flex: 0 0 38px; }
-.pad-util-row > .gyro-btn { flex: 1.3; }
+.pad-util-row > .hw-btn { flex: 1; min-width: 0; padding: 0 6px; }
+.pad-util-row > .hw-btn.icon-only { flex: 0 0 36px; width: 36px; padding: 0; }
+.pad-util-row > .gyro-btn { flex: 1.25; }
+.pad-util-row > .clutch-btn {
+  flex: 0 0 58px;
+  padding: 0 6px;
+  background: var(--keycap);
+  border-color: var(--dim);
+  color: var(--amber);
+}
+.pad-util-row > .clutch-btn.pressed,
+.pad-util-row > .clutch-btn[aria-pressed="true"] {
+  background: var(--wash);
+  border-color: var(--orange);
+  color: var(--orange);
+}
+.pad-util-row.gyro-on > .pad-nav-btn {
+  flex: 0 0 36px;
+  width: 36px;
+  padding: 0;
+}
+.pad-util-row.gyro-on > .pad-nav-btn .pad-nav-lbl { display: none; }
+.pad-util-row.gyro-on > .gyro-btn { flex: 1.35; }
+.touchpad.clutched {
+  border-color: var(--orange);
+  border-style: dashed;
+}
+.hw-btn.gyro-mode-on[aria-pressed="true"] {
+  background: rgba(56, 200, 245, 0.14);
+  border-color: var(--cyan);
+  color: var(--cyan);
+}
 
 .sens-drawer {
   background: var(--surface);

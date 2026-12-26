@@ -152,12 +152,24 @@ class WifiUdpTransport(
     private val pendingPingTs = AtomicLong(0L)
     private val heartbeatTick = AtomicInteger(0)
 
-    // Lock-free latest-state gamepad conflation + 60Hz active keepalive + 3x release burst
+    // Lock-free latest-state gamepad conflation + 25Hz steady hold keepalive + 3x release burst
     private val latestGamepadState = AtomicReference(GamepadState.NEUTRAL)
     private val gamepadDirty = AtomicBoolean(false)
     private val gamepadReleaseBurst = AtomicInteger(0)
     private val gamepadSeq = AtomicLong(0L)
     private val gamepadWake = Channel<Unit>(Channel.CONFLATED)
+
+    // Coalescing mouse queue (merges rapid deltas while preserving exact button transitions)
+    private val mouseLock = Any()
+    private val mouseEdgeQueue = ArrayDeque<WireMessage.Mouse>()
+    private var pendingMouseDx = 0
+    private var pendingMouseDy = 0
+    private var pendingMouseWheel = 0
+    private var pendingMousePan = 0
+    private var pendingMouseButtons = 0
+    private var hasPendingMouse = false
+    private var mouseFlushQueued = false
+    private val lastMotionTxUs = AtomicLong(0L)
 
     private var rxJob: Job? = null
     private var heartbeatJob: Job? = null
@@ -304,7 +316,59 @@ class WifiUdpTransport(
     }
 
     override fun sendMouse(state: MouseState) {
-        sendMessageAsync(state.toWireMessage())
+        val sock = socket ?: return
+        val addr = targetAddress ?: return
+        val port = targetPort
+        if (sendExecutor.isShutdown) return
+        val shouldSchedule = synchronized(mouseLock) {
+            if (hasPendingMouse && state.buttons != pendingMouseButtons) {
+                while (hasPendingMouse) {
+                    mouseEdgeQueue.addLast(drainPendingMouseLocked())
+                }
+            }
+            if (!hasPendingMouse) {
+                pendingMouseDx = state.dx
+                pendingMouseDy = state.dy
+                pendingMouseWheel = state.wheel
+                pendingMousePan = state.pan
+                pendingMouseButtons = state.buttons
+                hasPendingMouse = true
+            } else {
+                pendingMouseDx += state.dx
+                pendingMouseDy += state.dy
+                pendingMouseWheel += state.wheel
+                pendingMousePan += state.pan
+                pendingMouseButtons = state.buttons
+            }
+            if (!mouseFlushQueued) {
+                mouseFlushQueued = true
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldSchedule) {
+            sendExecutor.execute { flushMouseQueue(sock, addr, port) }
+        }
+    }
+
+    fun sendMotion(
+        tsUs: Long,
+        axG: Float,
+        ayG: Float,
+        azG: Float,
+        gxDps: Float,
+        gyDps: Float,
+        gzDps: Float,
+    ) {
+        if (_status.value.state != LinkState.CONNECTED) return
+        val effectiveTs = if (tsUs > 0L) tsUs else System.nanoTime() / 1_000L
+        val prev = lastMotionTxUs.get()
+        if (prev > 0L && effectiveTs >= prev && (effectiveTs - prev) < MOTION_MIN_INTERVAL_US) {
+            return
+        }
+        if (!lastMotionTxUs.compareAndSet(prev, effectiveTs)) return
+        sendMessageAsync(WireMessage.Motion(effectiveTs, axG, ayG, azG, gxDps, gyDps, gzDps))
     }
 
     override fun sendKeyboard(payload: KeyEventPayload) {
@@ -855,6 +919,49 @@ class WifiUdpTransport(
         }
     }
 
+    private fun drainPendingMouseLocked(): WireMessage.Mouse {
+        val dx = pendingMouseDx.coerceIn(-MAX_WIRE_MOUSE_DELTA, MAX_WIRE_MOUSE_DELTA)
+        val dy = pendingMouseDy.coerceIn(-MAX_WIRE_MOUSE_DELTA, MAX_WIRE_MOUSE_DELTA)
+        val wheel = pendingMouseWheel.coerceIn(-MAX_WIRE_SCROLL_DELTA, MAX_WIRE_SCROLL_DELTA)
+        val pan = pendingMousePan.coerceIn(-MAX_WIRE_SCROLL_DELTA, MAX_WIRE_SCROLL_DELTA)
+        pendingMouseDx -= dx
+        pendingMouseDy -= dy
+        pendingMouseWheel -= wheel
+        pendingMousePan -= pan
+        hasPendingMouse = pendingMouseDx != 0 || pendingMouseDy != 0 || pendingMouseWheel != 0 || pendingMousePan != 0
+        return WireMessage.Mouse(dx = dx, dy = dy, wheel = wheel, pan = pan, btn = pendingMouseButtons)
+    }
+
+    private fun flushMouseQueue(sock: DatagramSocket, addr: InetAddress, port: Int) {
+        while (true) {
+            val next = synchronized(mouseLock) {
+                when {
+                    mouseEdgeQueue.isNotEmpty() -> mouseEdgeQueue.removeFirst()
+                    hasPendingMouse -> drainPendingMouseLocked()
+                    else -> {
+                        mouseFlushQueued = false
+                        null
+                    }
+                }
+            } ?: break
+            sendPacket(sock, addr, port, next)
+        }
+    }
+
+    private fun clearMouseQueue() {
+        synchronized(mouseLock) {
+            mouseEdgeQueue.clear()
+            pendingMouseDx = 0
+            pendingMouseDy = 0
+            pendingMouseWheel = 0
+            pendingMousePan = 0
+            pendingMouseButtons = 0
+            hasPendingMouse = false
+            mouseFlushQueued = false
+        }
+        lastMotionTxUs.set(0L)
+    }
+
     private fun startGamepadPump(sock: DatagramSocket, addr: InetAddress, port: Int) {
         gamepadPumpJob?.cancel()
         gamepadPumpJob = scope.launch {
@@ -866,8 +973,10 @@ class WifiUdpTransport(
                     // Completely idle: suspend with 0 CPU & 0 idle Wi-Fi packets until next touch
                     gamepadWake.receive()
                 } else if (!gamepadDirty.get()) {
-                    // Active hold or release burst: pace at 125Hz (8ms) or wake instantly on new input
-                    withTimeoutOrNull(8L) { gamepadWake.receive() }
+                    // 25 Hz (40 ms) steady hold keepalive (companion watchdog is 350 ms) or 16 ms release burst;
+                    // wakes instantaneously on ANY stick/button/trigger change!
+                    val waitMs = if (!isActiveState && burst > 0) 16L else GAMEPAD_KEEPALIVE_MS
+                    withTimeoutOrNull(waitMs) { gamepadWake.receive() }
                 }
                 if (!isActive || !wantConnected || socket !== sock || sock.isClosed) break
 
@@ -898,6 +1007,7 @@ class WifiUdpTransport(
         latestGamepadState.set(GamepadState.NEUTRAL)
         gamepadDirty.set(false)
         gamepadReleaseBurst.set(0)
+        clearMouseQueue()
         releaseWifiLock(lowLatencyWifiLock)
         lowLatencyWifiLock = null
         val old = socket
@@ -1109,6 +1219,10 @@ class WifiUdpTransport(
         private const val SOCKET_TIMEOUT_MS = 500
         private const val HEARTBEAT_INTERVAL_MS = 2_000L
         private const val STALE_TIMEOUT_MS = 8_000L
+        private const val GAMEPAD_KEEPALIVE_MS = 40L
+        private const val MOTION_MIN_INTERVAL_US = 9_500L
+        private const val MAX_WIRE_MOUSE_DELTA = 2_000
+        private const val MAX_WIRE_SCROLL_DELTA = 24
         private const val MDNS_SERVICE_TYPE = "_flippad._udp."
     }
 }

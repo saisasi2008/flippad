@@ -1,6 +1,603 @@
 (() => {
   'use strict';
 
+  // ===== Pure Gyro DSP Module (testable directly in Node without DOM) =====
+  const FlipPadGyroDsp = (() => {
+    const RAD_TO_DEG = 180 / Math.PI;
+    const DEG_TO_RAD = Math.PI / 180;
+    const DEFAULT_YAW_RELAX = 1.41;
+    const WORLD_SIDE_REDUCTION = 0.125;
+
+    const TILT_PRESETS = {
+      f1: { id: 'f1', label: 'F1 ±30°', maxAngle: 30 },
+      gt: { id: 'gt', label: 'GT ±38°', maxAngle: 38 },
+      drift: { id: 'drift', label: 'Drift ±50°', maxAngle: 50 },
+    };
+
+    function clamp(v, lo, hi) {
+      return v < lo ? lo : v > hi ? hi : v;
+    }
+
+    function wrapDeg180(deg) {
+      if (!Number.isFinite(deg)) return 0;
+      let d = ((deg + 180) % 360 + 360) % 360 - 180;
+      if (d === -180 && deg > 0) d = 180;
+      return d;
+    }
+
+    function normalizeQuat(q) {
+      if (!q || q.length < 4) return [1, 0, 0, 0];
+      const [w, x, y, z] = q;
+      if (!Number.isFinite(w) || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+        return [1, 0, 0, 0];
+      }
+      const n = Math.hypot(w, x, y, z);
+      if (n < 1e-6) return [1, 0, 0, 0];
+      return [w / n, x / n, y / n, z / n];
+    }
+
+    function normalizeIntervalMs(interval) {
+      if (!Number.isFinite(interval) || interval <= 0) return 0;
+      return interval < 1 ? interval * 1000 : interval;
+    }
+
+    function computeSampleDtSec(eventTsMs, prevEventTsMs, nowMs, prevNowMs, rawInterval) {
+      let dtSec = 0;
+      if (Number.isFinite(eventTsMs) && prevEventTsMs > 0 && eventTsMs > prevEventTsMs) {
+        const d = (eventTsMs - prevEventTsMs) / 1000;
+        if (d > 0 && d < 0.25) dtSec = d;
+      }
+      if (dtSec <= 0 && Number.isFinite(nowMs) && prevNowMs > 0 && nowMs > prevNowMs) {
+        const d = (nowMs - prevNowMs) / 1000;
+        if (d > 0 && d < 0.25) dtSec = d;
+      }
+      if (dtSec <= 0) {
+        const ivMs = normalizeIntervalMs(rawInterval);
+        dtSec = ivMs > 0 ? ivMs / 1000 : 1 / 60;
+      }
+      return clamp(dtSec, 0.002, 0.05);
+    }
+
+    function remapToScreen(x, y, z, screenDeg) {
+      const a = ((Math.round((Number(screenDeg) || 0) / 90) * 90) % 360 + 360) % 360;
+      if (a === 90) return [-y, x, z];
+      if (a === 180) return [-x, -y, z];
+      if (a === 270) return [y, -x, z];
+      return [x, y, z];
+    }
+
+    // W3C Z-X'-Y'' Euler (deg) -> unit quaternion [w, x, y, z] + screen orientation correction
+    function eulerToScreenQuat(alphaDeg, betaDeg, gammaDeg, screenDeg) {
+      const x = (Number.isFinite(betaDeg) ? betaDeg : 0) * DEG_TO_RAD * 0.5;
+      const y = (Number.isFinite(gammaDeg) ? gammaDeg : 0) * DEG_TO_RAD * 0.5;
+      const z = (Number.isFinite(alphaDeg) ? alphaDeg : 0) * DEG_TO_RAD * 0.5;
+      const cX = Math.cos(x), sX = Math.sin(x);
+      const cY = Math.cos(y), sY = Math.sin(y);
+      const cZ = Math.cos(z), sZ = Math.sin(z);
+      const qw = cX * cY * cZ - sX * sY * sZ;
+      const qx = sX * cY * cZ - cX * sY * sZ;
+      const qy = cX * sY * cZ + sX * cY * sZ;
+      const qz = cX * cY * sZ + sX * sY * cZ;
+      const halfS = -(Number(screenDeg) || 0) * DEG_TO_RAD * 0.5;
+      const cs = Math.cos(halfS), ss = Math.sin(halfS);
+      return normalizeQuat([
+        qw * cs - qz * ss,
+        qx * cs + qy * ss,
+        qy * cs - qx * ss,
+        qz * cs + qw * ss,
+      ]);
+    }
+
+    // Generic Sensor API [x, y, z, w] -> screen-adjusted unit quaternion [w, x, y, z]
+    function sensorQuatToScreenQuat(xyzw, screenDeg) {
+      if (!xyzw || xyzw.length < 4) return null;
+      const [qx, qy, qz, qw] = xyzw;
+      if (!Number.isFinite(qw) || !Number.isFinite(qx) || !Number.isFinite(qy) || !Number.isFinite(qz)) {
+        return null;
+      }
+      const n = Math.hypot(qw, qx, qy, qz);
+      if (n < 1e-6) return null;
+      const uw = qw / n, ux = qx / n, uy = qy / n, uz = qz / n;
+      const halfS = -(Number(screenDeg) || 0) * DEG_TO_RAD * 0.5;
+      const cs = Math.cos(halfS), ss = Math.sin(halfS);
+      return normalizeQuat([
+        uw * cs - uz * ss,
+        ux * cs + uy * ss,
+        uy * cs - ux * ss,
+        uz * cs + uw * ss,
+      ]);
+    }
+
+    // Device-frame upward unit vector from unit quaternion [w, x, y, z]
+    function quatToDeviceUp(q) {
+      const [qw, qx, qy, qz] = normalizeQuat(q);
+      const dx = 2 * (qx * qz - qw * qy);
+      const dy = 2 * (qy * qz + qw * qx);
+      const dz = qw * qw - qx * qx - qy * qy + qz * qz;
+      const n = Math.hypot(dx, dy, dz);
+      return n > 1e-5 ? [dx / n, dy / n, dz / n] : [0, 1, 0];
+    }
+
+    // Gimbal-lock-free Swing-Twist angle (deg) around screen-normal Z relative to qRef
+    function extractZTwistDeg(qRef, qCurr) {
+      const r = normalizeQuat(qRef);
+      const c = normalizeQuat(qCurr);
+      const rw = r[0], rx = -r[1], ry = -r[2], rz = -r[3];
+      const cw = c[0], cx = c[1], cy = c[2], cz = c[3];
+      let w = rw * cw - rx * cx - ry * cy - rz * cz;
+      let z = rw * cz + rx * cy - ry * cx + rz * cw;
+      if (w < 0) { w = -w; z = -z; }
+      const norm = Math.hypot(w, z);
+      if (norm < 1e-6) return 0;
+      return -2 * Math.atan2(z / norm, w / norm) * RAD_TO_DEG;
+    }
+
+    // GyroSpace projection on screen-aligned rates (sx, sy, sz) & upward gravity unit vector (gx, gy, gz).
+    // Returns { yaw, pitch } where +yaw = right turn (+dx), +pitch = tilt down (+dy).
+    function projectGyroSpace(space, sx, sy, sz, grav, hasGravity, yawRelax = DEFAULT_YAW_RELAX, sideThreshold = WORLD_SIDE_REDUCTION) {
+      if (!Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(sz)) {
+        return { yaw: 0, pitch: 0 };
+      }
+      const mode = space === 'local' || space === 'world' ? space : 'player';
+      if (mode === 'local') {
+        return { yaw: -sy, pitch: -sx };
+      }
+      if (!hasGravity || !grav || grav.length < 3 ||
+          !Number.isFinite(grav[0]) || !Number.isFinite(grav[1]) || !Number.isFinite(grav[2])) {
+        return { yaw: -(sz * 0.75 + sy * 0.66), pitch: -sx };
+      }
+      const gn = Math.hypot(grav[0], grav[1], grav[2]);
+      if (gn < 1e-4) {
+        return { yaw: -(sz * 0.75 + sy * 0.66), pitch: -sx };
+      }
+      const gx = grav[0] / gn, gy = grav[1] / gn, gz = grav[2] / gn;
+      if (mode === 'world') {
+        const worldYaw = -(gx * sx + gy * sy + gz * sz);
+        const sideLen = Math.max(Math.abs(gy), Math.abs(gz));
+        const sideReduction = clamp((sideLen - sideThreshold) / sideThreshold, 0, 1);
+        const px = 1 - gx * gx;
+        const py = -gy * gx;
+        const pz = -gz * gx;
+        const pNorm = Math.hypot(px, py, pz);
+        const pitch = pNorm > 1e-4
+          ? -sideReduction * ((px * sx + py * sy + pz * sz) / pNorm)
+          : 0;
+        return { yaw: worldYaw, pitch };
+      }
+      // PLAYER space (GamepadMotion.hpp v10, yawRelax = 1.41, drops X pitch-bleed)
+      const worldYaw = sy * gy + sz * gz;
+      const combinedMag = Math.hypot(sy, sz);
+      const relax = Math.max(1, Number.isFinite(yawRelax) ? yawRelax : DEFAULT_YAW_RELAX);
+      const playerYaw = Math.sign(worldYaw) * Math.min(Math.abs(worldYaw) * relax, combinedMag);
+      return { yaw: -playerYaw, pitch: -sx };
+    }
+
+    // 3-axis manual bias calibrator (rad/s) with stillness stddev gate + optional accel variance gate
+    function createBiasCalibrator3Axis(opts = {}) {
+      const sampleCount = Math.max(5, opts.sampleCount || 30);
+      const maxGyroStdDev = Number.isFinite(opts.maxGyroStdDev) ? opts.maxGyroStdDev : 0.03; // rad/s
+      const maxAccelStdDev = Number.isFinite(opts.maxAccelStdDev) ? opts.maxAccelStdDev : 0.45; // m/s^2
+      const samplesG = [];
+      const samplesA = [];
+
+      function stdDevAxis(arr, idx) {
+        const n = arr.length;
+        let sum = 0;
+        for (let i = 0; i < n; i++) sum += arr[i][idx];
+        const mean = sum / n;
+        let sq = 0;
+        for (let i = 0; i < n; i++) {
+          const d = arr[i][idx] - mean;
+          sq += d * d;
+        }
+        return { mean, std: Math.sqrt(sq / n) };
+      }
+
+      return {
+        reset() {
+          samplesG.length = 0;
+          samplesA.length = 0;
+        },
+        progress() {
+          return Math.min(1, samplesG.length / sampleCount);
+        },
+        addSample(gx, gy, gz, ax, ay, az) {
+          if (!Number.isFinite(gx) || !Number.isFinite(gy) || !Number.isFinite(gz)) {
+            return { status: 'COLLECTING', bias: null, gyroStd: 0, accelStd: 0 };
+          }
+          samplesG.push([gx, gy, gz]);
+          if (Number.isFinite(ax) && Number.isFinite(ay) && Number.isFinite(az)) {
+            samplesA.push([ax, ay, az]);
+          }
+          if (samplesG.length < sampleCount) {
+            return { status: 'COLLECTING', bias: null, gyroStd: 0, accelStd: 0 };
+          }
+          const rx = stdDevAxis(samplesG, 0);
+          const ry = stdDevAxis(samplesG, 1);
+          const rz = stdDevAxis(samplesG, 2);
+          const gyroStd = Math.max(rx.std, ry.std, rz.std);
+          let accelStd = 0;
+          if (samplesA.length >= Math.min(8, sampleCount)) {
+            const axS = stdDevAxis(samplesA, 0);
+            const ayS = stdDevAxis(samplesA, 1);
+            const azS = stdDevAxis(samplesA, 2);
+            accelStd = Math.max(axS.std, ayS.std, azS.std);
+          }
+          samplesG.length = 0;
+          samplesA.length = 0;
+          if (gyroStd < maxGyroStdDev && accelStd < maxAccelStdDev) {
+            return { status: 'STABLE', bias: [rx.mean, ry.mean, rz.mean], gyroStd, accelStd };
+          }
+          return { status: 'MOVING', bias: null, gyroStd, accelStd };
+        },
+      };
+    }
+
+    // Continuous background stillness auto-bias tracker (Skog SHOE-lite + slow EMA)
+    function createAutoBiasTracker3Axis(opts = {}) {
+      const windowSize = Math.max(10, opts.windowSize || 24);
+      const maxGyroStdDev = Number.isFinite(opts.maxGyroStdDev) ? opts.maxGyroStdDev : 0.015; // rad/s
+      const maxGyroDevFromBias = Number.isFinite(opts.maxGyroDevFromBias) ? opts.maxGyroDevFromBias : 0.06;
+      const maxAccelStdDev = Number.isFinite(opts.maxAccelStdDev) ? opts.maxAccelStdDev : 0.28;
+      const minStillMs = Number.isFinite(opts.minStillMs) ? opts.minStillMs : 500;
+      const maxBiasAbs = Number.isFinite(opts.maxBiasAbs) ? opts.maxBiasAbs : 0.25;
+      const bufG = [];
+      const bufA = [];
+      let stillSinceMs = 0;
+
+      function axisStats(arr, idx) {
+        const n = arr.length;
+        let sum = 0;
+        for (let i = 0; i < n; i++) sum += arr[i][idx];
+        const mean = sum / n;
+        let sq = 0;
+        for (let i = 0; i < n; i++) {
+          const d = arr[i][idx] - mean;
+          sq += d * d;
+        }
+        return { mean, std: Math.sqrt(sq / n) };
+      }
+
+      return {
+        reset() {
+          bufG.length = 0;
+          bufA.length = 0;
+          stillSinceMs = 0;
+        },
+        update(gx, gy, gz, bias, dtSec, tsMs, ax, ay, az) {
+          if (!Number.isFinite(gx) || !Number.isFinite(gy) || !Number.isFinite(gz)) return false;
+          const dev = Math.hypot(gx - bias[0], gy - bias[1], gz - bias[2]);
+          if (dev > maxGyroDevFromBias) {
+            stillSinceMs = 0;
+            bufG.length = 0;
+            bufA.length = 0;
+            return false;
+          }
+          if (Math.abs(gx) > maxBiasAbs || Math.abs(gy) > maxBiasAbs || Math.abs(gz) > maxBiasAbs) {
+            stillSinceMs = 0;
+            return false;
+          }
+          bufG.push([gx, gy, gz]);
+          if (bufG.length > windowSize) bufG.shift();
+          const hasAccel = Number.isFinite(ax) && Number.isFinite(ay) && Number.isFinite(az);
+          if (hasAccel) {
+            bufA.push([ax, ay, az]);
+            if (bufA.length > windowSize) bufA.shift();
+          }
+          if (bufG.length < windowSize) return false;
+          const sx = axisStats(bufG, 0), sy = axisStats(bufG, 1), sz = axisStats(bufG, 2);
+          const gStd = Math.max(sx.std, sy.std, sz.std);
+          let aOk = true;
+          if (bufA.length >= windowSize) {
+            const axS = axisStats(bufA, 0), ayS = axisStats(bufA, 1), azS = axisStats(bufA, 2);
+            const aMag = Math.hypot(axS.mean, ayS.mean, azS.mean);
+            aOk = Math.max(axS.std, ayS.std, azS.std) < maxAccelStdDev && Math.abs(aMag - 9.81) < 1.5;
+          }
+          if (gStd >= maxGyroStdDev || !aOk) {
+            stillSinceMs = 0;
+            return false;
+          }
+          if (stillSinceMs === 0) {
+            stillSinceMs = tsMs;
+            return false;
+          }
+          if (tsMs - stillSinceMs < minStillMs) return false;
+          const alpha = clamp(1 - Math.exp(-Math.max(0.002, dtSec) / 1.5), 0.002, 0.05);
+          bias[0] = clamp(bias[0] + alpha * (sx.mean - bias[0]), -maxBiasAbs, maxBiasAbs);
+          bias[1] = clamp(bias[1] + alpha * (sy.mean - bias[1]), -maxBiasAbs, maxBiasAbs);
+          bias[2] = clamp(bias[2] + alpha * (sz.mean - bias[2]), -maxBiasAbs, maxBiasAbs);
+          return true;
+        },
+      };
+    }
+
+    // Isotropic 2D radial-speed adaptive low-pass filter (eliminates 1€ velocity-domain lag & tap-shock bypass)
+    function createIsotropicSpeedFilter2D(minCutoff = 1.0, betaSpeed = 0.08, maxCutoff = 24.0) {
+      let xPrev = 0, yPrev = 0, init = false;
+      return {
+        reset(vx = 0, vy = 0) {
+          xPrev = vx;
+          yPrev = vy;
+          init = false;
+        },
+        filter(vx, vy, dtSec) {
+          if (!Number.isFinite(vx) || !Number.isFinite(vy)) return [xPrev, yPrev];
+          if (!init) {
+            xPrev = vx;
+            yPrev = vy;
+            init = true;
+            return [vx, vy];
+          }
+          const dt = clamp(Number.isFinite(dtSec) ? dtSec : 1 / 60, 0.002, 0.05);
+          const speed = Math.hypot(vx, vy);
+          const fc = clamp(minCutoff + betaSpeed * speed, 0.05, maxCutoff);
+          const tau = 1 / (2 * Math.PI * fc);
+          const a = 1 / (1 + tau / dt);
+          xPrev = a * vx + (1 - a) * xPrev;
+          yPrev = a * vy + (1 - a) * yPrev;
+          return [xPrev, yPrev];
+        },
+      };
+    }
+
+    // JSM Tiered Smoothing (T/2..T): 100% box-smoothed below T/2, linear blend T/2..T, 0% lag raw >= T
+    function createTieredSmoothing2D(thresholdDegPerSec = 15.0, smoothTimeSec = 0.125) {
+      const history = [];
+      return {
+        reset() {
+          history.length = 0;
+        },
+        filter(vx, vy, tsMs) {
+          if (!Number.isFinite(vx) || !Number.isFinite(vy)) return [0, 0];
+          const t = Number.isFinite(tsMs) ? tsMs : 0;
+          const winMs = Math.max(16, smoothTimeSec * 1000);
+          history.push({ ts: t, x: vx, y: vy });
+          while (history.length > 1 && t - history[0].ts > winMs) history.shift();
+          if (history.length > 64) history.shift();
+          const speed = Math.hypot(vx, vy);
+          if (thresholdDegPerSec <= 1e-4 || speed >= thresholdDegPerSec) {
+            return [vx, vy];
+          }
+          let sx = 0, sy = 0;
+          for (let i = 0; i < history.length; i++) {
+            sx += history[i].x;
+            sy += history[i].y;
+          }
+          const avgX = sx / history.length;
+          const avgY = sy / history.length;
+          const half = thresholdDegPerSec * 0.5;
+          if (speed <= half) return [avgX, avgY];
+          const blend = clamp((speed - half) / half, 0, 1);
+          return [avgX + (vx - avgX) * blend, avgY + (vy - avgY) * blend];
+        },
+      };
+    }
+
+    // Speed-adaptive 2nd-order Butterworth LPF (-12 dB/oct rolloff, Q = 1/sqrt(2), RBJ DF2T)
+    function createButterworth2D(minCutoff = 2.8, beta = 0.14, maxCutoff = 16.0) {
+      let xPrev = 0, yPrev = 0, init = false;
+      let zx1 = 0, zx2 = 0, zy1 = 0, zy2 = 0;
+      let dSpeedPrev = 0;
+
+      function coeffs(fc, dt) {
+        const fs = 1 / dt;
+        const safeFc = clamp(fc, 0.25, Math.min(maxCutoff, 0.42 * fs));
+        const omega = (2 * Math.PI * safeFc) / fs;
+        const sinW = Math.sin(omega);
+        const cosW = Math.cos(omega);
+        const alpha = sinW * Math.SQRT1_2; // sinW / (2 * Q), Q = 1/sqrt(2)
+        const invA0 = 1 / (1 + alpha);
+        const b0 = ((1 - cosW) * 0.5) * invA0;
+        const b1 = (1 - cosW) * invA0;
+        const b2 = b0;
+        const a1 = (-2 * cosW) * invA0;
+        const a2 = (1 - alpha) * invA0;
+        return { b0, b1, b2, a1, a2 };
+      }
+
+      return {
+        reset(vx = 0, vy = 0) {
+          xPrev = vx;
+          yPrev = vy;
+          zx1 = zx2 = zy1 = zy2 = 0;
+          dSpeedPrev = 0;
+          init = false;
+        },
+        filter(vx, vy, dtSec) {
+          if (!Number.isFinite(vx) || !Number.isFinite(vy)) return [xPrev, yPrev];
+          const dt = clamp(Number.isFinite(dtSec) ? dtSec : 1 / 60, 0.002, 0.05);
+          if (!init) {
+            xPrev = vx;
+            yPrev = vy;
+            dSpeedPrev = 0;
+            const c = coeffs(minCutoff, dt);
+            zx2 = (c.b2 - c.a2) * vx;
+            zx1 = (c.b1 - c.a1) * vx + zx2;
+            zy2 = (c.b2 - c.a2) * vy;
+            zy1 = (c.b1 - c.a1) * vy + zy2;
+            init = true;
+            return [vx, vy];
+          }
+          const dSpeed = Math.hypot(vx - xPrev, vy - yPrev) / dt;
+          const aD = 1 / (1 + (1 / (2 * Math.PI * 3.0)) / dt);
+          dSpeedPrev = aD * dSpeed + (1 - aD) * dSpeedPrev;
+          const fc = minCutoff + beta * dSpeedPrev;
+          const c = coeffs(fc, dt);
+          const outX = c.b0 * vx + zx1;
+          zx1 = c.b1 * vx - c.a1 * outX + zx2;
+          zx2 = c.b2 * vx - c.a2 * outX;
+          const outY = c.b0 * vy + zy1;
+          zy1 = c.b1 * vy - c.a1 * outY + zy2;
+          zy2 = c.b2 * vy - c.a2 * outY;
+          xPrev = outX;
+          yPrev = outY;
+          return [outX, outY];
+        },
+      };
+    }
+
+    function applyTightening(vx, vy, threshold = 1.5) {
+      if (!Number.isFinite(vx) || !Number.isFinite(vy)) return [0, 0];
+      if (!Number.isFinite(threshold) || threshold <= 1e-5) return [vx, vy];
+      const mag = Math.hypot(vx, vy);
+      if (mag <= 1e-6) return [0, 0];
+      if (mag < threshold) {
+        const s = mag / threshold;
+        return [vx * s, vy * s];
+      }
+      return [vx, vy];
+    }
+
+    // Smooth generalized logistic (sigmoid) gyro accel (Nancel et al., CHI 2013)
+    function applySigmoidAccel(vx, vy, maxMultiplier = 1.0, vMid = 55.0, steepness = 0.06) {
+      if (!Number.isFinite(vx) || !Number.isFinite(vy)) return [0, 0];
+      const mult = clamp(Number.isFinite(maxMultiplier) ? maxMultiplier : 1.0, 1.0, 3.0);
+      if (mult <= 1.001) return [vx, vy];
+      const speed = Math.hypot(vx, vy);
+      if (speed <= 1e-5) return [vx, vy];
+      const sig = 1 / (1 + Math.exp(-steepness * (speed - vMid)));
+      const sig0 = 1 / (1 + Math.exp(steepness * vMid));
+      const norm = clamp((sig - sig0) / (1 - sig0), 0, 1);
+      const gain = 1 + (mult - 1) * norm;
+      return [vx * gain, vy * gain];
+    }
+
+    // Step-free deadzone + curve + game anti-deadzone compensation (antiDZ=0.26, blend=0.08)
+    function applySteeringCurveWeb(angleDeg, maxAngleDeg = 38, deadzoneDeg = 1.5, exponent = 1.15, antiDeadzone = 0.26, blendWidth = 0.08) {
+      if (!Number.isFinite(angleDeg)) return 0;
+      const maxA = Math.max(5, maxAngleDeg);
+      const v = clamp(angleDeg / maxA, -1, 1);
+      const mag = Math.abs(v);
+      const dz = clamp(deadzoneDeg / maxA, 0, 0.5);
+      if (mag <= dz) return 0;
+      const u = clamp((mag - dz) / (1 - dz), 0, 1);
+      const curved = Math.pow(u, clamp(exponent, 0.5, 3.0));
+      const anti = clamp(antiDeadzone, 0, 0.45);
+      let shaped = curved;
+      if (anti > 0) {
+        const lifted = anti + (1 - anti) * curved;
+        const bw = clamp(blendWidth, 0, 0.2);
+        if (bw > 1e-4 && u < bw) {
+          const t = u / bw;
+          shaped = (t * t * (3 - 2 * t)) * lifted;
+        } else {
+          shaped = lifted;
+        }
+      }
+      return +(Math.sign(v) * clamp(shaped, 0, 1)).toFixed(3);
+    }
+
+    // Converts angular velocity (deg/s) -> Right Stick [-1, 1] for gamepad-only games
+    function gyroRateToRightStick(yawDegPerSec, pitchDegPerSec, maxTurnRate = 90, antiDeadzone = 0.24, maxOutput = 0.98) {
+      if (!Number.isFinite(yawDegPerSec) || !Number.isFinite(pitchDegPerSec)) return [0, 0];
+      const mag = Math.hypot(yawDegPerSec, pitchDegPerSec);
+      if (mag <= 1e-4) return [0, 0];
+      const u = clamp(mag / Math.max(15, maxTurnRate), 0, 1);
+      const anti = clamp(antiDeadzone, 0, 0.45);
+      const cap = clamp(maxOutput, 0.5, 1.0);
+      const outMag = clamp(anti + u * (cap - anti), 0, cap);
+      return [(yawDegPerSec / mag) * outMag, (pitchDegPerSec / mag) * outMag];
+    }
+
+    // Heisenberg Click-Freeze (80 ms) + 150 ms ring buffer + pre-tap velocity-drop rollback
+    function createClickStabilizer(opts = {}) {
+      const bufferMs = opts.bufferMs || 150;
+      const freezeMs = opts.freezeMs || 80;
+      const lookbackMs = opts.lookbackMs || 80;
+      const dragBreakoutDeg = opts.dragBreakoutDeg || 25;
+      const ring = [];
+      let freezeUntilMs = 0;
+
+      function prune(nowMs) {
+        const cutoff = nowMs - bufferMs;
+        while (ring.length > 0 && ring[0].ts < cutoff) ring.shift();
+      }
+
+      return {
+        reset() {
+          ring.length = 0;
+          freezeUntilMs = 0;
+        },
+        isFrozen(nowMs) {
+          return nowMs < freezeUntilMs;
+        },
+        record(tsMs, dx, dy, speedDegPerSec) {
+          prune(tsMs);
+          if (tsMs < freezeUntilMs) {
+            if (speedDegPerSec > dragBreakoutDeg) {
+              freezeUntilMs = 0;
+            } else {
+              return { dx: 0, dy: 0, frozen: true };
+            }
+          }
+          ring.push({ ts: tsMs, dx, dy, speed: speedDegPerSec });
+          return { dx, dy, frozen: false };
+        },
+        onClickDown(nowMs) {
+          prune(nowMs);
+          const startTs = nowMs - lookbackMs;
+          let minIdx = -1;
+          let minSpeed = Infinity;
+          for (let i = 0; i < ring.length; i++) {
+            if (ring[i].ts < startTs) continue;
+            if (ring[i].speed <= minSpeed) {
+              minSpeed = ring[i].speed;
+              minIdx = i;
+            }
+          }
+          let compDx = 0;
+          let compDy = 0;
+          if (minIdx >= 0 && minIdx < ring.length - 1) {
+            let peakAfter = 0;
+            for (let i = minIdx + 1; i < ring.length; i++) {
+              if (ring[i].speed > peakAfter) peakAfter = ring[i].speed;
+            }
+            if (peakAfter > minSpeed * 1.8 && peakAfter > minSpeed + 2.0) {
+              for (let i = minIdx + 1; i < ring.length; i++) {
+                compDx -= ring[i].dx;
+                compDy -= ring[i].dy;
+              }
+              ring.length = minIdx + 1;
+            }
+          }
+          freezeUntilMs = nowMs + freezeMs;
+          return { compDx, compDy };
+        },
+      };
+    }
+
+    return {
+      RAD_TO_DEG,
+      DEG_TO_RAD,
+      TILT_PRESETS,
+      wrapDeg180,
+      normalizeQuat,
+      normalizeIntervalMs,
+      computeSampleDtSec,
+      remapToScreen,
+      eulerToScreenQuat,
+      sensorQuatToScreenQuat,
+      quatToDeviceUp,
+      extractZTwistDeg,
+      projectGyroSpace,
+      createBiasCalibrator3Axis,
+      createAutoBiasTracker3Axis,
+      createIsotropicSpeedFilter2D,
+      createTieredSmoothing2D,
+      createButterworth2D,
+      applyTightening,
+      applySigmoidAccel,
+      applySteeringCurveWeb,
+      gyroRateToRightStick,
+      createClickStabilizer,
+    };
+  })();
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = FlipPadGyroDsp;
+  }
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+
   const STORAGE = {
     pin: 'flippad_web_pin',
     deviceId: 'flippad_web_device_id',
@@ -130,7 +727,20 @@
   }
 
   // ===== Settings & Feedback =====
-  const defaultSettings = { sens: 1.6, scrollSens: 1.0, haptics: true, sound: 'off' };
+  const defaultSettings = {
+    sens: 1.6,
+    scrollSens: 1.0,
+    haptics: true,
+    sound: 'off',
+    gyroSpace: 'player',
+    gyroFilter: 'iso',
+    gyroVScale: 0.89,
+    gyroAccel: 1.0,
+    gyroTighten: 1.5,
+    gyroGravSign: 'auto',
+    gpGyroMode: 'off',
+    tiltPreset: 'gt',
+  };
   const settings = Object.assign({}, defaultSettings, loadJson(localStorage, STORAGE.settings, {}));
   function persistSettings() { saveJson(localStorage, STORAGE.settings, settings); }
 
@@ -295,6 +905,68 @@
     } catch {
       return false;
     }
+  }
+
+  // Coalesce high-frequency WS mouse deltas (~8 ms / rAF) while sending button transitions immediately
+  let pendingMouseDx = 0;
+  let pendingMouseDy = 0;
+  let pendingMouseWheel = 0;
+  let pendingMousePan = 0;
+  let mouseFlushTimer = null;
+  let mouseFlushRaf = null;
+
+  function clearMouseFlushSched() {
+    if (mouseFlushTimer !== null) { clearTimeout(mouseFlushTimer); mouseFlushTimer = null; }
+    if (mouseFlushRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(mouseFlushRaf);
+      mouseFlushRaf = null;
+    }
+  }
+
+  function flushMouseNow(btnOverride) {
+    clearMouseFlushSched();
+    const dx = pendingMouseDx;
+    const dy = pendingMouseDy;
+    const wheel = pendingMouseWheel;
+    const pan = pendingMousePan;
+    pendingMouseDx = 0;
+    pendingMouseDy = 0;
+    pendingMouseWheel = 0;
+    pendingMousePan = 0;
+    const btn = btnOverride !== undefined ? btnOverride : mouseButtons;
+    if (dx || dy || wheel || pan || btnOverride !== undefined) {
+      send({ t: 'mouse', dx, dy, wheel, pan, btn });
+    }
+  }
+
+  function queueMouseDelta(dx, dy, wheel = 0, pan = 0) {
+    if (!dx && !dy && !wheel && !pan) return;
+    pendingMouseDx += dx;
+    pendingMouseDy += dy;
+    pendingMouseWheel += wheel;
+    pendingMousePan += pan;
+    if (mouseFlushTimer !== null || mouseFlushRaf !== null) return;
+    if (typeof requestAnimationFrame === 'function') {
+      mouseFlushRaf = requestAnimationFrame(() => {
+        mouseFlushRaf = null;
+        if (mouseFlushTimer !== null) { clearTimeout(mouseFlushTimer); mouseFlushTimer = null; }
+        flushMouseNow();
+      });
+    }
+    mouseFlushTimer = setTimeout(() => {
+      mouseFlushTimer = null;
+      if (mouseFlushRaf !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(mouseFlushRaf);
+        mouseFlushRaf = null;
+      }
+      flushMouseNow();
+    }, 8);
+  }
+
+  function sendMouseButtonImmediate(bitMask, compDx = 0, compDy = 0) {
+    pendingMouseDx += Math.trunc(compDx);
+    pendingMouseDy += Math.trunc(compDy);
+    flushMouseNow(bitMask);
   }
 
   function setStatus(state, text) {
@@ -540,7 +1212,7 @@
           clearAlert();
           setStatus('ok', 'WEB');
           $('authBanner')?.classList.add('hidden');
-          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.5'})`;
+          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.6'})`;
           if ($('pairStatus')) $('pairStatus').textContent = status;
           logDiag('WS', status);
           send({ t: 'telemetry' });
@@ -658,7 +1330,7 @@
       const info = await res.json();
       activeHostInfo = info;
       if ($('infoHost')) $('infoHost').textContent = info.hostName || '-';
-      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.5'}`;
+      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.6'}`;
       if ($('infoLan')) $('infoLan').textContent = (info.lanIps && info.lanIps.length) ? info.lanIps.join(', ') : '-';
       if ($('infoTs')) $('infoTs').textContent = info.tailscaleIp || 'Not detected';
       if ($('infoGamepad')) $('infoGamepad').textContent = info.vigem ? `ViGEmBus (${info.gamepadMode})` : `Keyboard (${info.gamepadMode})`;
@@ -683,6 +1355,7 @@
   }
 
   function releaseAllInputs() {
+    stopLinkCalibration();
     stopGyroAir(true);
     stopTilt(true);
     stopMomentum();
@@ -702,6 +1375,8 @@
     activeDpadPointers.clear();
     dpadBtnX = 0; dpadBtnY = 0; padDpadX = 0; padDpadY = 0;
     activePaddleMouse.clear();
+    clearMouseFlushSched();
+    pendingMouseDx = 0; pendingMouseDy = 0; pendingMouseWheel = 0; pendingMousePan = 0;
     if (mouseButtons !== 0) {
       mouseButtons = 0;
       send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: 0 });
@@ -1051,7 +1726,7 @@
       const dy = Math.trunc(padAccY);
       if (dx || dy) {
         padAccX -= dx; padAccY -= dy;
-        send({ t: 'mouse', dx, dy, wheel: 0, pan: 0, btn: mouseButtons });
+        queueMouseDelta(dx, dy, 0, 0);
       }
     } else if (count >= 3) {
       pad3Dx += rawDx / count;
@@ -1093,7 +1768,7 @@
       const pan = Math.trunc(padScrollX);
       if (wheel || pan) {
         padScrollY -= wheel; padScrollX -= pan;
-        send({ t: 'mouse', dx: 0, dy: 0, wheel, pan, btn: mouseButtons });
+        queueMouseDelta(0, 0, wheel, pan);
         padLastVelY = wheel;
         padLastScrollTs = Date.now();
         updatePadHud('2F SCROLL', 2);
@@ -1122,21 +1797,23 @@
       touchpad.classList.remove('drag');
     } else if (e.type === 'pointerup' && dur < 220 && padTravel < 12) {
       if (padMaxFingers === 2) {
-        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons | 2 });
-        setTimeout(() => send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons }), 28);
+        const { compDx, compDy } = triggerHeisenbergClick();
+        sendMouseButtonImmediate(mouseButtons | 2, compDx, compDy);
+        setTimeout(() => sendMouseButtonImmediate(mouseButtons), 28);
         tick(false);
       } else if (padMaxFingers === 1) {
         padLastTapTime = Date.now();
         padLastTapPos = { x: e.clientX, y: e.clientY };
-        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons | 1 });
-        setTimeout(() => send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons }), 28);
+        const { compDx, compDy } = triggerHeisenbergClick();
+        sendMouseButtonImmediate(mouseButtons | 1, compDx, compDy);
+        setTimeout(() => sendMouseButtonImmediate(mouseButtons), 28);
       }
     } else if (padMaxFingers === 2 && Math.abs(padLastVelY) >= 1 && Date.now() - padLastScrollTs < 120) {
       let vel = padLastVelY * 0.9;
       padMomentumTimer = setInterval(() => {
         if (Math.abs(vel) < 0.35) { stopMomentum(); return; }
         const step = Math.round(vel);
-        if (step !== 0) send({ t: 'mouse', dx: 0, dy: 0, wheel: step, pan: 0, btn: mouseButtons });
+        if (step !== 0) queueMouseDelta(0, 0, step, 0);
         vel *= 0.82;
       }, 32);
     }
@@ -1173,7 +1850,7 @@
     const wheel = Math.trunc(edgeAcc);
     if (wheel) {
       edgeAcc -= wheel;
-      send({ t: 'mouse', dx: 0, dy: 0, wheel, pan: 0, btn: mouseButtons });
+      queueMouseDelta(0, 0, wheel, 0);
     }
   });
   const endEdge = (e) => {
@@ -1187,7 +1864,7 @@
   scrollStrip.addEventListener('pointercancel', endEdge);
   scrollStrip.addEventListener('lostpointercapture', endEdge);
 
-  // Primary hold mouse buttons [L][M][R]
+  // Primary hold mouse buttons [L][M][R] with Heisenberg click-freeze + rollback
   document.querySelectorAll('.hold-btn[data-btn]').forEach((btn) => {
     const bit = Number(btn.dataset.btn);
     let pid = null;
@@ -1197,7 +1874,8 @@
       btn.setPointerCapture(e.pointerId);
       btn.classList.add('pressed');
       mouseButtons |= bit;
-      send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
+      const { compDx, compDy } = triggerHeisenbergClick();
+      sendMouseButtonImmediate(mouseButtons, compDx, compDy);
       tick(false);
     });
     const rel = (e) => {
@@ -1205,7 +1883,7 @@
       pid = null;
       btn.classList.remove('pressed');
       mouseButtons &= ~bit;
-      send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
+      sendMouseButtonImmediate(mouseButtons);
     };
     btn.addEventListener('pointerup', rel);
     btn.addEventListener('pointercancel', rel);
@@ -1215,8 +1893,8 @@
   document.querySelectorAll('[data-quick-btn]').forEach((btn) => {
     const bit = Number(btn.dataset.quickBtn);
     btn.addEventListener('click', () => {
-      send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons | bit });
-      setTimeout(() => send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons }), 28);
+      sendMouseButtonImmediate(mouseButtons | bit);
+      setTimeout(() => sendMouseButtonImmediate(mouseButtons), 28);
       tick(false);
     });
   });
@@ -1249,51 +1927,50 @@
     $('padSensToggle').setAttribute('aria-expanded', open ? 'false' : 'true');
   });
 
-  // ===== Gyro Air-Mouse & Tilt Steering (Secure Context + Orientation-aware + Watchdog) =====
-  let gyroAirActive = false;
-  let gyroBiasSamples = [];
-  let gyroBiasX = 0, gyroBiasY = 0;
-  let gyroAccX = 0, gyroAccY = 0;
-  let gyroLastTs = 0;
-  let gyroValidCount = 0;
-  let gyroWatchdog = null;
+  // ===== Next-Gen Gyro Air-Mouse, Right-Stick & Tilt Steering =====
+  // Uses Generic Sensor API (HTTPS Chromium) with clean DeviceMotion/DeviceOrientation fallback,
+  // synchronous requestPermission() (iOS 14.5+ & Chrome 152+), stillness-gated 3-axis bias + auto-ZARU,
+  // GyroSpace (PLAYER/LOCAL/WORLD), IsotropicSpeedFilter2D / TieredSmoothing, tightening, sigmoid accel,
+  // verticalScale, Butterworth2D tilt steering, thumb clutch, Heisenberg click-freeze + rollback,
+  // orientationchange re-zero, and repeating mid-session watchdogs.
+  const {
+    RAD_TO_DEG,
+    DEG_TO_RAD,
+    TILT_PRESETS,
+    wrapDeg180,
+    computeSampleDtSec,
+    remapToScreen,
+    eulerToScreenQuat,
+    sensorQuatToScreenQuat,
+    quatToDeviceUp,
+    extractZTwistDeg,
+    projectGyroSpace,
+    createBiasCalibrator3Axis,
+    createAutoBiasTracker3Axis,
+    createIsotropicSpeedFilter2D,
+    createTieredSmoothing2D,
+    createButterworth2D,
+    applyTightening,
+    applySigmoidAccel,
+    applySteeringCurveWeb,
+    gyroRateToRightStick,
+    createClickStabilizer,
+  } = FlipPadGyroDsp;
 
-  let tiltActive = false;
-  let tiltZero = 0, tiltHasZero = false;
-  let tiltRefQuat = null;
-  let tiltLastUnwrapped = 0, tiltHasUnwrapped = false;
-  let tiltLastNorm = 0;
-  let tiltValidCount = 0;
-  let tiltWatchdog = null;
+  const isIosPlatform = () => {
+    try {
+      const ua = navigator.userAgent || '';
+      return /iP(hone|ad|od)/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    } catch {
+      return false;
+    }
+  };
 
-  function createOneEuroFilter(minCutoff = 1.2, beta = 0.03, dCutoff = 1.0) {
-    let xPrev = 0, dxPrev = 0, lastTs = 0, init = false;
-    const alpha = (fc, dt) => {
-      const tau = 1 / (2 * Math.PI * Math.max(1e-3, fc));
-      return 1 / (1 + tau / dt);
-    };
-    return {
-      reset(v = 0) { xPrev = v; dxPrev = 0; lastTs = 0; init = false; },
-      filter(val, tsMs) {
-        if (!Number.isFinite(val)) return xPrev;
-        if (!init) { xPrev = val; dxPrev = 0; lastTs = tsMs; init = true; return val; }
-        if (tsMs <= lastTs) return xPrev;
-        const dt = Math.min(0.2, (tsMs - lastTs) / 1000);
-        if (dt <= 0) return xPrev;
-        lastTs = tsMs;
-        const dx = (val - xPrev) / dt;
-        const aD = alpha(dCutoff, dt);
-        const edx = aD * dx + (1 - aD) * dxPrev;
-        dxPrev = edx;
-        const fc = Math.max(1e-3, minCutoff + beta * Math.abs(edx));
-        const a = alpha(fc, dt);
-        xPrev = a * val + (1 - a) * xPrev;
-        return xPrev;
-      },
-    };
+  function shouldInvertDeviceMotionGravity() {
+    if (settings.gyroGravSign === 'inv') return true;
+    if (settings.gyroGravSign === 'std') return false;
+    return isIosPlatform();
   }
-
-  const tiltFilter = createOneEuroFilter(1.2, 0.03, 1.0);
 
   function screenAngle() {
     if (screen.orientation && Number.isFinite(screen.orientation.angle)) {
@@ -1305,109 +1982,229 @@
     return 0;
   }
 
-  function wrapDeg180(deg) {
-    let d = ((deg + 180) % 360 + 360) % 360 - 180;
-    if (d === -180 && deg > 0) d = 180;
-    return d;
+  function getTiltMaxAngle() {
+    const p = TILT_PRESETS[settings.tiltPreset] || TILT_PRESETS.gt;
+    return p.maxAngle;
   }
 
-  // W3C Z-X'-Y'' Euler (deg) -> unit quaternion [w, x, y, z] + screen orientation correction
-  function eulerToScreenQuat(alphaDeg, betaDeg, gammaDeg, screenDeg) {
-    const D2R = Math.PI / 180;
-    const x = (Number.isFinite(betaDeg) ? betaDeg : 0) * D2R * 0.5;
-    const y = (Number.isFinite(gammaDeg) ? gammaDeg : 0) * D2R * 0.5;
-    const z = (Number.isFinite(alphaDeg) ? alphaDeg : 0) * D2R * 0.5;
-    const cX = Math.cos(x), sX = Math.sin(x);
-    const cY = Math.cos(y), sY = Math.sin(y);
-    const cZ = Math.cos(z), sZ = Math.sin(z);
-    const qw = cX * cY * cZ - sX * sY * sZ;
-    const qx = sX * cY * cZ - cX * sY * sZ;
-    const qy = cX * sY * cZ + sX * cY * sZ;
-    const qz = cX * cY * sZ + sX * sY * cZ;
-    // Post-multiply by Z(-screenDeg) so screen-normal Z aligns across portrait/landscape
-    const halfS = -screenDeg * D2R * 0.5;
-    const cs = Math.cos(halfS), ss = Math.sin(halfS);
-    return [
-      qw * cs - qz * ss,
-      qx * cs + qy * ss,
-      qy * cs - qx * ss,
-      qz * cs + qw * ss,
-    ];
-  }
+  let cachedScreenAngle = screenAngle();
+  let gyroAirActive = false;
+  let gyroOutputTarget = 'mouse'; // 'mouse' | 'rstick'
+  let gyroClutched = false;
+  let gyroCalRequested = false;
+  const gyroBiasDev = [0, 0, 0]; // persisted across stop/start (rotation-invariant in device frame)
+  const manualCalibrator = createBiasCalibrator3Axis({ sampleCount: 30, maxGyroStdDev: 0.03, maxAccelStdDev: 0.45 });
+  const autoBiasTracker = createAutoBiasTracker3Axis({ windowSize: 24, maxGyroStdDev: 0.015, minStillMs: 500 });
+  const isoFilter = createIsotropicSpeedFilter2D(1.0, 0.08, 24.0);
+  const tieredFilter = createTieredSmoothing2D(15.0, 0.125);
+  const tiltFilter = createButterworth2D(2.8, 0.14, 16.0);
+  const clickStabilizer = createClickStabilizer({ bufferMs: 150, freezeMs: 80, lookbackMs: 80, dragBreakoutDeg: 25 });
 
-  // Gimbal-lock-free Swing-Twist angle (deg) around screen-normal Z relative to qRef
-  function extractZTwistDeg(qRef, qCurr) {
-    const rw = qRef[0], rx = -qRef[1], ry = -qRef[2], rz = -qRef[3];
-    const cw = qCurr[0], cx = qCurr[1], cy = qCurr[2], cz = qCurr[3];
-    let w = rw * cw - rx * cx - ry * cy - rz * cz;
-    let z = rw * cz + rx * cy - ry * cx + rz * cw;
-    if (w < 0) { w = -w; z = -z; }
-    const norm = Math.hypot(w, z);
-    if (norm < 1e-6) return 0;
-    return -2 * Math.atan2(z / norm, w / norm) * (180 / Math.PI);
-  }
+  let gyroGravScreen = [0, 1, 0];
+  let gyroHasGravity = false;
+  let gyroLastAccelDev = null;
+  let gyroAccX = 0, gyroAccY = 0;
+  let gyroLastEventTs = 0, gyroLastNowMs = 0;
+  let gyroLastReadingMs = 0;
+  let gyroStartedAtMs = 0;
+  let gyroWatchdog = null;
+  let gyroFallbackTimer = null;
+  let gyroSensor = null;
+  let gyroRelOrientSensor = null;
+  let gyroGravSensor = null;
+  let gyroUsingGeneric = false;
+  let gyroLastRStickX = 0, gyroLastRStickY = 0;
+  let gyroMotionAlphaSeen = null;
+  let linkCalCleanup = null;
 
-  // Step-free deadzone + curve + game anti-deadzone compensation (matches MotionFilter.kt)
-  function applySteeringCurveWeb(angleDeg, maxAngleDeg = 38, deadzoneDeg = 1.5, exponent = 1.15, antiDeadzone = 0.22, blendWidth = 0.03) {
-    if (!Number.isFinite(angleDeg)) return 0;
-    const v = Math.max(-1, Math.min(1, angleDeg / maxAngleDeg));
-    const mag = Math.abs(v);
-    const dz = deadzoneDeg / maxAngleDeg;
-    if (mag <= dz) return 0;
-    const u = Math.max(0, Math.min(1, (mag - dz) / (1 - dz)));
-    const curved = Math.pow(u, exponent);
-    let shaped = curved;
-    if (antiDeadzone > 0) {
-      const lifted = antiDeadzone + (1 - antiDeadzone) * curved;
-      if (blendWidth > 1e-4 && u < blendWidth) {
-        const t = u / blendWidth;
-        shaped = (t * t * (3 - 2 * t)) * lifted;
-      } else {
-        shaped = lifted;
-      }
+  let tiltActive = false;
+  let tiltHasZero = false;
+  let tiltRefQuat = null;
+  let tiltLastUnwrapped = 0;
+  let tiltHasUnwrapped = false;
+  let tiltLastNorm = 0;
+  let tiltLastEventTs = 0, tiltLastNowMs = 0;
+  let tiltLastReadingMs = 0;
+  let tiltStartedAtMs = 0;
+  let tiltWatchdog = null;
+  let tiltFallbackTimer = null;
+  let tiltSensor = null;
+  let tiltUsingGeneric = false;
+  let tiltLastAlphaNull = null;
+
+  function triggerHeisenbergClick() {
+    if (!gyroAirActive || gyroOutputTarget !== 'mouse' || gyroClutched) {
+      return { compDx: 0, compDy: 0 };
     }
-    return +(Math.sign(v) * Math.max(0, Math.min(1, shaped))).toFixed(3);
+    gyroAccX = 0;
+    gyroAccY = 0;
+    return clickStabilizer.onClickDown(performance.now());
   }
 
-  function mapAirRates(beta, gamma, angle) {
-    // Returns [yawScreenRight, pitchScreenDown] in deg/s
-    if (angle === 90) return [beta, -gamma];
-    if (angle === 270) return [-beta, gamma];
-    if (angle === 180) return [-gamma, -beta];
-    return [gamma, beta];
+  function updateGyroCardBadge() {
+    const badge = $('gyroCardBadge');
+    if (!badge) return;
+    if (!window.isSecureContext) {
+      badge.textContent = 'HTTPS REQ';
+      badge.className = 'micro-badge amber';
+    } else if (gyroAirActive && gyroOutputTarget === 'rstick') {
+      badge.textContent = 'STICK ON';
+      badge.className = 'micro-badge green';
+    } else if (gyroAirActive) {
+      badge.textContent = gyroClutched ? 'CLUTCH' : 'AIR ON';
+      badge.className = 'micro-badge green';
+    } else if (tiltActive) {
+      badge.textContent = 'TILT ON';
+      badge.className = 'micro-badge green';
+    } else {
+      badge.textContent = 'READY';
+      badge.className = 'micro-badge cyan';
+    }
+  }
+
+  function updateGameGyroBtnUI() {
+    const btn = $('gameGyroBtn');
+    if (!btn) return;
+    const active = tiltActive || (gyroAirActive && (gyroOutputTarget === 'rstick' || gyroOutputTarget === 'mouse'));
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.classList.toggle('gyro-mode-on', active);
+    if (tiltActive) btn.textContent = 'TILT';
+    else if (gyroAirActive && gyroOutputTarget === 'rstick') btn.textContent = 'STICK';
+    else if (gyroAirActive && gyroOutputTarget === 'mouse') btn.textContent = 'MOUSE';
+    else if (settings.gpGyroMode === 'rstick') btn.textContent = 'STICK';
+    else if (settings.gpGyroMode === 'mouse') btn.textContent = 'MOUSE';
+    else btn.textContent = 'TILT';
+  }
+
+  function resetGyroPipelines() {
+    isoFilter.reset(0, 0);
+    tieredFilter.reset();
+    clickStabilizer.reset();
+    autoBiasTracker.reset();
+    gyroAccX = 0;
+    gyroAccY = 0;
+    gyroLastEventTs = 0;
+    gyroLastNowMs = 0;
+  }
+
+  function setGyroClutch(held) {
+    const next = Boolean(held) && gyroAirActive;
+    if (next === gyroClutched) return;
+    gyroClutched = next;
+    const cb = $('padClutchBtn');
+    if (cb) {
+      cb.classList.toggle('pressed', next);
+      cb.setAttribute('aria-pressed', next ? 'true' : 'false');
+    }
+    if (touchpad) touchpad.classList.toggle('clutched', next);
+    if (next) {
+      gyroAccX = 0;
+      gyroAccY = 0;
+      isoFilter.reset(0, 0);
+      tieredFilter.reset();
+      if (gyroOutputTarget === 'rstick' && (gyroLastRStickX !== 0 || gyroLastRStickY !== 0)) {
+        gyroLastRStickX = 0;
+        gyroLastRStickY = 0;
+        gpState.rx = 0;
+        gpState.ry = 0;
+        pushGamepad();
+        ensureGamepadLoop();
+      }
+      if (gyroAirActive) updatePadHud('CLUTCH', padPointers.size);
+    } else if (gyroAirActive) {
+      gyroLastEventTs = 0;
+      gyroLastNowMs = 0;
+      updatePadHud(gyroCalRequested ? 'CALIBRATING' : 'GYRO AIR', padPointers.size);
+    }
+    updateGyroCardBadge();
+  }
+
+  function teardownGyroSensors() {
+    if (gyroFallbackTimer) { clearTimeout(gyroFallbackTimer); gyroFallbackTimer = null; }
+    if (gyroSensor) {
+      try { gyroSensor.stop(); } catch {}
+      gyroSensor = null;
+    }
+    if (gyroRelOrientSensor) {
+      try { gyroRelOrientSensor.stop(); } catch {}
+      gyroRelOrientSensor = null;
+    }
+    if (gyroGravSensor) {
+      try { gyroGravSensor.stop(); } catch {}
+      gyroGravSensor = null;
+    }
+    gyroUsingGeneric = false;
+    window.removeEventListener('devicemotion', onMotionEvent);
+    window.removeEventListener('deviceorientation', onAuxOrientEvent);
+  }
+
+  function teardownTiltSensors() {
+    if (tiltFallbackTimer) { clearTimeout(tiltFallbackTimer); tiltFallbackTimer = null; }
+    if (tiltSensor) {
+      try { tiltSensor.stop(); } catch {}
+      tiltSensor = null;
+    }
+    tiltUsingGeneric = false;
+    window.removeEventListener('deviceorientation', onOrientEvent);
   }
 
   function stopGyroAir(silent) {
-    if (gyroWatchdog) { clearTimeout(gyroWatchdog); gyroWatchdog = null; }
+    if (gyroWatchdog) { clearInterval(gyroWatchdog); gyroWatchdog = null; }
     const wasActive = gyroAirActive;
+    const wasRStick = gyroOutputTarget === 'rstick';
     gyroAirActive = false;
-    gyroBiasSamples = [];
-    gyroAccX = 0;
-    gyroAccY = 0;
-    gyroLastTs = 0;
-    gyroValidCount = 0;
-    window.removeEventListener('devicemotion', onMotionEvent);
-    if (touchpad) touchpad.classList.remove('gyro');
+    gyroClutched = false;
+    gyroCalRequested = false;
+    gyroOutputTarget = 'mouse';
+    manualCalibrator.reset();
+    resetGyroPipelines();
+    gyroLastReadingMs = 0;
+    gyroStartedAtMs = 0;
+    gyroHasGravity = false;
+    gyroLastAccelDev = null;
+    gyroMotionAlphaSeen = null;
+    teardownGyroSensors();
+    if (touchpad) touchpad.classList.remove('gyro', 'clutched');
+    if ($('padUtilRow')) $('padUtilRow').classList.remove('gyro-on');
     if ($('padGyroBtn')) $('padGyroBtn').setAttribute('aria-pressed', 'false');
     if ($('padGyroLabel')) $('padGyroLabel').textContent = 'GYRO AIR';
     if ($('padGyroLed')) $('padGyroLed').classList.add('hidden');
+    if ($('padClutchBtn')) {
+      $('padClutchBtn').classList.add('hidden');
+      $('padClutchBtn').classList.remove('pressed');
+      $('padClutchBtn').setAttribute('aria-pressed', 'false');
+    }
     if ($('padGyroCalBtn')) $('padGyroCalBtn').classList.add('hidden');
+    if (wasRStick || gyroLastRStickX !== 0 || gyroLastRStickY !== 0) {
+      gyroLastRStickX = 0;
+      gyroLastRStickY = 0;
+      gpState.rx = 0;
+      gpState.ry = 0;
+      if (!silent) {
+        pushGamepad();
+        ensureGamepadLoop();
+      }
+    }
     if (wasActive && !silent) updatePadHud('READY', padPointers.size);
+    updateGameGyroBtnUI();
+    updateGyroCardBadge();
   }
 
   function stopTilt(silent) {
-    if (tiltWatchdog) { clearTimeout(tiltWatchdog); tiltWatchdog = null; }
+    if (tiltWatchdog) { clearInterval(tiltWatchdog); tiltWatchdog = null; }
     const wasActive = tiltActive;
     tiltActive = false;
     tiltHasZero = false;
-    tiltZero = 0;
     tiltRefQuat = null;
     tiltLastUnwrapped = 0;
     tiltHasUnwrapped = false;
-    tiltFilter.reset(0);
-    tiltValidCount = 0;
-    window.removeEventListener('deviceorientation', onOrientEvent);
-    if ($('gameGyroBtn')) $('gameGyroBtn').setAttribute('aria-pressed', 'false');
+    tiltLastEventTs = 0;
+    tiltLastNowMs = 0;
+    tiltLastReadingMs = 0;
+    tiltStartedAtMs = 0;
+    tiltLastAlphaNull = null;
+    tiltFilter.reset(0, 0);
+    teardownTiltSensors();
     if ($('tiltHud')) $('tiltHud').classList.add('hidden');
     if (wasActive || tiltLastNorm !== 0) {
       tiltLastNorm = 0;
@@ -1417,98 +2214,185 @@
         ensureGamepadLoop();
       }
     }
+    updateGameGyroBtnUI();
+    updateGyroCardBadge();
   }
 
-  function onMotionEvent(ev) {
-    if (!gyroAirActive) return;
-    const rr = ev.rotationRate;
-    if (!rr || !Number.isFinite(rr.beta) || !Number.isFinite(rr.gamma)) return;
-    const [rx, ry] = mapAirRates(rr.beta, rr.gamma, screenAngle());
-    if (!Number.isFinite(rx) || !Number.isFinite(ry)) return;
+  function updateGravityFromDeviceVec(ax, ay, az) {
+    if (!Number.isFinite(ax) || !Number.isFinite(ay) || !Number.isFinite(az)) return;
+    const n = Math.hypot(ax, ay, az);
+    if (n < 1e-3) return;
+    const [sx, sy, sz] = remapToScreen(ax / n, ay / n, az / n, cachedScreenAngle);
+    gyroGravScreen = [sx, sy, sz];
+    gyroHasGravity = true;
+  }
 
-    gyroValidCount += 1;
-    if (gyroWatchdog) { clearTimeout(gyroWatchdog); gyroWatchdog = null; }
-
-    const now = performance.now();
-    let dtSec = 0.016;
-    if (Number.isFinite(ev.interval) && ev.interval > 0) {
-      dtSec = ev.interval > 1 ? ev.interval / 1000 : ev.interval;
-    } else if (gyroLastTs > 0) {
-      dtSec = (now - gyroLastTs) / 1000;
+  function onAuxOrientEvent(ev) {
+    if (!gyroAirActive || gyroUsingGeneric) return;
+    if (!Number.isFinite(ev.beta) || !Number.isFinite(ev.gamma)) return;
+    const alphaNull = ev.alpha === null || ev.alpha === undefined || !Number.isFinite(ev.alpha);
+    if (gyroMotionAlphaSeen === null) {
+      gyroMotionAlphaSeen = !alphaNull;
+      if (alphaNull) logDiag('GYRO', 'deviceorientation alpha is null — using beta/gamma gravity vector');
     }
-    gyroLastTs = now;
-    dtSec = Math.max(0.004, Math.min(0.05, dtSec));
+    const q = eulerToScreenQuat(alphaNull ? 0 : ev.alpha, ev.beta, ev.gamma, 0);
+    const upDev = quatToDeviceUp(q);
+    updateGravityFromDeviceVec(upDev[0], upDev[1], upDev[2]);
+  }
 
-    if (gyroBiasSamples.length < 10) {
-      gyroBiasSamples.push([rx, ry]);
-      if (gyroBiasSamples.length === 10) {
-        let sx = 0, sy = 0;
-        for (const [bx, by] of gyroBiasSamples) { sx += bx; sy += by; }
-        gyroBiasX = sx / 10;
-        gyroBiasY = sy / 10;
-        gyroAccX = 0;
-        gyroAccY = 0;
-        updatePadHud('GYRO AIR', padPointers.size);
+  // Unified angular velocity sample processor (gx/gy/gz in device-frame rad/s)
+  function processGyroSampleRad(rawGx, rawGy, rawGz, eventTsMs, rawInterval, accelDev) {
+    if (!gyroAirActive) return;
+    if (!Number.isFinite(rawGx) || !Number.isFinite(rawGy) || !Number.isFinite(rawGz)) return;
+
+    const nowMs = performance.now();
+    const dtSec = computeSampleDtSec(eventTsMs, gyroLastEventTs, nowMs, gyroLastNowMs, rawInterval);
+    gyroLastEventTs = Number.isFinite(eventTsMs) ? eventTsMs : 0;
+    gyroLastNowMs = nowMs;
+    gyroLastReadingMs = nowMs;
+
+    if (accelDev) gyroLastAccelDev = accelDev;
+    const ax = accelDev ? accelDev[0] : (gyroLastAccelDev ? gyroLastAccelDev[0] : NaN);
+    const ay = accelDev ? accelDev[1] : (gyroLastAccelDev ? gyroLastAccelDev[1] : NaN);
+    const az = accelDev ? accelDev[2] : (gyroLastAccelDev ? gyroLastAccelDev[2] : NaN);
+
+    if (gyroCalRequested) {
+      const res = manualCalibrator.addSample(rawGx, rawGy, rawGz, ax, ay, az);
+      if (res.status === 'STABLE' && res.bias) {
+        gyroBiasDev[0] = res.bias[0];
+        gyroBiasDev[1] = res.bias[1];
+        gyroBiasDev[2] = res.bias[2];
+        gyroCalRequested = false;
+        resetGyroPipelines();
+        const msg = `Calibrated (σ ${res.gyroStd.toFixed(3)} rad/s).`;
+        if ($('gyroCalStatus')) $('gyroCalStatus').textContent = msg;
+        logDiag('GYRO', msg);
+        if (gyroOutputTarget === 'mouse') updatePadHud('GYRO AIR', padPointers.size);
+        showToast('Gyro calibrated.');
+      } else if (res.status === 'MOVING') {
+        gyroCalRequested = false;
+        const msg = `Hold still — moved during cal (σ ${res.gyroStd.toFixed(3)} rad/s).`;
+        if ($('gyroCalStatus')) $('gyroCalStatus').textContent = msg;
+        logDiag('GYRO', msg);
+        if (gyroOutputTarget === 'mouse') updatePadHud('GYRO AIR', padPointers.size);
+        showToast('Hold steady and tap Recenter.');
       }
       return;
     }
 
-    let rateX = rx - gyroBiasX;
-    let rateY = ry - gyroBiasY;
-    // Jibb Smart tightening threshold (smoothly scales tremor without hard dead stop)
-    const tighten = 1.6;
-    const mag = Math.hypot(rateX, rateY);
-    if (mag < 1e-4) return;
-    if (mag < tighten) {
-      const s = mag / tighten;
-      rateX *= s;
-      rateY *= s;
+    // Continuous background stillness auto-bias tracker (ZARU)
+    autoBiasTracker.update(rawGx, rawGy, rawGz, gyroBiasDev, dtSec, nowMs, ax, ay, az);
+
+    if (gyroClutched) return;
+
+    // Subtract rotation-invariant 3-axis device-frame bias before screen remap
+    const calGx = rawGx - gyroBiasDev[0];
+    const calGy = rawGy - gyroBiasDev[1];
+    const calGz = rawGz - gyroBiasDev[2];
+    const [sx, sy, sz] = remapToScreen(calGx, calGy, calGz, cachedScreenAngle);
+
+    const proj = projectGyroSpace(settings.gyroSpace, sx, sy, sz, gyroGravScreen, gyroHasGravity, 1.41, 0.125);
+    const rawYawDeg = proj.yaw * RAD_TO_DEG;
+    const rawPitchDeg = proj.pitch * RAD_TO_DEG;
+
+    const [filtYaw, filtPitch] = settings.gyroFilter === 'tiered'
+      ? tieredFilter.filter(rawYawDeg, rawPitchDeg, nowMs)
+      : isoFilter.filter(rawYawDeg, rawPitchDeg, dtSec);
+
+    const [tightYaw, tightPitch] = applyTightening(filtYaw, filtPitch, settings.gyroTighten || 1.5);
+    const [accYaw, accPitch] = applySigmoidAccel(tightYaw, tightPitch, settings.gyroAccel || 1.0);
+    const vScale = Math.max(0.5, Math.min(1.3, Number(settings.gyroVScale) || 0.89));
+
+    if (gyroOutputTarget === 'rstick') {
+      const [rx, ry] = gyroRateToRightStick(accYaw, accPitch * vScale, 90, 0.24, 0.98);
+      if (Math.abs(rx - gyroLastRStickX) >= 0.004 || Math.abs(ry - gyroLastRStickY) >= 0.004 ||
+          ((rx === 0 && ry === 0) && (gyroLastRStickX !== 0 || gyroLastRStickY !== 0))) {
+        gyroLastRStickX = +rx.toFixed(3);
+        gyroLastRStickY = +ry.toFixed(3);
+        gpState.rx = gyroLastRStickX;
+        gpState.ry = gyroLastRStickY;
+        pushGamepad();
+        ensureGamepadLoop();
+      }
+      return;
     }
 
-    const scale = 6.2 * settings.sens * dtSec;
-    gyroAccX += rateX * scale;
-    gyroAccY -= rateY * scale;
-    const dx = Math.trunc(gyroAccX);
-    const dy = Math.trunc(gyroAccY);
+    // Air-mouse cursor delta (matches FlipPad 16 px/deg base scale * sens, with 16:9 verticalScale)
+    const speedDeg = Math.hypot(rawYawDeg, rawPitchDeg);
+    const pxPerDeg = 10.5 * settings.sens;
+    gyroAccX += accYaw * pxPerDeg * dtSec;
+    gyroAccY += accPitch * pxPerDeg * vScale * dtSec;
+    let dx = Math.trunc(gyroAccX);
+    let dy = Math.trunc(gyroAccY);
     if (dx || dy) {
       gyroAccX -= dx;
       gyroAccY -= dy;
-      send({ t: 'mouse', dx, dy, wheel: 0, pan: 0, btn: mouseButtons });
+    }
+    const stab = clickStabilizer.record(nowMs, dx, dy, speedDeg);
+    if (!stab.frozen && (stab.dx || stab.dy)) {
+      queueMouseDelta(stab.dx, stab.dy, 0, 0);
     }
   }
 
-  function onOrientEvent(ev) {
-    if (!tiltActive) return;
-    if (!Number.isFinite(ev.beta) || !Number.isFinite(ev.gamma)) return;
-    const angle = screenAngle();
-    const qCurr = eulerToScreenQuat(ev.alpha ?? 0, ev.beta, ev.gamma, angle);
+  function onMotionEvent(ev) {
+    if (!gyroAirActive || gyroUsingGeneric) return;
+    const rr = ev.rotationRate;
+    if (!rr || !Number.isFinite(rr.beta) || !Number.isFinite(rr.gamma)) return;
+    const alphaRate = Number.isFinite(rr.alpha) ? rr.alpha : 0;
+    let accelDev = null;
+    const ag = ev.accelerationIncludingGravity;
+    if (ag && Number.isFinite(ag.x) && Number.isFinite(ag.y) && Number.isFinite(ag.z)) {
+      const sign = shouldInvertDeviceMotionGravity() ? -1 : 1;
+      accelDev = [ag.x * sign, ag.y * sign, ag.z * sign];
+      // Only overwrite gravity from accel when not already receiving clean orientation quat
+      if (!gyroHasGravity) {
+        updateGravityFromDeviceVec(accelDev[0], accelDev[1], accelDev[2]);
+      }
+    }
+    // W3C rotationRate is deg/s: beta=X, gamma=Y, alpha=Z -> rad/s
+    processGyroSampleRad(
+      rr.beta * DEG_TO_RAD,
+      rr.gamma * DEG_TO_RAD,
+      alphaRate * DEG_TO_RAD,
+      ev.timeStamp,
+      ev.interval,
+      accelDev
+    );
+  }
 
-    tiltValidCount += 1;
-    if (tiltWatchdog) { clearTimeout(tiltWatchdog); tiltWatchdog = null; }
+  function processTiltQuat(qCurrScreen, eventTsMs) {
+    if (!tiltActive || !qCurrScreen) return;
+    const nowMs = performance.now();
+    const dtSec = computeSampleDtSec(eventTsMs, tiltLastEventTs, nowMs, tiltLastNowMs, 0);
+    tiltLastEventTs = Number.isFinite(eventTsMs) ? eventTsMs : 0;
+    tiltLastNowMs = nowMs;
+    tiltLastReadingMs = nowMs;
 
-    const now = performance.now();
     if (!tiltHasZero || !tiltRefQuat) {
-      tiltRefQuat = qCurr;
+      tiltRefQuat = qCurrScreen;
       tiltHasZero = true;
       tiltLastUnwrapped = 0;
       tiltHasUnwrapped = true;
-      tiltFilter.reset(0);
+      tiltFilter.reset(0, 0);
       tiltLastNorm = 0;
       if ($('tiltAngleText')) $('tiltAngleText').textContent = 'STEER 0° • 0%';
       return;
     }
-    const rawDeg = extractZTwistDeg(tiltRefQuat, qCurr);
+
+    const rawDeg = extractZTwistDeg(tiltRefQuat, qCurrScreen);
     const unwrapped = tiltHasUnwrapped ? tiltLastUnwrapped + wrapDeg180(rawDeg - tiltLastUnwrapped) : rawDeg;
     tiltLastUnwrapped = unwrapped;
     tiltHasUnwrapped = true;
-    const filteredDeg = wrapDeg180(tiltFilter.filter(unwrapped, now));
-    const norm = applySteeringCurveWeb(filteredDeg, 38, 1.5, 1.15, 0.22, 0.03);
+    const [filtUnwrapped] = tiltFilter.filter(unwrapped, 0, dtSec);
+    const filteredDeg = wrapDeg180(filtUnwrapped);
+    const maxAngle = getTiltMaxAngle();
+    const norm = applySteeringCurveWeb(filteredDeg, maxAngle, 1.5, 1.15, 0.26, 0.08);
     if ($('tiltAngleText')) {
       const sDeg = Math.round(filteredDeg);
       const sPct = Math.round(norm * 100);
       $('tiltAngleText').textContent = `STEER ${sDeg >= 0 ? '+' : ''}${sDeg}° • ${sPct >= 0 ? '+' : ''}${sPct}%`;
     }
-    if (Math.abs(norm - tiltLastNorm) >= 0.012 || (norm === 0 && tiltLastNorm !== 0)) {
+    if (Math.abs(norm - tiltLastNorm) >= 0.004 || (norm === 0 && tiltLastNorm !== 0)) {
       tiltLastNorm = norm;
       gpState.lx = norm;
       pushGamepad();
@@ -1516,23 +2400,321 @@
     }
   }
 
-  async function requestDeviceMotionPermission() {
-    if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
-      const r = await DeviceMotionEvent.requestPermission();
-      return r === 'granted';
+  function onOrientEvent(ev) {
+    if (!tiltActive || tiltUsingGeneric) return;
+    if (!Number.isFinite(ev.beta) || !Number.isFinite(ev.gamma)) return;
+    const alphaNull = ev.alpha === null || ev.alpha === undefined || !Number.isFinite(ev.alpha);
+    if (tiltLastAlphaNull !== null && tiltLastAlphaNull !== alphaNull) {
+      // Re-zero cleanly if alpha flickers null <-> finite so steering never snaps
+      tiltHasZero = false;
+      tiltRefQuat = null;
+      logDiag('TILT', alphaNull ? 'Orientation alpha became null — re-zeroing' : 'Orientation alpha restored — re-zeroing');
+    } else if (tiltLastAlphaNull === null && alphaNull) {
+      logDiag('TILT', 'Orientation alpha is null — using beta/gamma only');
     }
-    return true;
+    tiltLastAlphaNull = alphaNull;
+    const qCurr = eulerToScreenQuat(alphaNull ? 0 : ev.alpha, ev.beta, ev.gamma, cachedScreenAngle);
+    processTiltQuat(qCurr, ev.timeStamp);
   }
 
-  async function requestDeviceOrientationPermission() {
-    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
-      const r = await DeviceOrientationEvent.requestPermission();
-      return r === 'granted';
+  // Call synchronously inside user click handler (NO prior await!) for iOS 14.5+ AND Chrome 152+
+  function requestMotionPermissionsSync(needMotion, needOrient) {
+    let motionP = Promise.resolve(true);
+    let orientP = Promise.resolve(true);
+    if (needMotion && typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+      try {
+        motionP = DeviceMotionEvent.requestPermission().then((r) => r === 'granted').catch(() => false);
+      } catch {
+        motionP = Promise.resolve(false);
+      }
     }
-    return true;
+    if (needOrient && typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+      try {
+        orientP = DeviceOrientationEvent.requestPermission().then((r) => r === 'granted').catch(() => false);
+      } catch {
+        orientP = Promise.resolve(false);
+      }
+    }
+    return { motionP, orientP };
   }
 
-  $('padGyroBtn')?.addEventListener('click', async () => {
+  function startGyroDeviceMotionFallback() {
+    if (!gyroAirActive) return;
+    teardownGyroSensors();
+    window.addEventListener('devicemotion', onMotionEvent);
+    if (typeof DeviceOrientationEvent !== 'undefined') {
+      window.addEventListener('deviceorientation', onAuxOrientEvent);
+    }
+    logDiag('GYRO', 'Using devicemotion fallback');
+  }
+
+  function startGyroGenericOrFallback() {
+    const canGeneric = typeof window.Gyroscope === 'function';
+    if (!canGeneric) {
+      startGyroDeviceMotionFallback();
+      return;
+    }
+    try {
+      const g = new window.Gyroscope({ frequency: 60 });
+      let gotReading = false;
+      g.addEventListener('reading', () => {
+        if (!gyroAirActive || !gyroUsingGeneric) return;
+        gotReading = true;
+        if (gyroFallbackTimer) { clearTimeout(gyroFallbackTimer); gyroFallbackTimer = null; }
+        processGyroSampleRad(g.x, g.y, g.z, g.timestamp, 0, gyroLastAccelDev);
+      });
+      g.addEventListener('error', (err) => {
+        if (!gyroAirActive) return;
+        const name = err?.error?.name || 'Error';
+        logDiag('GYRO', `Generic Gyroscope error (${name}) — falling back`);
+        if (name === 'NotAllowedError') {
+          stopGyroAir(false);
+          showToast('Motion permission denied by browser.', 4000);
+          return;
+        }
+        startGyroDeviceMotionFallback();
+      });
+      gyroSensor = g;
+      gyroUsingGeneric = true;
+      g.start();
+
+      // Companion gravity/orientation sensor on Chromium for accurate Player/World Space
+      if (typeof window.RelativeOrientationSensor === 'function') {
+        try {
+          const ros = new window.RelativeOrientationSensor({ frequency: 60 });
+          ros.addEventListener('reading', () => {
+            if (!gyroAirActive || !gyroUsingGeneric || !ros.quaternion) return;
+            const q = sensorQuatToScreenQuat(ros.quaternion, 0);
+            if (!q) return;
+            const up = quatToDeviceUp(q);
+            updateGravityFromDeviceVec(up[0], up[1], up[2]);
+          });
+          ros.addEventListener('error', () => {
+            try { ros.stop(); } catch {}
+            gyroRelOrientSensor = null;
+          });
+          gyroRelOrientSensor = ros;
+          ros.start();
+        } catch {}
+      } else if (typeof window.GravitySensor === 'function') {
+        try {
+          const gs = new window.GravitySensor({ frequency: 60 });
+          gs.addEventListener('reading', () => {
+            if (!gyroAirActive || !gyroUsingGeneric) return;
+            gyroLastAccelDev = [gs.x, gs.y, gs.z];
+            updateGravityFromDeviceVec(gs.x, gs.y, gs.z);
+          });
+          gs.addEventListener('error', () => {
+            try { gs.stop(); } catch {}
+            gyroGravSensor = null;
+          });
+          gyroGravSensor = gs;
+          gs.start();
+        } catch {}
+      }
+
+      gyroFallbackTimer = setTimeout(() => {
+        gyroFallbackTimer = null;
+        if (gyroAirActive && gyroUsingGeneric && !gotReading && typeof DeviceMotionEvent !== 'undefined') {
+          startGyroDeviceMotionFallback();
+        }
+      }, 900);
+      logDiag('GYRO', 'Started Generic Sensor API Gyroscope (60 Hz)');
+    } catch {
+      startGyroDeviceMotionFallback();
+    }
+  }
+
+  function startGyroWatchdog() {
+    if (gyroWatchdog) clearInterval(gyroWatchdog);
+    gyroWatchdog = setInterval(() => {
+      if (!gyroAirActive || document.hidden) return;
+      const now = performance.now();
+      if (gyroLastReadingMs === 0) {
+        if (now - gyroStartedAtMs > 1800) {
+          stopGyroAir(false);
+          logDiag('GYRO', 'Watchdog: no initial gyro reading');
+          showToast('No gyro data received. Check HTTPS and Motion permission.', 4200);
+        }
+      } else if (now - gyroLastReadingMs > 1500) {
+        stopGyroAir(false);
+        logDiag('GYRO', 'Watchdog: gyro stream stalled mid-session');
+        showToast('Gyro stopped: sensor updates paused.', 3600);
+      }
+    }, 600);
+  }
+
+  function beginGyroAir(target) {
+    stopTilt(false);
+    stopGyroAir(true);
+    cachedScreenAngle = screenAngle();
+    gyroAirActive = true;
+    gyroOutputTarget = target === 'rstick' ? 'rstick' : 'mouse';
+    gyroClutched = false;
+    gyroCalRequested = false;
+    resetGyroPipelines();
+    gyroLastReadingMs = 0;
+    gyroStartedAtMs = performance.now();
+    gyroHasGravity = false;
+    gyroLastAccelDev = null;
+    gyroMotionAlphaSeen = null;
+
+    if (gyroOutputTarget === 'mouse') {
+      touchpad?.classList.add('gyro');
+      $('padUtilRow')?.classList.add('gyro-on');
+      $('padGyroBtn')?.setAttribute('aria-pressed', 'true');
+      if ($('padGyroLabel')) $('padGyroLabel').textContent = 'AIR ON';
+      $('padGyroLed')?.classList.remove('hidden');
+      $('padClutchBtn')?.classList.remove('hidden');
+      $('padGyroCalBtn')?.classList.remove('hidden');
+      updatePadHud('GYRO AIR', padPointers.size);
+    }
+    startGyroGenericOrFallback();
+    startGyroWatchdog();
+    updateGameGyroBtnUI();
+    updateGyroCardBadge();
+  }
+
+  function startTiltOrientationFallback() {
+    if (!tiltActive) return;
+    teardownTiltSensors();
+    window.addEventListener('deviceorientation', onOrientEvent);
+    logDiag('TILT', 'Using deviceorientation fallback');
+  }
+
+  function startTiltGenericOrFallback() {
+    if (typeof window.RelativeOrientationSensor !== 'function') {
+      startTiltOrientationFallback();
+      return;
+    }
+    try {
+      const ros = new window.RelativeOrientationSensor({ frequency: 60 });
+      let gotReading = false;
+      ros.addEventListener('reading', () => {
+        if (!tiltActive || !tiltUsingGeneric || !ros.quaternion) return;
+        gotReading = true;
+        if (tiltFallbackTimer) { clearTimeout(tiltFallbackTimer); tiltFallbackTimer = null; }
+        const q = sensorQuatToScreenQuat(ros.quaternion, cachedScreenAngle);
+        processTiltQuat(q, ros.timestamp);
+      });
+      ros.addEventListener('error', (err) => {
+        if (!tiltActive) return;
+        const name = err?.error?.name || 'Error';
+        logDiag('TILT', `RelativeOrientationSensor error (${name}) — falling back`);
+        if (name === 'NotAllowedError') {
+          stopTilt(false);
+          showToast('Orientation permission denied by browser.', 4000);
+          return;
+        }
+        startTiltOrientationFallback();
+      });
+      tiltSensor = ros;
+      tiltUsingGeneric = true;
+      ros.start();
+      tiltFallbackTimer = setTimeout(() => {
+        tiltFallbackTimer = null;
+        if (tiltActive && tiltUsingGeneric && !gotReading && typeof DeviceOrientationEvent !== 'undefined') {
+          startTiltOrientationFallback();
+        }
+      }, 900);
+      logDiag('TILT', 'Started Generic Sensor API RelativeOrientationSensor (60 Hz)');
+    } catch {
+      startTiltOrientationFallback();
+    }
+  }
+
+  function startTiltWatchdog() {
+    if (tiltWatchdog) clearInterval(tiltWatchdog);
+    tiltWatchdog = setInterval(() => {
+      if (!tiltActive || document.hidden) return;
+      const now = performance.now();
+      if (tiltLastReadingMs === 0) {
+        if (now - tiltStartedAtMs > 1800) {
+          stopTilt(false);
+          logDiag('TILT', 'Watchdog: no initial orientation reading');
+          showToast('No orientation data received. Check HTTPS and Motion permission.', 4200);
+        }
+      } else if (now - tiltLastReadingMs > 1500) {
+        stopTilt(false);
+        logDiag('TILT', 'Watchdog: orientation stream stalled mid-session');
+        showToast('Tilt stopped: sensor updates paused.', 3600);
+      }
+    }, 600);
+  }
+
+  function beginTiltSteering() {
+    stopGyroAir(false);
+    stopTilt(true);
+    cachedScreenAngle = screenAngle();
+    tiltActive = true;
+    tiltHasZero = false;
+    tiltRefQuat = null;
+    tiltLastUnwrapped = 0;
+    tiltHasUnwrapped = false;
+    tiltLastNorm = 0;
+    tiltLastEventTs = 0;
+    tiltLastNowMs = 0;
+    tiltLastReadingMs = 0;
+    tiltStartedAtMs = performance.now();
+    tiltLastAlphaNull = null;
+    tiltFilter.reset(0, 0);
+    $('tiltHud')?.classList.remove('hidden');
+    if ($('tiltAngleText')) $('tiltAngleText').textContent = 'STEER 0°';
+    startTiltGenericOrFallback();
+    startTiltWatchdog();
+    updateGameGyroBtnUI();
+    updateGyroCardBadge();
+  }
+
+  function handleOrientationChange() {
+    cachedScreenAngle = screenAngle();
+    resetGyroPipelines();
+    if (tiltActive) {
+      tiltHasZero = false;
+      tiltRefQuat = null;
+      tiltLastUnwrapped = 0;
+      tiltHasUnwrapped = false;
+      tiltFilter.reset(0, 0);
+      tiltLastNorm = 0;
+      gpState.lx = 0;
+      pushGamepad();
+      ensureGamepadLoop();
+      if ($('tiltAngleText')) $('tiltAngleText').textContent = 'STEER 0°';
+      logDiag('TILT', `Screen angle ${cachedScreenAngle}° — re-zeroed tilt`);
+    }
+    if (gyroAirActive) {
+      logDiag('GYRO', `Screen angle ${cachedScreenAngle}° — reset filters`);
+    }
+  }
+  if (screen.orientation && typeof screen.orientation.addEventListener === 'function') {
+    screen.orientation.addEventListener('change', handleOrientationChange);
+  }
+  window.addEventListener('orientationchange', handleOrientationChange);
+
+  // Thumb Clutch / Ratchet button on PAD
+  (() => {
+    const clutchBtn = $('padClutchBtn');
+    if (!clutchBtn) return;
+    let pid = null;
+    clutchBtn.addEventListener('pointerdown', (e) => {
+      if (!gyroAirActive || pid !== null) return;
+      pid = e.pointerId;
+      clutchBtn.setPointerCapture(e.pointerId);
+      setGyroClutch(true);
+      tick(false);
+    });
+    const rel = (e) => {
+      if (e.pointerId !== pid) return;
+      pid = null;
+      setGyroClutch(false);
+    };
+    clutchBtn.addEventListener('pointerup', rel);
+    clutchBtn.addEventListener('pointercancel', rel);
+    clutchBtn.addEventListener('lostpointercapture', rel);
+  })();
+
+  // PAD Gyro Air toggle — synchronous requestPermission() inside click handler!
+  $('padGyroBtn')?.addEventListener('click', () => {
     if (gyroAirActive) {
       stopGyroAir(false);
       return;
@@ -1541,90 +2723,182 @@
       showHttpsNeeded('Gyro air-mouse');
       return;
     }
-    if (typeof DeviceMotionEvent === 'undefined') {
+    const hasMotionApi = typeof window.Gyroscope === 'function' || typeof DeviceMotionEvent !== 'undefined';
+    if (!hasMotionApi) {
       showToast('This browser does not expose motion sensors.');
       return;
     }
-    const ok = await requestDeviceMotionPermission().catch(() => false);
-    if (!ok) {
-      showToast('Motion permission denied. On iOS: Settings → Safari → Motion & Orientation Access.', 4200);
-      return;
-    }
-    gyroAirActive = true;
-    gyroBiasSamples = [];
-    gyroBiasX = 0;
-    gyroBiasY = 0;
-    gyroAccX = 0;
-    gyroAccY = 0;
-    gyroLastTs = 0;
-    gyroValidCount = 0;
-    window.addEventListener('devicemotion', onMotionEvent);
-    touchpad.classList.add('gyro');
-    $('padGyroBtn').setAttribute('aria-pressed', 'true');
-    $('padGyroLabel').textContent = 'AIR ON';
-    $('padGyroLed').classList.remove('hidden');
-    $('padGyroCalBtn').classList.remove('hidden');
-    updatePadHud('CALIBRATING', 0);
-    gyroWatchdog = setTimeout(() => {
-      if (gyroAirActive && gyroValidCount === 0) {
-        stopGyroAir(false);
-        showToast('No gyro sensor data received. Check HTTPS/CA setup or Safari → Motion & Orientation Access.', 4500);
+    const { motionP } = requestMotionPermissionsSync(true, typeof DeviceOrientationEvent !== 'undefined');
+    motionP.then((ok) => {
+      if (!ok) {
+        showToast('Motion permission denied. Allow Motion & Orientation Access in browser settings.', 4200);
+        return;
       }
-    }, 1500);
+      beginGyroAir('mouse');
+    });
   });
 
   $('padGyroCalBtn')?.addEventListener('click', () => {
-    gyroBiasSamples = [];
-    gyroAccX = 0;
-    gyroAccY = 0;
+    if (!gyroAirActive) return;
+    manualCalibrator.reset();
+    gyroCalRequested = true;
+    resetGyroPipelines();
     updatePadHud('CALIBRATING', padPointers.size);
-    showToast('Hold steady — recentering gyro.');
+    if ($('gyroCalStatus')) $('gyroCalStatus').textContent = 'Hold steady to zero drift…';
+    showToast('Hold steady — calibrating gyro.');
   });
 
-  $('gameGyroBtn')?.addEventListener('click', async () => {
-    if (tiltActive) {
+  // GAME Gyro toggle (uses configured gpGyroMode, defaulting to tilt) — synchronous permission!
+  $('gameGyroBtn')?.addEventListener('click', () => {
+    if (tiltActive || gyroAirActive) {
       stopTilt(false);
+      stopGyroAir(false);
       return;
     }
     if (!window.isSecureContext) {
-      showHttpsNeeded('Tilt steering');
+      showHttpsNeeded('Gamepad gyro');
       return;
     }
-    if (typeof DeviceOrientationEvent === 'undefined') {
-      showToast('This browser does not expose orientation sensors.');
-      return;
-    }
-    const ok = await requestDeviceOrientationPermission().catch(() => false);
-    if (!ok) {
-      showToast('Orientation permission denied. On iOS: Settings → Safari → Motion & Orientation Access.', 4200);
-      return;
-    }
-    tiltActive = true;
-    tiltHasZero = false;
-    tiltLastNorm = 0;
-    tiltValidCount = 0;
-    window.addEventListener('deviceorientation', onOrientEvent);
-    $('gameGyroBtn').setAttribute('aria-pressed', 'true');
-    $('tiltHud').classList.remove('hidden');
-    if ($('tiltAngleText')) $('tiltAngleText').textContent = 'STEER 0°';
-    tiltWatchdog = setTimeout(() => {
-      if (tiltActive && tiltValidCount === 0) {
-        stopTilt(false);
-        showToast('No orientation data received. Check HTTPS/CA setup or Safari → Motion & Orientation Access.', 4500);
+    const mode = settings.gpGyroMode === 'mouse' || settings.gpGyroMode === 'rstick'
+      ? settings.gpGyroMode
+      : 'tilt';
+    if (mode === 'tilt') {
+      const hasOrientApi = typeof window.RelativeOrientationSensor === 'function' || typeof DeviceOrientationEvent !== 'undefined';
+      if (!hasOrientApi) {
+        showToast('This browser does not expose orientation sensors.');
+        return;
       }
-    }, 1500);
+      const { orientP } = requestMotionPermissionsSync(false, true);
+      orientP.then((ok) => {
+        if (!ok) {
+          showToast('Orientation permission denied. Allow Motion & Orientation Access in browser settings.', 4200);
+          return;
+        }
+        beginTiltSteering();
+      });
+    } else {
+      const hasMotionApi = typeof window.Gyroscope === 'function' || typeof DeviceMotionEvent !== 'undefined';
+      if (!hasMotionApi) {
+        showToast('This browser does not expose motion sensors.');
+        return;
+      }
+      const { motionP } = requestMotionPermissionsSync(true, typeof DeviceOrientationEvent !== 'undefined');
+      motionP.then((ok) => {
+        if (!ok) {
+          showToast('Motion permission denied. Allow Motion & Orientation Access in browser settings.', 4200);
+          return;
+        }
+        beginGyroAir(mode);
+      });
+    }
   });
+
   $('tiltCalBtn')?.addEventListener('click', () => {
     tiltHasZero = false;
     tiltRefQuat = null;
     tiltLastUnwrapped = 0;
     tiltHasUnwrapped = false;
-    tiltFilter.reset(0);
+    tiltFilter.reset(0, 0);
     tiltLastNorm = 0;
     gpState.lx = 0;
     pushGamepad();
     showToast('Tilt centered.');
   });
+
+  // Standalone calibration capture (works from LINK tab even while gyro is stopped)
+  function stopLinkCalibration() {
+    if (linkCalCleanup) {
+      linkCalCleanup();
+      linkCalCleanup = null;
+    }
+  }
+
+  function startLinkCalibration() {
+    stopLinkCalibration();
+    const status = $('gyroCalStatus');
+    if (gyroAirActive) {
+      manualCalibrator.reset();
+      gyroCalRequested = true;
+      if (status) status.textContent = 'Hold steady — calibrating…';
+      return;
+    }
+    if (!window.isSecureContext) {
+      showHttpsNeeded('Gyro calibration');
+      return;
+    }
+    const cal = createBiasCalibrator3Axis({ sampleCount: 30, maxGyroStdDev: 0.03, maxAccelStdDev: 0.45 });
+    const { motionP } = requestMotionPermissionsSync(true, false);
+    motionP.then((ok) => {
+      if (!ok) {
+        if (status) status.textContent = 'Motion permission denied.';
+        showToast('Motion permission denied.');
+        return;
+      }
+      if (status) status.textContent = 'Hold steady — sampling 30 frames…';
+      let sensor = null;
+      let finished = false;
+      const done = (msg, toastMsg) => {
+        if (finished) return;
+        finished = true;
+        stopLinkCalibration();
+        if (status) status.textContent = msg;
+        logDiag('GYRO', msg);
+        if (toastMsg) showToast(toastMsg);
+      };
+      const feed = (gx, gy, gz, ax, ay, az) => {
+        const res = cal.addSample(gx, gy, gz, ax, ay, az);
+        if (res.status === 'STABLE' && res.bias) {
+          gyroBiasDev[0] = res.bias[0];
+          gyroBiasDev[1] = res.bias[1];
+          gyroBiasDev[2] = res.bias[2];
+          done(`Calibrated (σ ${res.gyroStd.toFixed(3)} rad/s).`, 'Gyro calibrated.');
+        } else if (res.status === 'MOVING') {
+          done(`Hold still — moved (σ ${res.gyroStd.toFixed(3)} rad/s).`, 'Hold steady and retry.');
+        }
+      };
+      const onMotion = (ev) => {
+        const rr = ev.rotationRate;
+        if (!rr || !Number.isFinite(rr.beta) || !Number.isFinite(rr.gamma)) return;
+        const ag = ev.accelerationIncludingGravity;
+        const sign = shouldInvertDeviceMotionGravity() ? -1 : 1;
+        const hasA = ag && Number.isFinite(ag.x) && Number.isFinite(ag.y) && Number.isFinite(ag.z);
+        feed(
+          rr.beta * DEG_TO_RAD,
+          rr.gamma * DEG_TO_RAD,
+          (Number.isFinite(rr.alpha) ? rr.alpha : 0) * DEG_TO_RAD,
+          hasA ? ag.x * sign : NaN,
+          hasA ? ag.y * sign : NaN,
+          hasA ? ag.z * sign : NaN
+        );
+      };
+      const timer = setTimeout(() => done('No sensor data received for calibration.', 'No gyro data received.'), 2200);
+      linkCalCleanup = () => {
+        clearTimeout(timer);
+        if (sensor) { try { sensor.stop(); } catch {} sensor = null; }
+        window.removeEventListener('devicemotion', onMotion);
+      };
+      if (typeof window.Gyroscope === 'function') {
+        try {
+          sensor = new window.Gyroscope({ frequency: 60 });
+          sensor.addEventListener('reading', () => feed(sensor.x, sensor.y, sensor.z, NaN, NaN, NaN));
+          sensor.addEventListener('error', () => {
+            try { sensor.stop(); } catch {}
+            sensor = null;
+            window.addEventListener('devicemotion', onMotion);
+          });
+          sensor.start();
+          return;
+        } catch {
+          sensor = null;
+        }
+      }
+      if (typeof DeviceMotionEvent !== 'undefined') {
+        window.addEventListener('devicemotion', onMotion);
+      } else {
+        done('Motion sensors unavailable in this browser.', 'No motion sensor found.');
+      }
+    });
+  }
 
   // ===== 2. GAME TAB (GamepadScreen.kt) =====
   const REMAP_OPTS = [
@@ -1861,6 +3135,7 @@
   document.querySelectorAll('.chip[data-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const p = btn.dataset.preset;
+      stopTilt(false);
       if (p === 'custom') {
         if (customLayouts.length > 0) {
           gameLayout = JSON.parse(JSON.stringify(customLayouts[0].layout));
@@ -2030,7 +3305,7 @@
   }
   function ensureGamepadLoop() {
     if (isGpActive()) {
-      if (!gpTimer) gpTimer = setInterval(pushGamepad, 8); // 125 Hz active cadence
+      if (!gpTimer) gpTimer = setInterval(pushGamepad, 40); // 25 Hz steady keepalive (changes push immediately)
     } else if (gpTimer) {
       clearInterval(gpTimer);
       gpTimer = null;
@@ -2144,7 +3419,7 @@
       } else if (opt && opt.kind === 'mouse') {
         activePaddleMouse.set(id, opt.btn);
         mouseButtons |= opt.btn;
-        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
+        sendMouseButtonImmediate(mouseButtons);
       }
       tick(false);
     });
@@ -2160,7 +3435,7 @@
         for (const b of activePaddleMouse.values()) next |= b;
         document.querySelectorAll('.hold-btn.pressed[data-btn]').forEach((h) => { next |= Number(h.dataset.btn); });
         mouseButtons = next;
-        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons });
+        sendMouseButtonImmediate(mouseButtons);
       }
     };
     btn.addEventListener('pointerup', rel);
@@ -2239,11 +3514,11 @@
       if (mode === 'look') {
         ax += rdx * settings.sens * 1.1; ay += rdy * settings.sens * 1.1;
         const dx = Math.trunc(ax), dy = Math.trunc(ay);
-        if (dx || dy) { ax -= dx; ay -= dy; send({ t: 'mouse', dx, dy, wheel: 0, pan: 0, btn: mouseButtons }); }
+        if (dx || dy) { ax -= dx; ay -= dy; queueMouseDelta(dx, dy, 0, 0); }
       } else if (mode === 'scroll') {
         ay += (-rdy) * settings.scrollSens / 18; ax += rdx * settings.scrollSens / 24;
         const wheel = Math.trunc(ay), pan = Math.trunc(ax);
-        if (wheel || pan) { ay -= wheel; ax -= pan; send({ t: 'mouse', dx: 0, dy: 0, wheel, pan, btn: mouseButtons }); }
+        if (wheel || pan) { ay -= wheel; ax -= pan; queueMouseDelta(0, 0, wheel, pan); }
       } else if (mode === 'dpad') {
         const ox = e.clientX - sx, oy = e.clientY - sy;
         const nx = ox > 14 ? 1 : ox < -14 ? -1 : 0;
@@ -2261,8 +3536,8 @@
       pad.classList.remove('active');
       glow.style.opacity = '0';
       if (e.type === 'pointerup' && mode === 'look' && Date.now() - st < 220 && moved < 10) {
-        send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons | 1 });
-        setTimeout(() => send({ t: 'mouse', dx: 0, dy: 0, wheel: 0, pan: 0, btn: mouseButtons }), 25);
+        sendMouseButtonImmediate(mouseButtons | 1);
+        setTimeout(() => sendMouseButtonImmediate(mouseButtons), 25);
       } else if (mode === 'dpad' && (dx0 || dy0)) {
         dx0 = dy0 = 0; padDpadX = 0; padDpadY = 0; applyCombinedDpad();
       }
@@ -2839,6 +4114,93 @@
     });
   });
 
+  // LINK tab compact Gyro controls
+  function applyGyroSettingsUI() {
+    document.querySelectorAll('#gyroSpaceTabs .chip').forEach((c) => {
+      c.classList.toggle('active', c.dataset.gspace === settings.gyroSpace);
+    });
+    document.querySelectorAll('#gyroFilterTabs .chip').forEach((c) => {
+      c.classList.toggle('active', c.dataset.gfilter === settings.gyroFilter);
+    });
+    document.querySelectorAll('#gpGyroModeTabs .chip').forEach((c) => {
+      c.classList.toggle('active', c.dataset.gpmode === settings.gpGyroMode);
+    });
+    document.querySelectorAll('#tiltPresetTabs .chip').forEach((c) => {
+      c.classList.toggle('active', c.dataset.tpreset === settings.tiltPreset);
+    });
+    document.querySelectorAll('#gyroGravTabs .chip').forEach((c) => {
+      c.classList.toggle('active', c.dataset.ggrav === settings.gyroGravSign);
+    });
+    const vs = Math.max(0.5, Math.min(1.3, Number(settings.gyroVScale) || 0.89));
+    if ($('gyroVScaleSlider')) $('gyroVScaleSlider').value = vs.toFixed(2);
+    if ($('gyroVScaleVal')) $('gyroVScaleVal').textContent = vs.toFixed(2);
+    const ac = Math.max(1.0, Math.min(3.0, Number(settings.gyroAccel) || 1.0));
+    if ($('gyroAccelSlider')) $('gyroAccelSlider').value = ac.toFixed(1);
+    if ($('gyroAccelVal')) $('gyroAccelVal').textContent = ac <= 1.001 ? 'OFF' : `${ac.toFixed(1)}×`;
+    updateGameGyroBtnUI();
+    updateGyroCardBadge();
+  }
+  applyGyroSettingsUI();
+
+  document.querySelectorAll('#gyroSpaceTabs .chip').forEach((c) => {
+    c.addEventListener('click', () => {
+      settings.gyroSpace = c.dataset.gspace;
+      persistSettings();
+      applyGyroSettingsUI();
+      tick(false);
+    });
+  });
+  document.querySelectorAll('#gyroFilterTabs .chip').forEach((c) => {
+    c.addEventListener('click', () => {
+      settings.gyroFilter = c.dataset.gfilter;
+      isoFilter.reset(0, 0);
+      tieredFilter.reset();
+      persistSettings();
+      applyGyroSettingsUI();
+      tick(false);
+    });
+  });
+  document.querySelectorAll('#gpGyroModeTabs .chip').forEach((c) => {
+    c.addEventListener('click', () => {
+      settings.gpGyroMode = c.dataset.gpmode;
+      if (settings.gpGyroMode === 'off') {
+        stopTilt(false);
+        stopGyroAir(false);
+      }
+      persistSettings();
+      applyGyroSettingsUI();
+      tick(false);
+    });
+  });
+  document.querySelectorAll('#tiltPresetTabs .chip').forEach((c) => {
+    c.addEventListener('click', () => {
+      settings.tiltPreset = c.dataset.tpreset;
+      persistSettings();
+      applyGyroSettingsUI();
+      tick(false);
+    });
+  });
+  document.querySelectorAll('#gyroGravTabs .chip').forEach((c) => {
+    c.addEventListener('click', () => {
+      settings.gyroGravSign = c.dataset.ggrav;
+      gyroHasGravity = false;
+      persistSettings();
+      applyGyroSettingsUI();
+      tick(false);
+    });
+  });
+  $('gyroVScaleSlider')?.addEventListener('input', (e) => {
+    settings.gyroVScale = Number(e.target.value);
+    persistSettings();
+    applyGyroSettingsUI();
+  });
+  $('gyroAccelSlider')?.addEventListener('input', (e) => {
+    settings.gyroAccel = Number(e.target.value);
+    persistSettings();
+    applyGyroSettingsUI();
+  });
+  $('gyroCalibrateBtn')?.addEventListener('click', startLinkCalibration);
+
   $('copyLogBtn')?.addEventListener('click', async () => {
     const text = diagLines.join('\n');
     const ok = await copyToClipboard(text);
@@ -2904,6 +4266,6 @@
       .catch(() => {});
   }
 
-  logDiag('INIT', 'FlipPad Web Controller v1.0.5 ready');
+  logDiag('INIT', 'FlipPad Web Controller v1.0.6 ready');
   refreshInfo().finally(() => connect(false));
 })();

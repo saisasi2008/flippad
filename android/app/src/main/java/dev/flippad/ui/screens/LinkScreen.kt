@@ -65,6 +65,8 @@ import dev.flippad.BuildConfig
 import dev.flippad.audio.SwitchSoundProfile
 import dev.flippad.bluetooth.HidDiagnostics
 import dev.flippad.data.FlipPadSettings
+import dev.flippad.data.GamepadGyroMode
+import dev.flippad.data.GyroActivationMode
 import dev.flippad.data.HostProfile
 import dev.flippad.data.UpdateMode
 import dev.flippad.domain.BondedHost
@@ -73,6 +75,8 @@ import dev.flippad.domain.LinkState
 import dev.flippad.domain.TargetOs
 import dev.flippad.domain.TransportMode
 import dev.flippad.domain.TransportStatus
+import dev.flippad.sensors.GyroFilterMode
+import dev.flippad.sensors.GyroSpace
 import dev.flippad.sensors.MotionEngine
 import dev.flippad.transport.DiscoveredHost
 import dev.flippad.transport.PendingPairApproval
@@ -127,6 +131,8 @@ fun LinkScreen(
     airMouseAvailable: Boolean = true,
     tiltSteeringAvailable: Boolean = true,
     onCalibrateGyro: () -> Unit = {},
+    onResetGyroBias: () -> Unit = {},
+    onChangeGamepadGyroMode: (GamepadGyroMode) -> Unit = {},
     updateState: UpdateState = UpdateState.Idle,
     onSetUpdateMode: (UpdateMode) -> Unit = {},
     onCheckForUpdates: () -> Unit = {},
@@ -145,6 +151,7 @@ fun LinkScreen(
     var logExpanded by remember { mutableStateOf(false) }
     var btHelpExpanded by remember { mutableStateOf(false) }
     var manualWifiExpanded by remember { mutableStateOf(false) }
+    var advancedGyroExpanded by remember { mutableStateOf(false) }
 
     val statusColor = when (status.state) {
         LinkState.CONNECTED -> FlipPadColors.StatusGreen
@@ -948,7 +955,7 @@ fun LinkScreen(
                         label = "Gyro Sensitivity",
                         valueText = "${String.format("%.1f", settings.gyroSensitivity)}x",
                         value = settings.gyroSensitivity,
-                        range = 0.3f..4.0f,
+                        range = 0.2f..5.0f,
                         onValueChange = { v -> onUpdateSettings { it.copy(gyroSensitivity = v) } },
                     )
                     LabeledSlider(
@@ -962,7 +969,7 @@ fun LinkScreen(
                         label = "Gyro Acceleration",
                         valueText = if (settings.gyroAccel <= 1.05f) "OFF (1.0x)" else "${String.format("%.2f", settings.gyroAccel)}x",
                         value = settings.gyroAccel,
-                        range = 1.0f..2.5f,
+                        range = 1.0f..3.0f,
                         onValueChange = { v -> onUpdateSettings { it.copy(gyroAccel = v) } },
                     )
                     SettingSwitchRow(
@@ -999,41 +1006,255 @@ fun LinkScreen(
                     Spacer(Modifier.height(4.dp))
                 }
                 if (tiltSteeringAvailable) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("TILT PRESETS", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf(
+                            "F1 ±30°" to 30f,
+                            "GT ±38°" to 38f,
+                            "DRIFT ±50°" to 50f,
+                            "TRUCK ±90°" to 90f,
+                        ).forEach { (presetLabel, maxDeg) ->
+                            val selected = kotlin.math.abs(settings.tiltMaxAngleDeg - maxDeg) < 0.5f
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(if (selected) FlipPadColors.KeycapPressed else FlipPadColors.KeycapElevated)
+                                    .border(
+                                        1.dp,
+                                        if (selected) FlipPadColors.FlipperOrange else FlipPadColors.BorderHairline,
+                                        RoundedCornerShape(3.dp),
+                                    )
+                                    .clickable { onUpdateSettings { it.copy(tiltMaxAngleDeg = maxDeg) } }
+                                    .padding(vertical = 5.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = presetLabel,
+                                    color = if (selected) FlipPadColors.FlipperOrange else FlipPadColors.TextPrimary,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 8.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
                     LabeledSlider(
                         label = "Tilt Max Angle",
                         valueText = "${settings.tiltMaxAngleDeg.toInt()}°",
                         value = settings.tiltMaxAngleDeg,
-                        range = 20f..90f,
+                        range = 15f..90f,
                         onValueChange = { v -> onUpdateSettings { it.copy(tiltMaxAngleDeg = v) } },
                     )
                     LabeledSlider(
                         label = "Tilt Deadzone",
                         valueText = "${String.format("%.1f", settings.tiltDeadzoneDeg)}°",
                         value = settings.tiltDeadzoneDeg,
-                        range = 0f..10f,
+                        range = 0f..15f,
                         onValueChange = { v -> onUpdateSettings { it.copy(tiltDeadzoneDeg = v) } },
                     )
                     LabeledSlider(
                         label = "Game Deadzone Comp.",
                         valueText = "${(settings.tiltAntiDeadzone * 100).toInt()}%",
                         value = settings.tiltAntiDeadzone,
-                        range = 0f..0.40f,
+                        range = 0f..0.45f,
                         onValueChange = { v -> onUpdateSettings { it.copy(tiltAntiDeadzone = v) } },
                     )
                     LabeledSlider(
                         label = "Tilt Curve",
                         valueText = String.format("%.2f", settings.tiltExponent),
                         value = settings.tiltExponent,
-                        range = 0.7f..2.5f,
+                        range = 0.5f..3.0f,
                         onValueChange = { v -> onUpdateSettings { it.copy(tiltExponent = v) } },
                     )
                 }
-                SettingSwitchRow(
-                    label = "Switch Swap A↔B / X↔Y",
-                    checked = settings.switchSwapFaceButtons,
-                    onCheckedChange = { c -> onUpdateSettings { it.copy(switchSwapFaceButtons = c) } },
-                )
+
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(FlipPadColors.BgObsidian)
+                        .border(1.dp, FlipPadColors.BorderHairline, RoundedCornerShape(3.dp))
+                        .clickable { advancedGyroExpanded = !advancedGyroExpanded }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "ADVANCED GYRO",
+                        color = FlipPadColors.FlipperAmber,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 9.sp,
+                    )
+                    Icon(
+                        imageVector = if (advancedGyroExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = "Toggle advanced gyro",
+                        tint = FlipPadColors.FlipperAmber,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                AnimatedVisibility(visible = advancedGyroExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(FlipPadColors.BgObsidian, RoundedCornerShape(3.dp))
+                            .border(1.dp, FlipPadColors.BorderHairline, RoundedCornerShape(3.dp))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text("GAMEPAD GYRO MODE", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                        SegmentedHardwareTabs(
+                            items = listOf("OFF", "MOUSE", "R-STICK", "TILT"),
+                            selectedIndex = settings.gamepadGyroMode.ordinal,
+                            onSelect = { idx -> onChangeGamepadGyroMode(GamepadGyroMode.entries[idx]) },
+                            hapticsEnabled = settings.hapticsEnabled,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Text("GYRO ACTIVATION", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                        SegmentedHardwareTabs(
+                            items = listOf("TOGGLE", "L2", "R2", "L2/R2"),
+                            selectedIndex = settings.gyroActivationMode.ordinal,
+                            onSelect = { idx ->
+                                onUpdateSettings { it.copy(gyroActivationMode = GyroActivationMode.entries[idx]) }
+                            },
+                            hapticsEnabled = settings.hapticsEnabled,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Text("GYRO SPACE", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                        SegmentedHardwareTabs(
+                            items = listOf("PLAYER", "LOCAL", "WORLD"),
+                            selectedIndex = settings.gyroSpace.ordinal,
+                            onSelect = { idx ->
+                                onUpdateSettings { it.copy(gyroSpace = GyroSpace.entries[idx]) }
+                            },
+                            hapticsEnabled = settings.hapticsEnabled,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Text("FILTER MODE", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                        SegmentedHardwareTabs(
+                            items = listOf("ISO", "1€", "TIERED", "RAW"),
+                            selectedIndex = settings.gyroFilterMode.ordinal,
+                            onSelect = { idx ->
+                                onUpdateSettings { it.copy(gyroFilterMode = GyroFilterMode.entries[idx]) }
+                            },
+                            hapticsEnabled = settings.hapticsEnabled,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        LabeledSlider(
+                            label = "Vertical Scale (16:9)",
+                            valueText = "${String.format("%.2f", settings.gyroVerticalScale)}x",
+                            value = settings.gyroVerticalScale,
+                            range = 0.4f..1.6f,
+                            onValueChange = { v -> onUpdateSettings { it.copy(gyroVerticalScale = v) } },
+                        )
+                        if (settings.gyroFilterMode == GyroFilterMode.TIERED_JSM) {
+                            LabeledSlider(
+                                label = "Tiered Smooth Thresh.",
+                                valueText = "${String.format("%.1f", settings.gyroSmoothThresholdDps)} °/s",
+                                value = settings.gyroSmoothThresholdDps,
+                                range = 0f..40f,
+                                onValueChange = { v -> onUpdateSettings { it.copy(gyroSmoothThresholdDps = v) } },
+                            )
+                        }
+                        LabeledSlider(
+                            label = "Lead Compensation",
+                            valueText = if (settings.gyroLeadCompMs < 0.5f) "OFF" else "${String.format("%.0f", settings.gyroLeadCompMs)} ms",
+                            value = settings.gyroLeadCompMs,
+                            range = 0f..20f,
+                            onValueChange = { v -> onUpdateSettings { it.copy(gyroLeadCompMs = v) } },
+                        )
+                        LabeledSlider(
+                            label = "Trigger Dampening",
+                            valueText = if (settings.gyroTriggerDampening < 0.01f) "OFF" else "${(settings.gyroTriggerDampening * 100).toInt()}%",
+                            value = settings.gyroTriggerDampening,
+                            range = 0f..0.9f,
+                            onValueChange = { v -> onUpdateSettings { it.copy(gyroTriggerDampening = v) } },
+                        )
+                        SettingSwitchRow(
+                            label = "Click-Freeze Anti-Shake",
+                            checked = settings.gyroClickFreeze,
+                            onCheckedChange = { c -> onUpdateSettings { it.copy(gyroClickFreeze = c) } },
+                        )
+                        SettingSwitchRow(
+                            label = "Auto-Sleep When Flat",
+                            checked = settings.gyroAutoSleepFlat,
+                            onCheckedChange = { c -> onUpdateSettings { it.copy(gyroAutoSleepFlat = c) } },
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FlipPadColors.SurfaceCharcoal, RoundedCornerShape(3.dp))
+                                .border(1.dp, FlipPadColors.BorderHairline, RoundedCornerShape(3.dp))
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "SAVED BIAS (°/s)",
+                                    color = FlipPadColors.TextMuted,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 8.sp,
+                                )
+                                Text(
+                                    text = String.format(
+                                        "X %.2f  Y %.2f  Z %.2f",
+                                        settings.gyroBiasX,
+                                        settings.gyroBiasY,
+                                        settings.gyroBiasZ,
+                                    ),
+                                    color = FlipPadColors.StatusCyan,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 9.sp,
+                                )
+                            }
+                            TactileButton(
+                                label = "RESET BIAS",
+                                accent = FlipPadColors.StatusRed,
+                                onClick = onResetGyroBias,
+                                hapticsEnabled = settings.hapticsEnabled,
+                                height = 28.dp,
+                                fontSize = 8.sp,
+                                modifier = Modifier.width(86.dp),
+                            )
+                        }
+
+                        SettingSwitchRow(
+                            label = "DSU Motion Stream (:26760)",
+                            checked = settings.dsuStreamEnabled,
+                            onCheckedChange = { c -> onUpdateSettings { it.copy(dsuStreamEnabled = c) } },
+                        )
+                        Text(
+                            text = "Streams raw gyro/accel over Wi-Fi or USB to PC companion (:26760) for Cemu, Dolphin, Ryujinx, and RPCS3.",
+                            color = FlipPadColors.TextMuted,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 8.sp,
+                            lineHeight = 11.sp,
+                        )
+                    }
+                }
             }
+            SettingSwitchRow(
+                label = "Switch Swap A↔B / X↔Y",
+                checked = settings.switchSwapFaceButtons,
+                onCheckedChange = { c -> onUpdateSettings { it.copy(switchSwapFaceButtons = c) } },
+            )
             LabeledSlider(
                 label = "Chord Timing",
                 valueText = "${settings.chordIntervalMs} ms",

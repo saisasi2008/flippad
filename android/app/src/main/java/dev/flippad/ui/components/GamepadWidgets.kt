@@ -40,6 +40,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -544,6 +545,8 @@ fun AnalogTriggerPad(
     modifier: Modifier = Modifier,
 ) {
     val view: View = LocalView.current
+    val density = LocalDensity.current
+    val dragSlopPx = remember(density) { with(density) { 10.dp.toPx() } }
     var value by remember { mutableFloatStateOf(0f) }
     val latestOnChange by rememberUpdatedState(onValueChange)
     val latestHaptics by rememberUpdatedState(hapticsEnabled)
@@ -554,7 +557,7 @@ fun AnalogTriggerPad(
             .clip(RoundedCornerShape(3.dp))
             .background(FlipPadColors.KeycapElevated)
             .border(1.dp, if (value > 0.05f) accent else FlipPadColors.BorderStrong, RoundedCornerShape(3.dp))
-            .pointerInput(Unit) {
+            .pointerInput(dragSlopPx) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val pid = down.id
@@ -562,17 +565,23 @@ fun AnalogTriggerPad(
                     view.flippadTick(latestHaptics)
 
                     var movedAnalog = false
+                    var currentAnalog = 1.0f
                     val startPos = down.position
+                    var prevX = down.position.x
                     fun emit(pos: Offset) {
-                        if (!movedAnalog && hypot(pos.x - startPos.x, pos.y - startPos.y) > 10f) {
-                            movedAnalog = true
-                        }
                         val v = if (!movedAnalog) {
-                            // Instant full-pressure tap so digital triggers (ADS/Fire/Gas) never misfire
+                            if (hypot(pos.x - startPos.x, pos.y - startPos.y) > dragSlopPx) {
+                                movedAnalog = true
+                                prevX = pos.x
+                            }
+                            // Instant full-pressure tap AND continuous handoff at threshold (zero 1.0 -> 0.15 snap)
                             1.0f
                         } else {
-                            // Smooth 15%..100% analog modulation when sliding horizontally
-                            (0.15f + (pos.x / size.width.coerceAtLeast(1)) * 0.85f).coerceIn(0.15f, 1f)
+                            val dx = pos.x - prevX
+                            prevX = pos.x
+                            val spanPx = (size.width * 0.75f).coerceAtLeast(1f)
+                            currentAnalog = (currentAnalog + dx / spanPx).coerceIn(0.15f, 1.0f)
+                            currentAnalog
                         }
                         value = v
                         latestOnChange(v)

@@ -80,6 +80,8 @@ fun TouchpadScreen(
     onToggleGyro: () -> Unit,
     onCalibrateGyro: () -> Unit,
     modifier: Modifier = Modifier,
+    clutchActive: Boolean = false,
+    onClutchChange: (Boolean) -> Unit = {},
     tiltSteeringAvailable: Boolean = false,
     sensorHealth: MotionEngine.SensorHealth = MotionEngine.SensorHealth.OK,
     sensorKind: MotionEngine.SensorKind = MotionEngine.SensorKind.GYROSCOPE,
@@ -99,6 +101,7 @@ fun TouchpadScreen(
     val latestSens by rememberUpdatedState(pointerSensitivity)
     val latestScrollSens by rememberUpdatedState(scrollSensitivity)
     val latestGyroActive by rememberUpdatedState(gyroActive)
+    val latestClutchActive by rememberUpdatedState(clutchActive)
     val latestGyroAvailable by rememberUpdatedState(gyroAvailable)
     val latestTiltAvailable by rememberUpdatedState(tiltSteeringAvailable)
     val latestSensorHealth by rememberUpdatedState(sensorHealth)
@@ -114,6 +117,7 @@ fun TouchpadScreen(
         !latestGyroAvailable && latestTiltAvailable -> "TILT-ONLY"
         !latestGyroAvailable -> "NO GYRO"
         !latestGyroActive -> "READY"
+        latestClutchActive -> "CLUTCHED"
         latestSensorHealth == MotionEngine.SensorHealth.CALIBRATING -> "CALIBRATING…"
         latestSensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED -> "SENSOR ERR"
         latestSensorHealth == MotionEngine.SensorHealth.UNRELIABLE -> "UNRELIABLE"
@@ -121,8 +125,8 @@ fun TouchpadScreen(
         else -> "GYRO AIR"
     }
 
-    // Immediately sync gestureLabel when gyro toggles or sensor health changes
-    LaunchedEffect(gyroActive, sensorHealth, gyroAvailable, tiltSteeringAvailable) {
+    // Immediately sync gestureLabel when gyro toggles, clutch engages, or sensor health changes
+    LaunchedEffect(gyroActive, clutchActive, sensorHealth, gyroAvailable, tiltSteeringAvailable) {
         if (activePointers == 0 && !dragHoldActive && scrollThumbY < 0f) {
             gestureLabel = idleStatusLabel()
         }
@@ -650,29 +654,41 @@ fun TouchpadScreen(
             )
         }
 
-        // Secondary utility bar: [BACK] [FWD] [GYRO AIR] ([CAL])
+        // Secondary utility bar: [BACK] [FWD] ([CLUTCH]) [GYRO AIR] ([CAL])
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             TactileButton(
-                label = "BACK",
+                label = if (gyroActive) "" else "BACK",
                 icon = Icons.AutoMirrored.Rounded.ArrowBack,
                 onClick = { onQuickClick(MouseButtons.BACK) },
                 hapticsEnabled = hapticsEnabled,
                 height = 38.dp,
                 fontSize = 10.sp,
-                modifier = Modifier.weight(1f),
+                modifier = if (gyroActive) Modifier.width(38.dp) else Modifier.weight(1f),
             )
             TactileButton(
-                label = "FWD",
+                label = if (gyroActive) "" else "FWD",
                 icon = Icons.AutoMirrored.Rounded.ArrowForward,
                 onClick = { onQuickClick(MouseButtons.FORWARD) },
                 hapticsEnabled = hapticsEnabled,
                 height = 38.dp,
                 fontSize = 10.sp,
-                modifier = Modifier.weight(1f),
+                modifier = if (gyroActive) Modifier.width(38.dp) else Modifier.weight(1f),
             )
+            if (gyroActive) {
+                HoldTouchButton(
+                    label = if (clutchActive) "PAUSED" else "CLUTCH",
+                    accent = FlipPadColors.FlipperAmber,
+                    hapticsEnabled = hapticsEnabled,
+                    onPressChange = onClutchChange,
+                    modifier = Modifier
+                        .weight(1.25f)
+                        .height(38.dp),
+                )
+            }
             TactileButton(
                 label = when {
                     !gyroAvailable && tiltSteeringAvailable -> "TILT-ONLY"
@@ -715,7 +731,7 @@ fun TouchpadScreen(
                 hapticsEnabled = hapticsEnabled,
                 height = 38.dp,
                 fontSize = 10.sp,
-                modifier = Modifier.weight(1.25f),
+                modifier = Modifier.weight(if (gyroActive) 1.05f else 1.25f),
             )
             if (gyroActive) {
                 TactileButton(
@@ -725,7 +741,7 @@ fun TouchpadScreen(
                     onClick = onCalibrateGyro,
                     hapticsEnabled = hapticsEnabled,
                     height = 38.dp,
-                    modifier = Modifier.width(42.dp),
+                    modifier = Modifier.width(38.dp),
                 )
             }
         }

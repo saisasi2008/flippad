@@ -8,13 +8,13 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="FlipPad" />
-  <link rel="manifest" href="/manifest.json?v=1.0.5" />
-  <link rel="icon" href="/favicon.ico?v=1.0.5" sizes="any" />
-  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.5" />
-  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.5" />
-  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.5" />
+  <link rel="manifest" href="/manifest.json?v=1.0.6" />
+  <link rel="icon" href="/favicon.ico?v=1.0.6" sizes="any" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.6" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.6" />
+  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.6" />
   <title>FlipPad</title>
-  <link rel="stylesheet" href="/style.css?v=1.0.5" />
+  <link rel="stylesheet" href="/style.css?v=1.0.6" />
 </head>
 <body>
   <div class="app" id="appRoot">
@@ -120,19 +120,20 @@
           <button type="button" class="hold-btn" data-btn="2" id="rmbBtn">R</button>
         </div>
 
-        <div class="pad-util-row">
-          <button type="button" class="hw-btn sm" data-quick-btn="8">
+        <div class="pad-util-row" id="padUtilRow">
+          <button type="button" class="hw-btn sm pad-nav-btn" data-quick-btn="8" aria-label="Back">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5m6-6-6 6 6 6"/></svg>
-            <span>BACK</span>
+            <span class="pad-nav-lbl">BACK</span>
           </button>
-          <button type="button" class="hw-btn sm" data-quick-btn="16">
-            <span>FWD</span>
+          <button type="button" class="hw-btn sm pad-nav-btn" data-quick-btn="16" aria-label="Forward">
+            <span class="pad-nav-lbl">FWD</span>
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
           </button>
           <button type="button" class="hw-btn sm gyro-btn" id="padGyroBtn" aria-pressed="false">
             <span class="led-sm hidden" id="padGyroLed"></span>
             <span id="padGyroLabel">GYRO AIR</span>
           </button>
+          <button type="button" class="hw-btn sm clutch-btn hidden" id="padClutchBtn" title="Hold to pause gyro and recenter wrist" aria-label="Hold to clutch gyro" aria-pressed="false">HOLD</button>
           <button type="button" class="hw-btn sm icon-only hidden" id="padGyroCalBtn" title="Recenter Gyro" aria-label="Recenter gyro">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/></svg>
           </button>
@@ -552,6 +553,65 @@
         </div>
 
         <div class="hw-card">
+          <div class="hw-card-head">
+            <span>GYRO</span>
+            <span class="micro-badge cyan" id="gyroCardBadge">READY</span>
+          </div>
+          <div class="setting-row stack">
+            <span>GYRO SPACE</span>
+            <div class="chip-strip" id="gyroSpaceTabs">
+              <button type="button" class="chip active" data-gspace="player">PLAYER</button>
+              <button type="button" class="chip" data-gspace="local">LOCAL</button>
+              <button type="button" class="chip" data-gspace="world">WORLD</button>
+            </div>
+          </div>
+          <div class="setting-row stack">
+            <span>FILTER MODE</span>
+            <div class="chip-strip" id="gyroFilterTabs">
+              <button type="button" class="chip active" data-gfilter="iso">ISO</button>
+              <button type="button" class="chip" data-gfilter="tiered">TIERED</button>
+            </div>
+          </div>
+          <div class="setting-row stack">
+            <span>GAMEPAD MODE</span>
+            <div class="chip-strip" id="gpGyroModeTabs">
+              <button type="button" class="chip active" data-gpmode="off">OFF</button>
+              <button type="button" class="chip" data-gpmode="mouse">MOUSE</button>
+              <button type="button" class="chip" data-gpmode="rstick">STICK</button>
+              <button type="button" class="chip" data-gpmode="tilt">TILT</button>
+            </div>
+          </div>
+          <div class="setting-row stack">
+            <span>TILT PRESET</span>
+            <div class="chip-strip" id="tiltPresetTabs">
+              <button type="button" class="chip" data-tpreset="f1">F1 &plusmn;30&deg;</button>
+              <button type="button" class="chip active" data-tpreset="gt">GT &plusmn;38&deg;</button>
+              <button type="button" class="chip" data-tpreset="drift">DRIFT &plusmn;50&deg;</button>
+            </div>
+          </div>
+          <label class="slider-row">
+            <span>V-SCALE</span>
+            <input type="range" id="gyroVScaleSlider" min="0.50" max="1.30" step="0.01" value="0.89" />
+            <span class="slider-val" id="gyroVScaleVal">0.89</span>
+          </label>
+          <label class="slider-row">
+            <span>ACCEL</span>
+            <input type="range" id="gyroAccelSlider" min="1.0" max="3.0" step="0.1" value="1.0" />
+            <span class="slider-val" id="gyroAccelVal">OFF</span>
+          </label>
+          <div class="setting-row stack">
+            <span>GRAVITY SIGN</span>
+            <div class="chip-strip" id="gyroGravTabs">
+              <button type="button" class="chip active" data-ggrav="auto">AUTO</button>
+              <button type="button" class="chip" data-ggrav="std">STD</button>
+              <button type="button" class="chip" data-ggrav="inv">INV</button>
+            </div>
+          </div>
+          <button type="button" class="hw-btn sm" id="gyroCalibrateBtn">CALIBRATE GYRO</button>
+          <div class="status-line" id="gyroCalStatus" aria-live="polite">Hold steady to zero drift.</div>
+        </div>
+
+        <div class="hw-card">
           <div class="hw-card-head"><span>HOST TELEMETRY</span></div>
           <dl class="kv" id="hostInfo">
             <div><dt>Host</dt><dd id="infoHost">-</dd></div>
@@ -626,6 +686,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=1.0.5"></script>
+  <script src="/app.js?v=1.0.6"></script>
 </body>
 </html>

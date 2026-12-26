@@ -5,6 +5,7 @@
 //! and system tray host.
 
 pub mod crypto;
+pub mod dsu;
 pub mod input;
 pub mod protocol;
 pub mod qr;

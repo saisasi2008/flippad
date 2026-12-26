@@ -165,6 +165,18 @@ sealed interface WireMessage {
         override val type: String = TYPE_PAIR_REJECTED
     }
 
+    data class Motion(
+        val ts: Long,
+        val ax: Float,
+        val ay: Float,
+        val az: Float,
+        val gx: Float,
+        val gy: Float,
+        val gz: Float,
+    ) : WireMessage {
+        override val type: String = TYPE_MOTION
+    }
+
     companion object {
         const val PROTOCOL_VERSION = 1
 
@@ -189,6 +201,7 @@ sealed interface WireMessage {
         const val TYPE_ERROR = "error"
         const val TYPE_PAIR_PENDING = "pair_pending"
         const val TYPE_PAIR_REJECTED = "pair_rejected"
+        const val TYPE_MOTION = "motion"
         const val TYPE_ENC = "enc"
     }
 }
@@ -310,6 +323,15 @@ object WireCodec {
             }
             is WireMessage.PairRejected -> {
                 obj.put("reason", msg.reason)
+            }
+            is WireMessage.Motion -> {
+                obj.put("ts", msg.ts.coerceAtLeast(0L))
+                obj.put("ax", round3(sanitizeFloat(msg.ax, -32f, 32f)))
+                obj.put("ay", round3(sanitizeFloat(msg.ay, -32f, 32f)))
+                obj.put("az", round3(sanitizeFloat(msg.az, -32f, 32f)))
+                obj.put("gx", round3(sanitizeFloat(msg.gx, -4000f, 4000f)))
+                obj.put("gy", round3(sanitizeFloat(msg.gy, -4000f, 4000f)))
+                obj.put("gz", round3(sanitizeFloat(msg.gz, -4000f, 4000f)))
             }
         }
         return obj
@@ -452,6 +474,15 @@ object WireCodec {
             WireMessage.TYPE_PAIR_REJECTED -> WireMessage.PairRejected(
                 reason = obj.optString("reason", "denied"),
             )
+            WireMessage.TYPE_MOTION -> WireMessage.Motion(
+                ts = obj.optLong("ts", 0L).coerceAtLeast(0L),
+                ax = sanitizeFloat(obj.optDouble("ax", 0.0).toFloat(), -32f, 32f),
+                ay = sanitizeFloat(obj.optDouble("ay", 0.0).toFloat(), -32f, 32f),
+                az = sanitizeFloat(obj.optDouble("az", 0.0).toFloat(), -32f, 32f),
+                gx = sanitizeFloat(obj.optDouble("gx", 0.0).toFloat(), -4000f, 4000f),
+                gy = sanitizeFloat(obj.optDouble("gy", 0.0).toFloat(), -4000f, 4000f),
+                gz = sanitizeFloat(obj.optDouble("gz", 0.0).toFloat(), -4000f, 4000f),
+            )
             else -> null
         }
     }
@@ -584,6 +615,8 @@ object WireCodec {
 
     private fun sanitizeFloat(v: Float, min: Float = -1f, max: Float = 1f): Float =
         if (v.isFinite()) v.coerceIn(min, max) else 0f
+
+    private fun round3(v: Float): Double = kotlin.math.round(v.toDouble() * 1000.0) / 1000.0
 
     private fun JSONObject.optNullableString(key: String): String? {
         if (!has(key) || isNull(key)) return null

@@ -375,15 +375,21 @@ class BluetoothHidManager(
 
     override fun sendMouse(state: MouseState) {
         if (connectedDevice == null) return
-        synchronized(mouseLock) {
+        val buttonEdge = synchronized(mouseLock) {
+            val edge = hasPendingMouse && state.buttons != pendingButtons
             pendingDx += state.dx
             pendingDy += state.dy
             pendingWheel += state.wheel
             pendingPan += state.pan
             pendingButtons = state.buttons
             hasPendingMouse = true
+            edge
         }
-        if (mouseFlushScheduled.compareAndSet(false, true)) {
+        if (buttonEdge) {
+            senderHandler.removeCallbacks(mouseFlushRunnable)
+            mouseFlushScheduled.set(true)
+            senderHandler.post(mouseFlushRunnable)
+        } else if (mouseFlushScheduled.compareAndSet(false, true)) {
             senderHandler.post(mouseFlushRunnable)
         }
     }
@@ -391,13 +397,15 @@ class BluetoothHidManager(
     override fun sendKeyboard(payload: KeyEventPayload) {
         if (connectedDevice == null) return
         val report = FlipPadHidDescriptor.buildKeyboardReport(payload.modifiers, payload.usages)
-        postImmediateReport(FlipPadHidDescriptor.REPORT_ID_KEYBOARD, report)
+        val retries = if (payload.modifiers == 0 && payload.usages.isEmpty()) RELEASE_RETRY_COUNT else 0
+        postImmediateReport(FlipPadHidDescriptor.REPORT_ID_KEYBOARD, report, remainingRetries = retries)
     }
 
     override fun sendConsumer(control: ConsumerControl?) {
         if (connectedDevice == null) return
         val report = FlipPadHidDescriptor.buildConsumerReport(control)
-        postImmediateReport(FlipPadHidDescriptor.REPORT_ID_CONSUMER, report)
+        val retries = if (control == null) RELEASE_RETRY_COUNT else 0
+        postImmediateReport(FlipPadHidDescriptor.REPORT_ID_CONSUMER, report, remainingRetries = retries)
     }
 
     override fun sendGamepad(state: GamepadState) {
@@ -470,6 +478,8 @@ class BluetoothHidManager(
     }
 
     private fun clearPendingQueues() {
+        senderHandler.removeCallbacks(mouseFlushRunnable)
+        mouseFlushScheduled.set(false)
         synchronized(mouseLock) {
             pendingDx = 0
             pendingDy = 0
@@ -488,22 +498,26 @@ class BluetoothHidManager(
             FlipPadHidDescriptor.REPORT_ID_KEYBOARD,
             FlipPadHidDescriptor.buildKeyboardReport(0, emptyList()),
             device,
+            remainingRetries = RELEASE_RETRY_COUNT,
         )
         postImmediateReport(
             FlipPadHidDescriptor.REPORT_ID_MOUSE,
             FlipPadHidDescriptor.buildMouseReport(MouseState.IDLE),
             device,
+            remainingRetries = RELEASE_RETRY_COUNT,
         )
         postImmediateReport(
             FlipPadHidDescriptor.REPORT_ID_CONSUMER,
             FlipPadHidDescriptor.buildConsumerReport(null),
             device,
+            remainingRetries = RELEASE_RETRY_COUNT,
         )
         if (FlipPadHidDescriptor.supportsReportId(_descriptorProfile.value, FlipPadHidDescriptor.REPORT_ID_GAMEPAD)) {
             postImmediateReport(
                 FlipPadHidDescriptor.REPORT_ID_GAMEPAD,
                 FlipPadHidDescriptor.buildGamepadReport(GamepadState.NEUTRAL),
                 device,
+                remainingRetries = RELEASE_RETRY_COUNT,
             )
         }
     }
@@ -561,42 +575,68 @@ class BluetoothHidManager(
         senderThread.quitSafely()
     }
 
-    private val mouseFlushRunnable = Runnable {
-        mouseFlushScheduled.set(false)
-        val snapshot = synchronized(mouseLock) {
-            if (!hasPendingMouse) return@Runnable
-            hasPendingMouse = false
-            val state = MouseState(
-                dx = pendingDx,
-                dy = pendingDy,
-                wheel = pendingWheel,
-                pan = pendingPan,
-                buttons = pendingButtons,
-            )
-            pendingDx = 0
-            pendingDy = 0
-            pendingWheel = 0
-            pendingPan = 0
-            state
-        }
-        val chunks = PointerMath.chunkMouseState(snapshot)
-        val isBootMode = activeProtocol.get() == BluetoothHidDevice.PROTOCOL_BOOT_MODE.toInt()
-        for (chunk in chunks) {
+    private val mouseFlushRunnable: Runnable = object : Runnable {
+        override fun run() {
+            val chunk: MouseState
+            val hasMore: Boolean
+            synchronized(mouseLock) {
+                if (!hasPendingMouse) {
+                    mouseFlushScheduled.set(false)
+                    return
+                }
+                val dx = pendingDx.coerceIn(PointerMath.MIN_AXIS_DELTA, PointerMath.MAX_AXIS_DELTA)
+                val dy = pendingDy.coerceIn(PointerMath.MIN_AXIS_DELTA, PointerMath.MAX_AXIS_DELTA)
+                val wheel = pendingWheel.coerceIn(PointerMath.MIN_AXIS_DELTA, PointerMath.MAX_AXIS_DELTA)
+                val pan = pendingPan.coerceIn(PointerMath.MIN_AXIS_DELTA, PointerMath.MAX_AXIS_DELTA)
+                pendingDx -= dx
+                pendingDy -= dy
+                pendingWheel -= wheel
+                pendingPan -= pan
+                hasMore = pendingDx != 0 || pendingDy != 0 || pendingWheel != 0 || pendingPan != 0
+                hasPendingMouse = hasMore
+                chunk = MouseState(
+                    dx = dx,
+                    dy = dy,
+                    wheel = wheel,
+                    pan = pan,
+                    buttons = pendingButtons,
+                )
+                if (!hasMore) {
+                    mouseFlushScheduled.set(false)
+                }
+            }
+            val isBootMode = activeProtocol.get() == BluetoothHidDevice.PROTOCOL_BOOT_MODE.toInt()
             val report = if (isBootMode) {
                 FlipPadHidDescriptor.buildBootMouseReport(chunk)
             } else {
                 FlipPadHidDescriptor.buildMouseReport(chunk)
             }
-            sendReportDirect(FlipPadHidDescriptor.REPORT_ID_MOUSE, report)
+            val isNeutralRelease = chunk.dx == 0 && chunk.dy == 0 &&
+                chunk.wheel == 0 && chunk.pan == 0 && chunk.buttons == 0
+            sendReportDirect(
+                FlipPadHidDescriptor.REPORT_ID_MOUSE,
+                report,
+                remainingRetries = if (isNeutralRelease) RELEASE_RETRY_COUNT else 0,
+            )
+            // Pace any >127 flick remainder cleanly into the next BT Classic poll interval (~8ms)
+            // instead of bursting synchronously and dropping tail chunks.
+            if (hasMore && connectedDevice != null) {
+                mouseFlushScheduled.set(true)
+                senderHandler.postDelayed(this, MOUSE_CHUNK_PACE_MS)
+            } else if (hasMore) {
+                clearPendingQueues()
+            }
         }
     }
 
     private val gamepadFlushRunnable = Runnable {
         gamepadFlushScheduled.set(false)
         val state = pendingGamepad.getAndSet(null) ?: return@Runnable
+        val retries = if (state == GamepadState.NEUTRAL) RELEASE_RETRY_COUNT else 0
         sendReportDirect(
             FlipPadHidDescriptor.REPORT_ID_GAMEPAD,
             FlipPadHidDescriptor.buildGamepadReport(state),
+            remainingRetries = retries,
         )
     }
 
@@ -604,8 +644,11 @@ class BluetoothHidManager(
         reportId: Int,
         data: ByteArray,
         targetDevice: BluetoothDevice? = null,
+        remainingRetries: Int = 0,
     ) {
-        senderHandler.post { sendReportDirect(reportId, data, targetDevice ?: connectedDevice) }
+        senderHandler.post {
+            sendReportDirect(reportId, data, targetDevice ?: connectedDevice, remainingRetries)
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -613,6 +656,7 @@ class BluetoothHidManager(
         reportId: Int,
         data: ByteArray,
         targetDevice: BluetoothDevice? = connectedDevice,
+        remainingRetries: Int = 0,
     ) {
         val device = targetDevice ?: return
         val proxy = hidDevice ?: return
@@ -637,6 +681,11 @@ class BluetoothHidManager(
                     log("sendReport returned FALSE (id=$reportId, fails=$fails) — $hint")
                 }
                 publishDiagnostics(lastError = hint)
+                if (remainingRetries > 0 && connectedDevice === device && !isShutDown.get()) {
+                    senderHandler.postDelayed({
+                        sendReportDirect(reportId, data, device, remainingRetries - 1)
+                    }, RELEASE_RETRY_DELAY_MS)
+                }
             }
         } catch (se: SecurityException) {
             txFailCount.incrementAndGet()
@@ -1053,5 +1102,11 @@ class BluetoothHidManager(
         override fun onInterruptData(device: BluetoothDevice, reportId: Byte, data: ByteArray?) {
             // Keyboard LED state arrives here on some stacks; no action required.
         }
+    }
+
+    companion object {
+        private const val MOUSE_CHUNK_PACE_MS = 8L
+        private const val RELEASE_RETRY_COUNT = 2
+        private const val RELEASE_RETRY_DELAY_MS = 18L
     }
 }

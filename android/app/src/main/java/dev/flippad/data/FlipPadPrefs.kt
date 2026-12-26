@@ -9,6 +9,8 @@ import dev.flippad.domain.DefaultMacroPresets
 import dev.flippad.domain.HidDescriptorProfile
 import dev.flippad.domain.MacroPreset
 import dev.flippad.domain.TargetOs
+import dev.flippad.sensors.GyroFilterMode
+import dev.flippad.sensors.GyroSpace
 import dev.flippad.transport.DiscoveredHost
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -43,6 +45,20 @@ enum class UpdateMode(val label: String) {
     MANUAL("Manual"),
 }
 
+enum class GamepadGyroMode(val label: String) {
+    OFF("Off"),
+    AIR_MOUSE("Air-Mouse"),
+    RIGHT_STICK("Right Stick"),
+    TILT_STEER("Tilt Steer"),
+}
+
+enum class GyroActivationMode(val label: String) {
+    TOGGLE("Toggle"),
+    HOLD_L2("Hold L2"),
+    HOLD_R2("Hold R2"),
+    HOLD_L2_OR_R2("Hold L2/R2"),
+}
+
 data class FlipPadSettings(
     val targetOs: TargetOs = TargetOs.WINDOWS,
     val descriptorProfile: HidDescriptorProfile = HidDescriptorProfile.COMBO_ALL,
@@ -53,9 +69,23 @@ data class FlipPadSettings(
     val gyroAccel: Float = 1.0f,
     val gyroInvertX: Boolean = false,
     val gyroInvertY: Boolean = false,
+    val gyroBiasX: Float = 0f,
+    val gyroBiasY: Float = 0f,
+    val gyroBiasZ: Float = 0f,
+    val gyroSpace: GyroSpace = GyroSpace.PLAYER,
+    val gyroFilterMode: GyroFilterMode = GyroFilterMode.ISOTROPIC_ADAPTIVE,
+    val gyroVerticalScale: Float = 0.89f,
+    val gyroSmoothThresholdDps: Float = 4.0f,
+    val gyroLeadCompMs: Float = 0f,
+    val gyroTriggerDampening: Float = 0.35f,
+    val gyroClickFreeze: Boolean = true,
+    val gamepadGyroMode: GamepadGyroMode = GamepadGyroMode.AIR_MOUSE,
+    val gyroActivationMode: GyroActivationMode = GyroActivationMode.TOGGLE,
+    val gyroAutoSleepFlat: Boolean = false,
+    val dsuStreamEnabled: Boolean = false,
     val tiltMaxAngleDeg: Float = 38f,
     val tiltDeadzoneDeg: Float = 1.5f,
-    val tiltAntiDeadzone: Float = 0.22f,
+    val tiltAntiDeadzone: Float = 0.26f,
     val tiltExponent: Float = 1.15f,
     val switchSwapFaceButtons: Boolean = false,
     val chordIntervalMs: Long = ChordScheduler.DEFAULT_INTERVAL_MS,
@@ -444,9 +474,16 @@ class FlipPadPrefs(context: Context) {
         gyroSensitivity = s.gyroSensitivity.takeIf { it.isFinite() }?.coerceIn(0.2f, 5.0f) ?: 1.2f,
         gyroDeadzone = s.gyroDeadzone.takeIf { it.isFinite() }?.coerceIn(0.0f, 10.0f) ?: 1.5f,
         gyroAccel = s.gyroAccel.takeIf { it.isFinite() }?.coerceIn(1.0f, 3.0f) ?: 1.0f,
+        gyroBiasX = s.gyroBiasX.takeIf { it.isFinite() }?.coerceIn(-30f, 30f) ?: 0f,
+        gyroBiasY = s.gyroBiasY.takeIf { it.isFinite() }?.coerceIn(-30f, 30f) ?: 0f,
+        gyroBiasZ = s.gyroBiasZ.takeIf { it.isFinite() }?.coerceIn(-30f, 30f) ?: 0f,
+        gyroVerticalScale = s.gyroVerticalScale.takeIf { it.isFinite() }?.coerceIn(0.4f, 1.6f) ?: 0.89f,
+        gyroSmoothThresholdDps = s.gyroSmoothThresholdDps.takeIf { it.isFinite() }?.coerceIn(0f, 40f) ?: 4.0f,
+        gyroLeadCompMs = s.gyroLeadCompMs.takeIf { it.isFinite() }?.coerceIn(0f, 20f) ?: 0f,
+        gyroTriggerDampening = s.gyroTriggerDampening.takeIf { it.isFinite() }?.coerceIn(0f, 0.9f) ?: 0.35f,
         tiltMaxAngleDeg = s.tiltMaxAngleDeg.takeIf { it.isFinite() }?.coerceIn(15.0f, 90.0f) ?: 38f,
         tiltDeadzoneDeg = s.tiltDeadzoneDeg.takeIf { it.isFinite() }?.coerceIn(0.0f, 15.0f) ?: 1.5f,
-        tiltAntiDeadzone = s.tiltAntiDeadzone.takeIf { it.isFinite() }?.coerceIn(0.0f, 0.45f) ?: 0.22f,
+        tiltAntiDeadzone = s.tiltAntiDeadzone.takeIf { it.isFinite() }?.coerceIn(0.0f, 0.45f) ?: 0.26f,
         tiltExponent = s.tiltExponent.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.15f,
         chordIntervalMs = ChordScheduler.clampInterval(s.chordIntervalMs),
         wifiPort = s.wifiPort.coerceIn(1, 65535),
@@ -466,6 +503,20 @@ class FlipPadPrefs(context: Context) {
         obj.put("gyroAccel", s.gyroAccel.toDouble())
         obj.put("gyroInvertX", s.gyroInvertX)
         obj.put("gyroInvertY", s.gyroInvertY)
+        obj.put("gyroBiasX", s.gyroBiasX.toDouble())
+        obj.put("gyroBiasY", s.gyroBiasY.toDouble())
+        obj.put("gyroBiasZ", s.gyroBiasZ.toDouble())
+        obj.put("gyroSpace", s.gyroSpace.name)
+        obj.put("gyroFilterMode", s.gyroFilterMode.name)
+        obj.put("gyroVerticalScale", s.gyroVerticalScale.toDouble())
+        obj.put("gyroSmoothThresholdDps", s.gyroSmoothThresholdDps.toDouble())
+        obj.put("gyroLeadCompMs", s.gyroLeadCompMs.toDouble())
+        obj.put("gyroTriggerDampening", s.gyroTriggerDampening.toDouble())
+        obj.put("gyroClickFreeze", s.gyroClickFreeze)
+        obj.put("gamepadGyroMode", s.gamepadGyroMode.name)
+        obj.put("gyroActivationMode", s.gyroActivationMode.name)
+        obj.put("gyroAutoSleepFlat", s.gyroAutoSleepFlat)
+        obj.put("dsuStreamEnabled", s.dsuStreamEnabled)
         obj.put("tiltMaxAngleDeg", s.tiltMaxAngleDeg.toDouble())
         obj.put("tiltDeadzoneDeg", s.tiltDeadzoneDeg.toDouble())
         obj.put("tiltAntiDeadzone", s.tiltAntiDeadzone.toDouble())
@@ -517,6 +568,20 @@ class FlipPadPrefs(context: Context) {
                 gyroAccel = obj.optDouble("gyroAccel", defaults.gyroAccel.toDouble()).toFloat(),
                 gyroInvertX = obj.optBoolean("gyroInvertX", defaults.gyroInvertX),
                 gyroInvertY = obj.optBoolean("gyroInvertY", defaults.gyroInvertY),
+                gyroBiasX = obj.optDouble("gyroBiasX", defaults.gyroBiasX.toDouble()).toFloat(),
+                gyroBiasY = obj.optDouble("gyroBiasY", defaults.gyroBiasY.toDouble()).toFloat(),
+                gyroBiasZ = obj.optDouble("gyroBiasZ", defaults.gyroBiasZ.toDouble()).toFloat(),
+                gyroSpace = enumOrDefault(obj.optString("gyroSpace"), defaults.gyroSpace),
+                gyroFilterMode = enumOrDefault(obj.optString("gyroFilterMode"), defaults.gyroFilterMode),
+                gyroVerticalScale = obj.optDouble("gyroVerticalScale", defaults.gyroVerticalScale.toDouble()).toFloat(),
+                gyroSmoothThresholdDps = obj.optDouble("gyroSmoothThresholdDps", defaults.gyroSmoothThresholdDps.toDouble()).toFloat(),
+                gyroLeadCompMs = obj.optDouble("gyroLeadCompMs", defaults.gyroLeadCompMs.toDouble()).toFloat(),
+                gyroTriggerDampening = obj.optDouble("gyroTriggerDampening", defaults.gyroTriggerDampening.toDouble()).toFloat(),
+                gyroClickFreeze = obj.optBoolean("gyroClickFreeze", defaults.gyroClickFreeze),
+                gamepadGyroMode = enumOrDefault(obj.optString("gamepadGyroMode"), defaults.gamepadGyroMode),
+                gyroActivationMode = enumOrDefault(obj.optString("gyroActivationMode"), defaults.gyroActivationMode),
+                gyroAutoSleepFlat = obj.optBoolean("gyroAutoSleepFlat", defaults.gyroAutoSleepFlat),
+                dsuStreamEnabled = obj.optBoolean("dsuStreamEnabled", defaults.dsuStreamEnabled),
                 tiltMaxAngleDeg = obj.optDouble("tiltMaxAngleDeg", defaults.tiltMaxAngleDeg.toDouble()).toFloat(),
                 tiltDeadzoneDeg = obj.optDouble("tiltDeadzoneDeg", defaults.tiltDeadzoneDeg.toDouble()).toFloat(),
                 tiltAntiDeadzone = obj.optDouble("tiltAntiDeadzone", defaults.tiltAntiDeadzone.toDouble()).toFloat(),
