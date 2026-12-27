@@ -3,720 +3,831 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no" />
-  <meta name="theme-color" content="#09090C" />
+  <meta name="theme-color" content="#CACCC7" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="FlipPad" />
-  <link rel="manifest" href="/manifest.json?v=1.0.7" />
-  <link rel="icon" href="/favicon.ico?v=1.0.7" sizes="any" />
-  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.7" />
-  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.7" />
-  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.7" />
+  <link rel="manifest" href="/manifest.json?v=1.0.8" />
+  <link rel="icon" href="/favicon.ico?v=1.0.8" sizes="any" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.8" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.8" />
+  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.8" />
   <title>FlipPad</title>
-  <link rel="stylesheet" href="/style.css?v=1.0.7" />
+  <link rel="stylesheet" href="/style.css?v=1.0.8" />
 </head>
 <body>
   <div class="app" id="appRoot">
-    <!-- TopHardwareBar (matches Android HardwarePrimitives.kt) -->
-    <header class="topbar">
-      <div class="tb-left">
-        <button type="button" class="brand-badge" id="brandBadge" title="FlipPad">FLIP-PAD</button>
-        <button type="button" class="transport-pill" id="transportPill" title="Open LINK tab">
-          <span class="led" id="connDot" aria-hidden="true"></span>
-          <span id="hostBadge">WEB</span>
-          <span class="rtt-val" id="rttBadge">--ms</span>
-        </button>
-      </div>
-      <div class="tb-right">
-        <button type="button" class="tb-icon-btn hidden" id="pwaInstallBtn" title="Install FlipPad app" aria-label="Install app">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
-          </svg>
-        </button>
-        <button type="button" class="tb-icon-btn" id="oledBtn" title="OLED Dim overlay" aria-label="Toggle OLED dim" aria-pressed="false">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="4"/>
-            <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/>
-          </svg>
-        </button>
-        <div class="batt-pill" id="battPill" title="Device battery">
-          <span class="batt-ico" id="battIco" aria-hidden="true"></span>
-          <span id="battText">--%</span>
+    <div class="chassis-shell">
+      <!-- Recessed OLED Top Status Strip -->
+      <header class="topbar">
+        <div class="tb-left">
+          <canvas class="top-vu" id="topVu" width="16" height="24" aria-hidden="true"></canvas>
+          <button type="button" class="brand-badge" id="brandBadge" title="FlipPad">flippad</button>
+          <span class="oled-mode-title" id="oledModeTitle">air mouse</span>
         </div>
-      </div>
-    </header>
-
-    <!-- Banners -->
-    <div class="auth-banner hidden" id="authBanner">
-      <span>PAIR CODE</span>
-      <input type="text" id="quickPinInput" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="4-digit" aria-label="4-digit pairing code" />
-      <button type="button" class="hw-btn primary sm" id="quickPinBtn">PAIR</button>
-    </div>
-
-    <div class="pending-banner hidden" id="pendingBanner" role="status" aria-live="polite">
-      <div class="pending-row">
-        <span class="pending-title">APPROVE ON PC</span>
-        <span class="pending-code" id="pendingCode">----</span>
-      </div>
-      <div class="pending-sub" id="pendingMsg">Match this code on your PC and click Allow.</div>
-    </div>
-
-    <div class="alert-banner hidden" id="alertBanner" role="alert">
-      <span id="alertText"></span>
-      <button type="button" class="banner-close" id="alertClose" aria-label="Dismiss">&times;</button>
-    </div>
-
-    <div class="https-banner hidden" id="httpsBanner" role="status">
-      <div class="https-copy">
-        <strong id="httpsTitle">HTTPS needed for Gyro &amp; Wake Lock</strong>
-        <span id="httpsHint">Plain HTTP blocks motion sensors on most phones.</span>
-      </div>
-      <div class="https-actions">
-        <button type="button" class="hw-btn xs primary hidden" id="httpsSwitchBtn">SWITCH TO HTTPS</button>
-        <a class="hw-btn xs hidden" id="httpsCertLink" href="/cert">CA SETUP</a>
-        <button type="button" class="banner-close" id="httpsCloseBtn" aria-label="Dismiss">&times;</button>
-      </div>
-    </div>
-
-    <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-
-    <!-- Main Screen Stack -->
-    <main class="panels">
-      <!-- 1. PAD TAB (TouchpadScreen.kt) -->
-      <section class="panel active" id="panel-pad" aria-label="Touchpad">
-        <div class="pad-row">
-          <div class="touchpad" id="touchpad">
-            <span class="cb tl" aria-hidden="true"></span>
-            <span class="cb tr" aria-hidden="true"></span>
-            <span class="cb bl" aria-hidden="true"></span>
-            <span class="cb br" aria-hidden="true"></span>
-
-            <div class="pad-hud">
-              <span class="micro-badge" id="gestureBadge">READY</span>
-              <span class="micro-badge cyan hidden" id="pointerBadge">0F</span>
-            </div>
-
-            <div class="pad-center-hint" id="padHint">
-              <div class="pad-hint-title">MULTI-TOUCH PAD</div>
-              <div class="pad-hint-sub">1F move/tap &bull; 2F scroll/RMB/pinch &bull; 3F Win swipe</div>
-              <div class="pad-hint-sub">Double-tap + hold = drag lock</div>
-            </div>
-
-            <div class="reticle-layer" id="reticleLayer" aria-hidden="true"></div>
-          </div>
-
-          <div class="scroll-strip" id="scrollStrip" title="Edge Scroll Strip" aria-label="Vertical scroll strip">
-            <span class="strip-arrow" aria-hidden="true">&#9650;</span>
-            <div class="strip-ribs" aria-hidden="true"></div>
-            <div class="strip-thumb hidden" id="scrollThumb" aria-hidden="true"></div>
-            <span class="strip-arrow" aria-hidden="true">&#9660;</span>
-          </div>
-        </div>
-
-        <div class="mouse-btns">
-          <button type="button" class="hold-btn" data-btn="1" id="lmbBtn">L</button>
-          <button type="button" class="hold-btn mid amber" data-btn="4" id="mmbBtn">M</button>
-          <button type="button" class="hold-btn" data-btn="2" id="rmbBtn">R</button>
-        </div>
-
-        <div class="pad-util-row" id="padUtilRow">
-          <button type="button" class="hw-btn sm pad-nav-btn" data-quick-btn="8" aria-label="Back">
-            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5m6-6-6 6 6 6"/></svg>
-            <span class="pad-nav-lbl">BACK</span>
+        <div class="tb-right">
+          <button type="button" class="transport-pill" id="transportPill" title="Open LINK tab">
+            <span class="led" id="connDot" aria-hidden="true"></span>
+            <span id="hostBadge">WEB</span>
+            <span class="rtt-val" id="rttBadge">--ms</span>
           </button>
-          <button type="button" class="hw-btn sm pad-nav-btn" data-quick-btn="16" aria-label="Forward">
-            <span class="pad-nav-lbl">FWD</span>
-            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+          <button type="button" class="tb-icon-btn hidden" id="pwaInstallBtn" title="Install FlipPad app" aria-label="Install app">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+            </svg>
           </button>
-          <button type="button" class="hw-btn sm gyro-btn" id="padGyroBtn" aria-pressed="false">
-            <span class="led-sm hidden" id="padGyroLed"></span>
-            <span id="padGyroLabel">GYRO AIR</span>
+          <button type="button" class="tb-icon-btn" id="oledBtn" title="OLED Dim overlay" aria-label="Toggle OLED dim" aria-pressed="false">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
           </button>
-          <button type="button" class="hw-btn sm clutch-btn hidden" id="padClutchBtn" title="Hold to pause gyro and recenter wrist" aria-label="Hold to clutch gyro" aria-pressed="false">HOLD</button>
-          <button type="button" class="hw-btn sm icon-only hidden" id="padGyroCalBtn" title="Recenter Gyro" aria-label="Recenter gyro">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/></svg>
+          <button type="button" class="tb-icon-btn" id="settingsBtn" title="Settings" aria-label="Open settings" aria-pressed="false">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33 1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82 1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
           </button>
-          <button type="button" class="hw-btn sm icon-only" id="padSensToggle" title="Sensitivity" aria-label="Adjust sensitivity" aria-expanded="false">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="#121217"/><circle cx="15" cy="12" r="2" fill="#121217"/><circle cx="10" cy="17" r="2" fill="#121217"/></svg>
-          </button>
-        </div>
-
-        <div class="sens-drawer hidden" id="padSensDrawer">
-          <label class="slider-row">
-            <span>POINTER</span>
-            <input type="range" id="sensSlider" min="0.5" max="3.5" step="0.1" value="1.6" />
-            <span class="slider-val" id="sensVal">1.6&times;</span>
-          </label>
-          <label class="slider-row">
-            <span>SCROLL</span>
-            <input type="range" id="scrollSensSlider" min="0.4" max="2.5" step="0.1" value="1.0" />
-            <span class="slider-val" id="scrollSensVal">1.0&times;</span>
-          </label>
-        </div>
-      </section>
-
-      <!-- 2. GAME TAB (GamepadScreen.kt) -->
-      <section class="panel" id="panel-game" aria-label="Gamepad">
-        <div class="game-toolbar">
-          <div class="chip-strip" role="group" aria-label="Gamepad presets">
-            <button type="button" class="chip active" data-preset="steam">STEAM</button>
-            <button type="button" class="chip" data-preset="standard">STD</button>
-            <button type="button" class="chip" data-preset="racing">RACE</button>
-            <button type="button" class="chip" data-preset="fps">FPS</button>
-            <button type="button" class="chip" data-preset="minimal">MIN</button>
-            <button type="button" class="chip" data-preset="custom" id="presetCustomChip">CUST</button>
-          </div>
-          <div class="game-actions">
-            <button type="button" class="hw-btn xs" id="glyphBtn" title="Switch button glyphs">XBOX</button>
-            <button type="button" class="hw-btn xs" id="gameGyroBtn" title="Tilt steering" aria-pressed="false">TILT</button>
-            <button type="button" class="hw-btn xs" id="gameFullBtn" title="Fullscreen / Landscape">FULL</button>
-            <button type="button" class="hw-btn xs" id="steamEditBtn" aria-pressed="false">EDIT</button>
+          <div class="batt-pill" id="battPill" title="Device battery">
+            <span class="batt-ico" id="battIco" aria-hidden="true"></span>
+            <span id="battText">--%</span>
           </div>
         </div>
+      </header>
 
-        <div class="steam-canvas" id="gameCanvas">
-          <div class="edit-grid-overlay hidden" id="editGridOverlay" aria-hidden="true"></div>
-          <div class="steam-brand-mark" aria-hidden="true">STEAM PAD</div>
+      <!-- Ceramic Alert Banners -->
+      <div class="auth-banner hidden" id="authBanner">
+        <span>PAIR CODE</span>
+        <input type="text" id="quickPinInput" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="4-digit" aria-label="4-digit pairing code" />
+        <button type="button" class="hw-btn primary sm" id="quickPinBtn">PAIR</button>
+      </div>
 
-          <div class="ctrl-slot" data-ctrl="l2" data-name="L2">
-            <button type="button" class="trigger-btn" data-gbtn="64" data-trigger="lt">
-              <span class="trig-bar" aria-hidden="true"></span>
-              <span class="ctrl-txt">L2</span>
-              <span class="remap-tag hidden"></span>
-            </button>
-          </div>
-          <div class="ctrl-slot" data-ctrl="l1" data-name="L1">
-            <button type="button" class="gbtn shoulder" data-gbtn="16"><span class="ctrl-txt">L1</span><span class="remap-tag hidden"></span></button>
-          </div>
-          <div class="ctrl-slot" data-ctrl="r1" data-name="R1">
-            <button type="button" class="gbtn shoulder" data-gbtn="32"><span class="ctrl-txt">R1</span><span class="remap-tag hidden"></span></button>
-          </div>
-          <div class="ctrl-slot" data-ctrl="r2" data-name="R2">
-            <button type="button" class="trigger-btn" data-gbtn="128" data-trigger="rt">
-              <span class="trig-bar" aria-hidden="true"></span>
-              <span class="ctrl-txt">R2</span>
-              <span class="remap-tag hidden"></span>
-            </button>
-          </div>
-          <div class="ctrl-slot" data-ctrl="back" data-name="VIEW">
-            <button type="button" class="gbtn meta-btn" data-gbtn="256"><span class="ctrl-txt">VIEW</span></button>
-          </div>
-          <div class="ctrl-slot" data-ctrl="home" data-name="STEAM">
-            <button type="button" class="steam-emblem" data-gbtn="4096" title="Home / Steam" aria-label="Home">
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                <circle cx="12" cy="12" r="9"/>
-                <circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/>
-              </svg>
-            </button>
-          </div>
-          <div class="ctrl-slot" data-ctrl="start" data-name="MENU">
-            <button type="button" class="gbtn meta-btn" data-gbtn="512"><span class="ctrl-txt">MENU</span></button>
-          </div>
-          <div class="ctrl-slot" data-ctrl="quick" data-name="QUICK">
-            <button type="button" class="gbtn quick-btn" id="quickMenuBtn" aria-label="Quick menu">&bull;&bull;&bull;</button>
-          </div>
+      <div class="pending-banner hidden" id="pendingBanner" role="status" aria-live="polite">
+        <div class="pending-row">
+          <span class="pending-title">APPROVE ON PC</span>
+          <span class="pending-code" id="pendingCode">----</span>
+        </div>
+        <div class="pending-sub" id="pendingMsg">Match this code on your PC and click Allow.</div>
+      </div>
 
-          <div class="ctrl-slot" data-ctrl="dpad" data-name="D-PAD">
-            <div class="dpad">
-              <div></div>
-              <button type="button" class="gbtn dbtn" data-dpad="0,-1" aria-label="D-pad Up">&#9650;</button>
-              <div></div>
-              <button type="button" class="gbtn dbtn" data-dpad="-1,0" aria-label="D-pad Left">&#9664;</button>
-              <button type="button" class="gbtn dbtn dcenter" data-gbtn="1024">LS</button>
-              <button type="button" class="gbtn dbtn" data-dpad="1,0" aria-label="D-pad Right">&#9654;</button>
-              <div></div>
-              <button type="button" class="gbtn dbtn" data-dpad="0,1" aria-label="D-pad Down">&#9660;</button>
-              <div></div>
+      <div class="alert-banner hidden" id="alertBanner" role="alert">
+        <span id="alertText"></span>
+        <button type="button" class="banner-close" id="alertClose" aria-label="Dismiss">&times;</button>
+      </div>
+
+      <div class="https-banner hidden" id="httpsBanner" role="status">
+        <div class="https-copy">
+          <strong id="httpsTitle">HTTPS needed for Gyro &amp; Wake Lock</strong>
+          <span id="httpsHint">Plain HTTP blocks motion sensors on most phones.</span>
+        </div>
+        <div class="https-actions">
+          <button type="button" class="hw-btn xs primary hidden" id="httpsSwitchBtn">SWITCH TO HTTPS</button>
+          <a class="hw-btn xs hidden" id="httpsCertLink" href="/cert">CA SETUP</a>
+          <button type="button" class="banner-close" id="httpsCloseBtn" aria-label="Dismiss">&times;</button>
+        </div>
+      </div>
+
+      <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+      <!-- Main Screen Stack -->
+      <main class="panels">
+        <!-- 1. PAD TAB -->
+        <section class="panel active" id="panel-pad" aria-label="Touchpad">
+          <div class="pad-row">
+            <div class="touchpad" id="touchpad">
+              <span class="cb tl" aria-hidden="true"></span>
+              <span class="cb tr" aria-hidden="true"></span>
+              <span class="cb bl" aria-hidden="true"></span>
+              <span class="cb br" aria-hidden="true"></span>
+
+              <canvas class="pad-vu pad-vu-l" id="padVuL" width="18" height="128" aria-hidden="true"></canvas>
+              <canvas class="pad-vu pad-vu-r" id="padVuR" width="18" height="128" aria-hidden="true"></canvas>
+
+              <div class="pad-hud">
+                <span class="micro-badge" id="gestureBadge">READY</span>
+                <span class="micro-badge cyan hidden" id="pointerBadge">0F</span>
+              </div>
+
+              <div class="pad-center-hint" id="padHint">
+                <div class="pad-hint-title">multi-touch pad</div>
+                <div class="pad-hint-sub">1F move/tap &bull; 2F scroll/RMB/pinch</div>
+                <div class="pad-hint-sub">3F Win swipe &bull; double-tap + hold = drag lock</div>
+              </div>
+
+              <div class="reticle-layer" id="reticleLayer" aria-hidden="true"></div>
+            </div>
+
+            <div class="scroll-strip" id="scrollStrip" title="Edge Scroll Strip" aria-label="Vertical scroll strip">
+              <span class="strip-arrow" aria-hidden="true">
+                <svg viewBox="0 0 12 8" width="10" height="7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6l4-4 4 4"/></svg>
+              </span>
+              <div class="strip-ribs" aria-hidden="true"></div>
+              <div class="strip-thumb hidden" id="scrollThumb" aria-hidden="true"></div>
+              <span class="strip-arrow" aria-hidden="true">
+                <svg viewBox="0 0 12 8" width="10" height="7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 2l4 4 4-4"/></svg>
+              </span>
             </div>
           </div>
 
-          <div class="ctrl-slot" data-ctrl="abxy" data-name="ABXY">
-            <div class="abxy" id="abxyGroup">
-              <div></div>
-              <button type="button" class="gbtn face" data-gbtn="8" data-face="Y"></button>
-              <div></div>
-              <button type="button" class="gbtn face" data-gbtn="4" data-face="X"></button>
-              <button type="button" class="gbtn dbtn dcenter" data-gbtn="2048" id="rsClickBtn">RS</button>
-              <button type="button" class="gbtn face" data-gbtn="2" data-face="B"></button>
-              <div></div>
-              <button type="button" class="gbtn face" data-gbtn="1" data-face="A"></button>
-              <div></div>
+          <!-- Ceramic Lower Footswitch Deck -->
+          <div class="pad-switch-deck">
+            <div class="mouse-btns">
+              <div class="fs-mouse-slot">
+                <span class="led-jewel sm" aria-hidden="true"></span>
+                <button type="button" class="hold-btn" data-btn="1" id="lmbBtn" aria-label="Left click">L</button>
+                <span class="silk-mini">left</span>
+              </div>
+              <div class="fs-mouse-slot">
+                <span class="led-jewel sm" aria-hidden="true"></span>
+                <button type="button" class="hold-btn mid amber" data-btn="4" id="mmbBtn" aria-label="Middle click">M</button>
+                <span class="silk-mini">mid</span>
+              </div>
+              <div class="fs-mouse-slot">
+                <span class="led-jewel sm" aria-hidden="true"></span>
+                <button type="button" class="hold-btn" data-btn="2" id="rmbBtn" aria-label="Right click">R</button>
+                <span class="silk-mini">right</span>
+              </div>
+            </div>
+
+            <div class="pad-util-row" id="padUtilRow">
+              <button type="button" class="hw-btn sm pad-nav-btn" data-quick-btn="8" aria-label="Back">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5m6-6-6 6 6 6"/></svg>
+                <span class="pad-nav-lbl">BACK</span>
+              </button>
+              <button type="button" class="hw-btn sm pad-nav-btn" data-quick-btn="16" aria-label="Forward">
+                <span class="pad-nav-lbl">FWD</span>
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+              </button>
+              <button type="button" class="hw-btn sm gyro-btn" id="padGyroBtn" aria-pressed="false">
+                <span class="led-sm hidden" id="padGyroLed"></span>
+                <span id="padGyroLabel">GYRO AIR</span>
+              </button>
+              <button type="button" class="hw-btn sm clutch-btn hidden" id="padClutchBtn" title="Hold to pause gyro and recenter wrist" aria-label="Hold to clutch gyro" aria-pressed="false">HOLD</button>
+              <button type="button" class="hw-btn sm icon-only hidden" id="padGyroCalBtn" title="Recenter Gyro" aria-label="Recenter gyro">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/></svg>
+              </button>
+              <button type="button" class="hw-btn sm icon-only" id="padSensToggle" title="Sensitivity in Settings" aria-label="Open sensitivity settings" aria-expanded="false">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="17" r="2" fill="currentColor"/></svg>
+              </button>
+            </div>
+            <!-- Kept hidden for #28 selector parity; all settings live inside #panel-settings -->
+            <div class="sens-drawer hidden" id="padSensDrawer" aria-hidden="true"></div>
+          </div>
+        </section>
+
+        <!-- 2. GAME TAB -->
+        <section class="panel" id="panel-game" aria-label="Gamepad">
+          <div class="game-toolbar">
+            <div class="chip-strip" role="group" aria-label="Gamepad presets">
+              <button type="button" class="chip active" data-preset="steam">STEAM</button>
+              <button type="button" class="chip" data-preset="standard">STD</button>
+              <button type="button" class="chip" data-preset="racing">RACE</button>
+              <button type="button" class="chip" data-preset="fps">FPS</button>
+              <button type="button" class="chip" data-preset="minimal">MIN</button>
+              <button type="button" class="chip" data-preset="custom" id="presetCustomChip">CUST</button>
+            </div>
+            <div class="game-actions">
+              <button type="button" class="hw-btn xs" id="glyphBtn" title="Switch button glyphs">XBOX</button>
+              <button type="button" class="hw-btn xs" id="gameGyroBtn" title="Tilt steering" aria-pressed="false">TILT</button>
+              <button type="button" class="hw-btn xs" id="gameFullBtn" title="Fullscreen / Landscape">FULL</button>
+              <button type="button" class="hw-btn xs" id="steamEditBtn" aria-pressed="false">EDIT</button>
             </div>
           </div>
 
-          <div class="ctrl-slot" data-ctrl="lstick" data-name="L-STICK">
-            <div class="stick-pad" id="leftStick">
-              <div class="stick-ring"></div>
-              <div class="stick-knob" id="leftKnob">L</div>
+          <div class="steam-canvas" id="gameCanvas">
+            <div class="edit-grid-overlay hidden" id="editGridOverlay" aria-hidden="true"></div>
+            <div class="steam-brand-mark" aria-hidden="true">flippad deck</div>
+
+            <div class="ctrl-slot" data-ctrl="l2" data-name="L2">
+              <button type="button" class="trigger-btn" data-gbtn="64" data-trigger="lt">
+                <span class="trig-bar" aria-hidden="true"></span>
+                <span class="ctrl-txt">L2</span>
+                <span class="remap-tag hidden"></span>
+              </button>
+            </div>
+            <div class="ctrl-slot" data-ctrl="l1" data-name="L1">
+              <button type="button" class="gbtn shoulder" data-gbtn="16"><span class="ctrl-txt">L1</span><span class="remap-tag hidden"></span></button>
+            </div>
+            <div class="ctrl-slot" data-ctrl="r1" data-name="R1">
+              <button type="button" class="gbtn shoulder" data-gbtn="32"><span class="ctrl-txt">R1</span><span class="remap-tag hidden"></span></button>
+            </div>
+            <div class="ctrl-slot" data-ctrl="r2" data-name="R2">
+              <button type="button" class="trigger-btn" data-gbtn="128" data-trigger="rt">
+                <span class="trig-bar" aria-hidden="true"></span>
+                <span class="ctrl-txt">R2</span>
+                <span class="remap-tag hidden"></span>
+              </button>
+            </div>
+            <div class="ctrl-slot" data-ctrl="back" data-name="VIEW">
+              <button type="button" class="gbtn meta-btn" data-gbtn="256"><span class="ctrl-txt">VIEW</span></button>
+            </div>
+            <div class="ctrl-slot" data-ctrl="home" data-name="STEAM">
+              <button type="button" class="steam-emblem" data-gbtn="4096" title="Home / Steam" aria-label="Home">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9"/>
+                  <circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/>
+                </svg>
+              </button>
+            </div>
+            <div class="ctrl-slot" data-ctrl="start" data-name="MENU">
+              <button type="button" class="gbtn meta-btn" data-gbtn="512"><span class="ctrl-txt">MENU</span></button>
+            </div>
+            <div class="ctrl-slot" data-ctrl="quick" data-name="QUICK">
+              <button type="button" class="gbtn quick-btn" id="quickMenuBtn" aria-label="Quick menu">&bull;&bull;&bull;</button>
+            </div>
+
+            <div class="ctrl-slot" data-ctrl="dpad" data-name="D-PAD">
+              <div class="dpad">
+                <div></div>
+                <button type="button" class="gbtn dbtn" data-dpad="0,-1" aria-label="D-pad Up">
+                  <svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8l4-4 4 4"/></svg>
+                </button>
+                <div></div>
+                <button type="button" class="gbtn dbtn" data-dpad="-1,0" aria-label="D-pad Left">
+                  <svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2L4 6l4 4"/></svg>
+                </button>
+                <button type="button" class="gbtn dbtn dcenter" data-gbtn="1024">LS</button>
+                <button type="button" class="gbtn dbtn" data-dpad="1,0" aria-label="D-pad Right">
+                  <svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2l4 4-4 4"/></svg>
+                </button>
+                <div></div>
+                <button type="button" class="gbtn dbtn" data-dpad="0,1" aria-label="D-pad Down">
+                  <svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4l4 4 4-4"/></svg>
+                </button>
+                <div></div>
+              </div>
+            </div>
+
+            <div class="ctrl-slot" data-ctrl="abxy" data-name="ABXY">
+              <div class="abxy" id="abxyGroup">
+                <div></div>
+                <button type="button" class="gbtn face" data-gbtn="8" data-face="Y"></button>
+                <div></div>
+                <button type="button" class="gbtn face" data-gbtn="4" data-face="X"></button>
+                <button type="button" class="gbtn dbtn dcenter" data-gbtn="2048" id="rsClickBtn">RS</button>
+                <button type="button" class="gbtn face" data-gbtn="2" data-face="B"></button>
+                <div></div>
+                <button type="button" class="gbtn face" data-gbtn="1" data-face="A"></button>
+                <div></div>
+              </div>
+            </div>
+
+            <div class="ctrl-slot" data-ctrl="lstick" data-name="L-STICK">
+              <div class="stick-pad" id="leftStick">
+                <div class="stick-ring"></div>
+                <div class="stick-knob" id="leftKnob">L</div>
+              </div>
+            </div>
+            <div class="ctrl-slot" data-ctrl="rstick" data-name="R-STICK">
+              <div class="stick-pad" id="rightStick">
+                <div class="stick-ring"></div>
+                <div class="stick-knob" id="rightKnob">R</div>
+              </div>
+            </div>
+
+            <div class="ctrl-slot" data-ctrl="lpad" data-name="L-PAD">
+              <div class="steam-trackpad" id="leftTrackpad">
+                <div class="tp-grooves"></div>
+                <div class="tp-glow" id="leftTpGlow"></div>
+                <span class="tp-label">L PAD</span>
+                <span class="tp-mode" id="leftTpModeLabel">SCROLL</span>
+              </div>
+            </div>
+            <div class="ctrl-slot" data-ctrl="rpad" data-name="R-PAD">
+              <div class="steam-trackpad" id="rightTrackpad">
+                <div class="tp-grooves"></div>
+                <div class="tp-glow" id="rightTpGlow"></div>
+                <span class="tp-label">R PAD</span>
+                <span class="tp-mode" id="rightTpModeLabel">LOOK</span>
+              </div>
+            </div>
+
+            <div class="ctrl-slot" data-ctrl="l4" data-name="L4">
+              <button type="button" class="paddle-btn" data-paddle="l4">
+                <span class="p-name">L4</span>
+                <span class="p-key" id="keyLabel-l4">SPC</span>
+              </button>
+            </div>
+            <div class="ctrl-slot" data-ctrl="l5" data-name="L5">
+              <button type="button" class="paddle-btn" data-paddle="l5">
+                <span class="p-name">L5</span>
+                <span class="p-key" id="keyLabel-l5">SHF</span>
+              </button>
+            </div>
+            <div class="ctrl-slot" data-ctrl="r5" data-name="R5">
+              <button type="button" class="paddle-btn" data-paddle="r5">
+                <span class="p-name">R5</span>
+                <span class="p-key" id="keyLabel-r5">R</span>
+              </button>
+            </div>
+            <div class="ctrl-slot" data-ctrl="r4" data-name="R4">
+              <button type="button" class="paddle-btn" data-paddle="r4">
+                <span class="p-name">R4</span>
+                <span class="p-key" id="keyLabel-r4">E</span>
+              </button>
+            </div>
+
+            <!-- Upgraded OLED Racing Instrument Cluster -->
+            <div class="tilt-hud hidden" id="tiltHud">
+              <canvas class="tilt-vu" id="tiltVuL" width="12" height="32" aria-hidden="true"></canvas>
+              <div class="tilt-core">
+                <svg class="tilt-arc" viewBox="0 0 88 22" width="88" height="22" aria-hidden="true">
+                  <path d="M8 18 A 36 36 0 0 1 80 18" fill="none" stroke="rgba(242,242,238,0.22)" stroke-width="2" stroke-linecap="round"/>
+                  <line x1="44" y1="2" x2="44" y2="7" stroke="rgba(242,242,238,0.55)" stroke-width="1.5" stroke-linecap="round"/>
+                  <line id="tiltArcNeedle" x1="44" y1="18" x2="44" y2="4" stroke="#f2f2ee" stroke-width="2.2" stroke-linecap="round"/>
+                  <circle cx="44" cy="18" r="2.2" fill="#ff5a1a"/>
+                </svg>
+                <span id="tiltAngleText">STEER 0&deg;</span>
+              </div>
+              <canvas class="tilt-vu" id="tiltVuR" width="12" height="32" aria-hidden="true"></canvas>
+              <button type="button" class="hw-btn xs oled-cal-btn" id="tiltCalBtn">CENTER</button>
             </div>
           </div>
-          <div class="ctrl-slot" data-ctrl="rstick" data-name="R-STICK">
-            <div class="stick-pad" id="rightStick">
-              <div class="stick-ring"></div>
-              <div class="stick-knob" id="rightKnob">R</div>
+
+          <!-- Edit Mode Inspector -->
+          <div class="edit-bar hidden" id="steamEditBar">
+            <div class="edit-row">
+              <span class="edit-sel" id="editSelLabel">TAP A CONTROL</span>
+              <div class="edit-btns">
+                <button type="button" class="hw-btn xs" id="editSnapBtn" aria-pressed="true">SNAP</button>
+                <button type="button" class="hw-btn xs" id="editMirrorBtn">MIRROR</button>
+                <button type="button" class="hw-btn xs" id="editHideBtn">HIDE</button>
+                <button type="button" class="hw-btn xs primary" id="editSaveBtn">SAVE</button>
+                <button type="button" class="hw-btn xs danger" id="editResetBtn">RESET</button>
+              </div>
+            </div>
+            <div class="edit-row">
+              <label class="edit-scale">
+                <span>SIZE</span>
+                <input type="range" id="editScaleSlider" min="0.6" max="1.5" step="0.05" value="1" />
+                <span id="editScaleVal">1.0&times;</span>
+              </label>
+              <select id="editRemapSelect" class="hidden" aria-label="Control key binding"></select>
+              <select id="editPadModeSelect" class="hidden" aria-label="Trackpad mode">
+                <option value="scroll">SCROLL</option>
+                <option value="look">LOOK</option>
+                <option value="dpad">D-PAD</option>
+              </select>
+            </div>
+            <div class="edit-custom-list hidden" id="customLayoutBar"></div>
+          </div>
+          <div class="game-note" id="gameNote">Keyboard mapping active when ViGEmBus is not installed.</div>
+        </section>
+
+        <!-- 3. KEY TAB -->
+        <section class="panel" id="panel-key" aria-label="Keyboard">
+          <div class="seg-tabs" role="tablist" aria-label="Keyboard mode">
+            <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-kmode="65">65%</button>
+            <button type="button" class="seg-tab" role="tab" aria-selected="false" data-kmode="ime">IME</button>
+            <button type="button" class="seg-tab" role="tab" aria-selected="false" data-kmode="num">NUM</button>
+          </div>
+
+          <div class="kview active" id="kview-65">
+            <div class="kb-plate">
+              <div class="kb-row">
+                <button type="button" class="kbtn accent-soft" data-hid="41">ESC</button>
+                <button type="button" class="kbtn" data-hid="43">TAB</button>
+                <button type="button" class="kbtn" data-hid="76">DEL</button>
+                <button type="button" class="kbtn toggle" id="toggleFRow" aria-pressed="false">F1-12</button>
+                <button type="button" class="kbtn toggle" id="toggleSymRow" aria-pressed="false">SYM</button>
+              </div>
+              <div class="kb-scroll-row hidden" id="kbFRow"></div>
+              <div class="kb-row hidden" id="kbSymRow"></div>
+              <div class="kb-row" id="kbNumRow"></div>
+              <div class="kb-row" id="kbQwertyRow"></div>
+              <div class="kb-row" id="kbHomeRow"></div>
+              <div class="kb-row" id="kbBottomRow"></div>
+              <div class="kb-row">
+                <button type="button" class="kbtn mod w12" data-mod="2" aria-pressed="false">SHF</button>
+                <button type="button" class="kbtn mod" data-mod="1" aria-pressed="false">CTL</button>
+                <button type="button" class="kbtn mod" data-mod="4" aria-pressed="false">ALT</button>
+                <button type="button" class="kbtn mod" data-mod="8" aria-pressed="false">WIN</button>
+                <button type="button" class="kbtn w24" data-hid="44">SPACE</button>
+                <button type="button" class="kbtn w12" data-hid="42">BKSP</button>
+                <button type="button" class="kbtn accent w13" data-hid="40">ENT</button>
+              </div>
+              <div class="kb-row">
+                <button type="button" class="kbtn" data-hid="74">HOME</button>
+                <button type="button" class="kbtn" data-hid="77">END</button>
+                <button type="button" class="kbtn" data-hid="80" aria-label="Left">&larr;</button>
+                <button type="button" class="kbtn" data-hid="82" aria-label="Up">&uarr;</button>
+                <button type="button" class="kbtn" data-hid="81" aria-label="Down">&darr;</button>
+                <button type="button" class="kbtn" data-hid="79" aria-label="Right">&rarr;</button>
+              </div>
             </div>
           </div>
 
-          <div class="ctrl-slot" data-ctrl="lpad" data-name="L-PAD">
-            <div class="steam-trackpad" id="leftTrackpad">
-              <div class="tp-grooves"></div>
-              <div class="tp-glow" id="leftTpGlow"></div>
-              <span class="tp-label">L PAD</span>
-              <span class="tp-mode" id="leftTpModeLabel">SCROLL</span>
+          <div class="kview" id="kview-ime">
+            <div class="hw-card">
+              <div class="hw-card-head">
+                <span>LIVE TEXT &amp; IME STREAM</span>
+                <span class="micro-badge" id="imeModeBadge">BATCH</span>
+              </div>
+              <input type="text" class="hw-input" id="textInput" placeholder="Type text to send to PC&hellip;" autocomplete="off" aria-label="Text to send to PC" />
+              <div class="kb-row">
+                <button type="button" class="hw-btn sm" id="imeLiveBtn" aria-pressed="false">LIVE</button>
+                <button type="button" class="hw-btn sm primary" id="sendTextBtn">SEND</button>
+                <button type="button" class="hw-btn sm" data-chip="Enter">ENTER</button>
+                <button type="button" class="hw-btn sm" id="imeClearBtn">CLEAR</button>
+              </div>
+              <div class="status-line" id="imeLastSent"></div>
+            </div>
+
+            <div class="hw-card">
+              <div class="hw-card-head">
+                <span>QUICK SHORTCUT BAR</span>
+                <button type="button" class="text-action" id="addChipBtn">+ ADD</button>
+              </div>
+              <div class="chip-wrap" id="imeChipBar"></div>
+              <div class="micro-label">F-KEYS</div>
+              <div class="kb-scroll-row" id="imeFRow"></div>
             </div>
           </div>
-          <div class="ctrl-slot" data-ctrl="rpad" data-name="R-PAD">
-            <div class="steam-trackpad" id="rightTrackpad">
-              <div class="tp-grooves"></div>
-              <div class="tp-glow" id="rightTpGlow"></div>
-              <span class="tp-label">R PAD</span>
-              <span class="tp-mode" id="rightTpModeLabel">LOOK</span>
+
+          <div class="kview" id="kview-num">
+            <div class="kb-plate">
+              <div class="numpad-grid">
+                <button type="button" class="kbtn num mod-tone" data-hid="83">NUM</button>
+                <button type="button" class="kbtn num mod-tone" data-hid="84">/</button>
+                <button type="button" class="kbtn num mod-tone" data-hid="85">*</button>
+                <button type="button" class="kbtn num mod-tone" data-hid="86">-</button>
+                <button type="button" class="kbtn num big" data-hid="95">7</button>
+                <button type="button" class="kbtn num big" data-hid="96">8</button>
+                <button type="button" class="kbtn num big" data-hid="97">9</button>
+                <button type="button" class="kbtn num big mod-tone" data-hid="87">+</button>
+                <button type="button" class="kbtn num big" data-hid="92">4</button>
+                <button type="button" class="kbtn num big" data-hid="93">5</button>
+                <button type="button" class="kbtn num big" data-hid="94">6</button>
+                <button type="button" class="kbtn num mod-tone" data-hid="42">BKSP</button>
+                <button type="button" class="kbtn num big" data-hid="89">1</button>
+                <button type="button" class="kbtn num big" data-hid="90">2</button>
+                <button type="button" class="kbtn num big" data-hid="91">3</button>
+                <button type="button" class="kbtn num big mod-tone" data-hid="46">=</button>
+                <button type="button" class="kbtn num big span2" data-hid="98">0</button>
+                <button type="button" class="kbtn num big" data-hid="99">.</button>
+                <button type="button" class="kbtn num accent" data-hid="88">ENT</button>
+              </div>
             </div>
           </div>
+        </section>
 
-          <div class="ctrl-slot" data-ctrl="l4" data-name="L4">
-            <button type="button" class="paddle-btn" data-paddle="l4">
-              <span class="p-name">L4</span>
-              <span class="p-key" id="keyLabel-l4">SPC</span>
-            </button>
-          </div>
-          <div class="ctrl-slot" data-ctrl="l5" data-name="L5">
-            <button type="button" class="paddle-btn" data-paddle="l5">
-              <span class="p-name">L5</span>
-              <span class="p-key" id="keyLabel-l5">SHF</span>
-            </button>
-          </div>
-          <div class="ctrl-slot" data-ctrl="r5" data-name="R5">
-            <button type="button" class="paddle-btn" data-paddle="r5">
-              <span class="p-name">R5</span>
-              <span class="p-key" id="keyLabel-r5">R</span>
-            </button>
-          </div>
-          <div class="ctrl-slot" data-ctrl="r4" data-name="R4">
-            <button type="button" class="paddle-btn" data-paddle="r4">
-              <span class="p-name">R4</span>
-              <span class="p-key" id="keyLabel-r4">E</span>
-            </button>
-          </div>
-
-          <div class="tilt-hud hidden" id="tiltHud">
-            <span id="tiltAngleText">STEER 0&deg;</span>
-            <button type="button" class="hw-btn xs" id="tiltCalBtn">CENTER</button>
-          </div>
-        </div>
-
-        <!-- Edit Mode Inspector (matches GamepadScreen.kt) -->
-        <div class="edit-bar hidden" id="steamEditBar">
-          <div class="edit-row">
-            <span class="edit-sel" id="editSelLabel">TAP A CONTROL</span>
-            <div class="edit-btns">
-              <button type="button" class="hw-btn xs" id="editSnapBtn" aria-pressed="true">SNAP</button>
-              <button type="button" class="hw-btn xs" id="editMirrorBtn">MIRROR</button>
-              <button type="button" class="hw-btn xs" id="editHideBtn">HIDE</button>
-              <button type="button" class="hw-btn xs primary" id="editSaveBtn">SAVE</button>
-              <button type="button" class="hw-btn xs danger" id="editResetBtn">RESET</button>
-            </div>
-          </div>
-          <div class="edit-row">
-            <label class="edit-scale">
-              <span>SIZE</span>
-              <input type="range" id="editScaleSlider" min="0.6" max="1.5" step="0.05" value="1" />
-              <span id="editScaleVal">1.0&times;</span>
-            </label>
-            <select id="editRemapSelect" class="hidden" aria-label="Control key binding"></select>
-            <select id="editPadModeSelect" class="hidden" aria-label="Trackpad mode">
-              <option value="scroll">SCROLL</option>
-              <option value="look">LOOK</option>
-              <option value="dpad">D-PAD</option>
-            </select>
-          </div>
-          <div class="edit-custom-list hidden" id="customLayoutBar"></div>
-        </div>
-        <div class="game-note" id="gameNote">Keyboard mapping active when ViGEmBus is not installed.</div>
-      </section>
-
-      <!-- 3. KEY TAB (KeyboardScreen.kt: 65% | IME | NUM) -->
-      <section class="panel" id="panel-key" aria-label="Keyboard">
-        <div class="seg-tabs" role="tablist" aria-label="Keyboard mode">
-          <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-kmode="65">65%</button>
-          <button type="button" class="seg-tab" role="tab" aria-selected="false" data-kmode="ime">IME</button>
-          <button type="button" class="seg-tab" role="tab" aria-selected="false" data-kmode="num">NUM</button>
-        </div>
-
-        <!-- 65% Mechanical Board -->
-        <div class="kview active" id="kview-65">
-          <div class="kb-row">
-            <button type="button" class="kbtn" data-hid="41">ESC</button>
-            <button type="button" class="kbtn" data-hid="43">TAB</button>
-            <button type="button" class="kbtn" data-hid="76">DEL</button>
-            <button type="button" class="kbtn toggle" id="toggleFRow" aria-pressed="false">F1-12</button>
-            <button type="button" class="kbtn toggle" id="toggleSymRow" aria-pressed="false">SYM</button>
-          </div>
-          <div class="kb-scroll-row hidden" id="kbFRow"></div>
-          <div class="kb-row hidden" id="kbSymRow"></div>
-          <div class="kb-row" id="kbNumRow"></div>
-          <div class="kb-row" id="kbQwertyRow"></div>
-          <div class="kb-row" id="kbHomeRow"></div>
-          <div class="kb-row" id="kbBottomRow"></div>
-          <div class="kb-row">
-            <button type="button" class="kbtn mod w12" data-mod="2" aria-pressed="false">SHF</button>
-            <button type="button" class="kbtn mod" data-mod="1" aria-pressed="false">CTL</button>
-            <button type="button" class="kbtn mod" data-mod="4" aria-pressed="false">ALT</button>
-            <button type="button" class="kbtn mod" data-mod="8" aria-pressed="false">WIN</button>
-            <button type="button" class="kbtn w24" data-hid="44">SPACE</button>
-            <button type="button" class="kbtn w12" data-hid="42">BKSP</button>
-            <button type="button" class="kbtn accent w13" data-hid="40">ENT</button>
-          </div>
-          <div class="kb-row">
-            <button type="button" class="kbtn" data-hid="74">HOME</button>
-            <button type="button" class="kbtn" data-hid="77">END</button>
-            <button type="button" class="kbtn" data-hid="80" aria-label="Left">&larr;</button>
-            <button type="button" class="kbtn" data-hid="82" aria-label="Up">&uarr;</button>
-            <button type="button" class="kbtn" data-hid="81" aria-label="Down">&darr;</button>
-            <button type="button" class="kbtn" data-hid="79" aria-label="Right">&rarr;</button>
-          </div>
-        </div>
-
-        <!-- IME Stream Mode -->
-        <div class="kview" id="kview-ime">
+        <!-- 4. DECK TAB -->
+        <section class="panel scroll-panel" id="panel-deck" aria-label="Action Deck">
           <div class="hw-card">
             <div class="hw-card-head">
-              <span>LIVE TEXT &amp; IME STREAM</span>
-              <span class="micro-badge" id="imeModeBadge">BATCH</span>
+              <span>LAPTOP DECK</span>
+              <span class="micro-badge amber">WINDOWS</span>
             </div>
-            <input type="text" class="hw-input" id="textInput" placeholder="Type text to send to PC&hellip;" autocomplete="off" aria-label="Text to send to PC" />
-            <div class="kb-row">
-              <button type="button" class="hw-btn sm" id="imeLiveBtn" aria-pressed="false">LIVE</button>
-              <button type="button" class="hw-btn sm primary" id="sendTextBtn">SEND</button>
-              <button type="button" class="hw-btn sm" data-chip="Enter">ENTER</button>
-              <button type="button" class="hw-btn sm" id="imeClearBtn">CLEAR</button>
-            </div>
-            <div class="status-line" id="imeLastSent"></div>
+            <div class="deck-grid4" id="deckGrid"></div>
           </div>
 
           <div class="hw-card">
             <div class="hw-card-head">
-              <span>QUICK SHORTCUT BAR</span>
-              <button type="button" class="text-action" id="addChipBtn">+ ADD</button>
+              <span>CLIPBOARD &amp; PRESENTER</span>
+              <span class="micro-badge cyan" id="presenterBadge">PRO TOOLS</span>
             </div>
-            <div class="chip-wrap" id="imeChipBar"></div>
-            <div class="micro-label">F-KEYS</div>
-            <div class="kb-scroll-row" id="imeFRow"></div>
-          </div>
-        </div>
-
-        <!-- NUM Hardware Numpad -->
-        <div class="kview" id="kview-num">
-          <div class="numpad-grid">
-            <button type="button" class="kbtn num" data-hid="83">NUM</button>
-            <button type="button" class="kbtn num" data-hid="84">/</button>
-            <button type="button" class="kbtn num" data-hid="85">*</button>
-            <button type="button" class="kbtn num" data-hid="86">-</button>
-            <button type="button" class="kbtn num big" data-hid="95">7</button>
-            <button type="button" class="kbtn num big" data-hid="96">8</button>
-            <button type="button" class="kbtn num big" data-hid="97">9</button>
-            <button type="button" class="kbtn num big" data-hid="87">+</button>
-            <button type="button" class="kbtn num big" data-hid="92">4</button>
-            <button type="button" class="kbtn num big" data-hid="93">5</button>
-            <button type="button" class="kbtn num big" data-hid="94">6</button>
-            <button type="button" class="kbtn num" data-hid="42">BKSP</button>
-            <button type="button" class="kbtn num big" data-hid="89">1</button>
-            <button type="button" class="kbtn num big" data-hid="90">2</button>
-            <button type="button" class="kbtn num big" data-hid="91">3</button>
-            <button type="button" class="kbtn num big" data-hid="46">=</button>
-            <button type="button" class="kbtn num big span2" data-hid="98">0</button>
-            <button type="button" class="kbtn num big" data-hid="99">.</button>
-            <button type="button" class="kbtn num accent" data-hid="88">ENT</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- 4. DECK TAB (DeckScreen.kt) -->
-      <section class="panel scroll-panel" id="panel-deck" aria-label="Action Deck">
-        <div class="hw-card">
-          <div class="hw-card-head">
-            <span>LAPTOP DECK</span>
-            <span class="micro-badge amber">WINDOWS</span>
-          </div>
-          <div class="deck-grid4" id="deckGrid"></div>
-        </div>
-
-        <div class="hw-card">
-          <div class="hw-card-head">
-            <span>CLIPBOARD &amp; PRESENTER</span>
-            <span class="micro-badge cyan" id="presenterBadge">PRO TOOLS</span>
-          </div>
-          <div class="btn-row-2">
-            <button type="button" class="hw-btn sm primary" id="typeClipBtn">TYPE CLIPBOARD</button>
-            <button type="button" class="hw-btn sm" id="presenterToggleBtn" aria-pressed="false">PRESENTER</button>
-          </div>
-          <div class="clip-box">
-            <input type="text" class="hw-input" id="clipInput" placeholder="Paste text or pull from PC&hellip;" autocomplete="off" aria-label="Clipboard text" />
             <div class="btn-row-2">
-              <button type="button" class="hw-btn sm" id="clipPushBtn">PUSH TO PC</button>
-              <button type="button" class="hw-btn sm" id="clipPullBtn">PULL FROM PC</button>
+              <button type="button" class="hw-btn sm primary" id="typeClipBtn">TYPE CLIPBOARD</button>
+              <button type="button" class="hw-btn sm" id="presenterToggleBtn" aria-pressed="false">PRESENTER</button>
             </div>
-            <div class="status-line" id="clipStatus" aria-live="polite">Ready</div>
+            <div class="clip-box">
+              <input type="text" class="hw-input" id="clipInput" placeholder="Paste text or pull from PC&hellip;" autocomplete="off" aria-label="Clipboard text" />
+              <div class="btn-row-2">
+                <button type="button" class="hw-btn sm" id="clipPushBtn">PUSH TO PC</button>
+                <button type="button" class="hw-btn sm" id="clipPullBtn">PULL FROM PC</button>
+              </div>
+              <div class="status-line" id="clipStatus" aria-live="polite">Ready</div>
+            </div>
+            <div class="presenter-box hidden" id="presenterBox">
+              <div class="btn-row-2">
+                <button type="button" class="hw-btn tall" data-chip="{Left}">&larr; PREV SLIDE</button>
+                <button type="button" class="hw-btn tall green" data-chip="{Right}">NEXT SLIDE &rarr;</button>
+              </div>
+              <div class="kb-row">
+                <button type="button" class="hw-btn sm" data-chip="{F5}">START F5</button>
+                <button type="button" class="hw-btn sm" data-chip="{B}">BLACK B</button>
+                <button type="button" class="hw-btn sm danger" data-chip="{Esc}">END ESC</button>
+              </div>
+              <div class="kb-row">
+                <button type="button" class="hw-btn sm" data-timer="300">5m</button>
+                <button type="button" class="hw-btn sm" data-timer="600">10m</button>
+                <button type="button" class="hw-btn sm" data-timer="900">15m</button>
+                <button type="button" class="hw-btn sm danger" data-timer="0">STOP</button>
+              </div>
+            </div>
           </div>
-          <div class="presenter-box hidden" id="presenterBox">
+
+          <div class="hw-card">
+            <div class="hw-card-head">
+              <span>PER-APP PROFILES</span>
+              <span class="micro-badge green" id="appProfileBadge">AUTO</span>
+            </div>
+            <div class="chip-strip" id="appProfileTabs"></div>
+            <div class="macro-grid" id="appProfileMacros"></div>
+          </div>
+
+          <div class="hw-card">
+            <div class="hw-card-head">
+              <span>MACRO STUDIO</span>
+              <div class="head-actions">
+                <button type="button" class="text-action" id="exportMacrosBtn">EXPORT</button>
+                <button type="button" class="text-action" id="importMacrosBtn">IMPORT</button>
+                <button type="button" class="text-action" id="newMacroBtn">+ NEW</button>
+              </div>
+            </div>
+            <div class="micro-label">BUILT-IN MACROS</div>
+            <div class="macro-grid" id="builtInMacroGrid"></div>
+            <div class="micro-label" style="margin-top:8px">CUSTOM MACROS</div>
+            <div class="macro-grid" id="customMacroGrid"></div>
+          </div>
+        </section>
+
+        <!-- 5. LINK TAB (Strict connection, telemetry & logs — zero settings clutter!) -->
+        <section class="panel scroll-panel" id="panel-link" aria-label="Connection">
+          <div class="hw-card hidden" id="installCard">
+            <div class="hw-card-head">
+              <span>INSTALL APP</span>
+              <span class="micro-badge green">PWA</span>
+            </div>
+            <button type="button" class="hw-btn sm primary" id="linkInstallBtn">ADD TO HOME SCREEN</button>
+          </div>
+
+          <div class="hw-card">
+            <div class="hw-card-head">
+              <span>PAIRING</span>
+              <span class="micro-badge green" id="linkStateBadge">OFFLINE</span>
+            </div>
+            <div class="inline-row">
+              <input type="text" class="hw-input" id="pinInput" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="4-digit pairing code" aria-label="4-digit pairing code" />
+              <button type="button" class="hw-btn sm primary" id="pairBtn">CONNECT</button>
+            </div>
+            <div class="silk-rule">link actions</div>
             <div class="btn-row-2">
-              <button type="button" class="hw-btn tall" data-chip="{Left}">&larr; PREV SLIDE</button>
-              <button type="button" class="hw-btn tall green" data-chip="{Right}">NEXT SLIDE &rarr;</button>
+              <button type="button" class="hw-btn sm" id="reconnectBtn">RECONNECT</button>
+              <button type="button" class="hw-btn sm danger" id="releaseInputsBtn">RESET INPUTS</button>
             </div>
-            <div class="kb-row">
-              <button type="button" class="hw-btn sm" data-chip="{F5}">START F5</button>
-              <button type="button" class="hw-btn sm" data-chip="{B}">BLACK B</button>
-              <button type="button" class="hw-btn sm danger" data-chip="{Esc}">END ESC</button>
-            </div>
-            <div class="kb-row">
-              <button type="button" class="hw-btn sm" data-timer="300">5m</button>
-              <button type="button" class="hw-btn sm" data-timer="600">10m</button>
-              <button type="button" class="hw-btn sm" data-timer="900">15m</button>
-              <button type="button" class="hw-btn sm danger" data-timer="0">STOP</button>
+            <div class="status-line" id="pairStatus" aria-live="polite">Waiting for connection&hellip;</div>
+          </div>
+
+          <div class="hw-card">
+            <div class="setting-row">
+              <span style="color:var(--ink-label)">GYRO, RACING &amp; AUDIO</span>
+              <button type="button" class="hw-btn sm" id="linkOpenSettingsBtn">OPEN SETTINGS</button>
             </div>
           </div>
-        </div>
 
-        <div class="hw-card">
-          <div class="hw-card-head">
-            <span>PER-APP PROFILES</span>
-            <span class="micro-badge green" id="appProfileBadge">AUTO</span>
+          <div class="hw-card">
+            <div class="hw-card-head"><span>HOST TELEMETRY</span></div>
+            <dl class="kv" id="hostInfo">
+              <div><dt>Host</dt><dd id="infoHost">-</dd></div>
+              <div><dt>OS / Version</dt><dd id="infoOs">-</dd></div>
+              <div><dt>CPU / RAM</dt><dd id="infoCpuRam">-</dd></div>
+              <div><dt>PC Battery</dt><dd id="infoPcBat">-</dd></div>
+              <div><dt>Active Window</dt><dd id="infoActiveApp">-</dd></div>
+              <div><dt>LAN IP</dt><dd id="infoLan">-</dd></div>
+              <div><dt>Tailscale IP</dt><dd id="infoTs">-</dd></div>
+              <div><dt>Gamepad</dt><dd id="infoGamepad">-</dd></div>
+              <div><dt>Events Sent</dt><dd id="infoEvents">0</dd></div>
+            </dl>
           </div>
-          <div class="chip-strip" id="appProfileTabs"></div>
-          <div class="macro-grid" id="appProfileMacros"></div>
-        </div>
 
-        <div class="hw-card">
-          <div class="hw-card-head">
-            <span>MACRO STUDIO</span>
-            <div class="head-actions">
-              <button type="button" class="text-action" id="exportMacrosBtn">EXPORT</button>
-              <button type="button" class="text-action" id="importMacrosBtn">IMPORT</button>
-              <button type="button" class="text-action" id="newMacroBtn">+ NEW</button>
+          <div class="hw-card">
+            <div class="hw-card-head">
+              <span>DIAGNOSTICS LOG</span>
+              <div class="head-actions">
+                <button type="button" class="text-action" id="copyLogBtn">COPY</button>
+                <button type="button" class="text-action" id="clearLogBtn">CLEAR</button>
+              </div>
             </div>
+            <pre class="diag-log" id="diagLog"></pre>
           </div>
-          <div class="micro-label">BUILT-IN MACROS</div>
-          <div class="macro-grid" id="builtInMacroGrid"></div>
-          <div class="micro-label" style="margin-top:8px">CUSTOM MACROS</div>
-          <div class="macro-grid" id="customMacroGrid"></div>
-        </div>
-      </section>
+        </section>
 
-      <!-- 5. LINK TAB (LinkScreen.kt adapted for Web Controller) -->
-      <section class="panel scroll-panel" id="panel-link" aria-label="Connection">
-        <div class="hw-card hidden" id="installCard">
-          <div class="hw-card-head">
-            <span>INSTALL APP</span>
-            <span class="micro-badge green">PWA</span>
-          </div>
-          <button type="button" class="hw-btn sm primary" id="linkInstallBtn">ADD TO HOME SCREEN</button>
-        </div>
-
-        <div class="hw-card">
-          <div class="hw-card-head">
-            <span>PAIRING</span>
-            <span class="micro-badge green" id="linkStateBadge">OFFLINE</span>
-          </div>
-          <div class="inline-row">
-            <input type="text" class="hw-input" id="pinInput" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="4-digit pairing code" aria-label="4-digit pairing code" />
-            <button type="button" class="hw-btn sm primary" id="pairBtn">CONNECT</button>
-          </div>
-          <div class="btn-row-2" style="margin-top:6px">
-            <button type="button" class="hw-btn sm" id="reconnectBtn">RECONNECT</button>
-            <button type="button" class="hw-btn sm danger" id="releaseInputsBtn">RESET INPUTS</button>
-          </div>
-          <div class="status-line" id="pairStatus" aria-live="polite">Waiting for connection&hellip;</div>
-        </div>
-
-        <div class="hw-card">
-          <div class="hw-card-head"><span>SETTINGS</span></div>
-          <div class="setting-row">
-            <span>HAPTICS</span>
-            <button type="button" class="hw-btn xs" id="hapticsToggleBtn" aria-pressed="true">ON</button>
-          </div>
-          <div class="setting-row stack">
-            <span>MECHANICAL KEY SOUND</span>
-            <div class="chip-strip" id="soundProfileTabs">
-              <button type="button" class="chip active" data-sound="off">OFF</button>
-              <button type="button" class="chip" data-sound="blue">BLUE</button>
-              <button type="button" class="chip" data-sound="brown">BROWN</button>
-              <button type="button" class="chip" data-sound="red">RED</button>
-              <button type="button" class="chip" data-sound="thock">THOCK</button>
-            </div>
-          </div>
-          <label class="slider-row">
-            <span>SENS</span>
-            <input type="range" id="linkSensSlider" min="0.5" max="3.5" step="0.1" value="1.6" />
-            <span class="slider-val" id="linkSensVal">1.6&times;</span>
-          </label>
-        </div>
-
-        <div class="hw-card">
-          <div class="hw-card-head">
-            <span>GYRO</span>
+        <!-- 6. DEDICATED SETTINGS PANEL (ALL settings live here!) -->
+        <section class="panel scroll-panel" id="panel-settings" aria-label="Settings">
+          <div class="settings-header-bar">
+            <button type="button" class="hw-btn sm" id="settingsBackBtn">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5m6-6-6 6 6 6"/></svg>
+              <span>BACK</span>
+            </button>
+            <span class="oled-tag-mini">[ config ]</span>
             <span class="micro-badge cyan" id="gyroCardBadge">READY</span>
           </div>
-          <div class="setting-row stack">
-            <span>GYRO SPACE</span>
-            <div class="chip-strip" id="gyroSpaceTabs">
-              <button type="button" class="chip active" data-gspace="player">PLAYER</button>
-              <button type="button" class="chip" data-gspace="local">LOCAL</button>
-              <button type="button" class="chip" data-gspace="world">WORLD</button>
-            </div>
-          </div>
-          <div class="setting-row stack">
-            <span>FILTER MODE</span>
-            <div class="chip-strip" id="gyroFilterTabs">
-              <button type="button" class="chip active" data-gfilter="iso">ISO</button>
-              <button type="button" class="chip" data-gfilter="tiered">TIERED</button>
-            </div>
-          </div>
-          <div class="setting-row stack">
-            <span>GAMEPAD MODE</span>
-            <div class="chip-strip" id="gpGyroModeTabs">
-              <button type="button" class="chip active" data-gpmode="off">OFF</button>
-              <button type="button" class="chip" data-gpmode="mouse">MOUSE</button>
-              <button type="button" class="chip" data-gpmode="rstick">STICK</button>
-              <button type="button" class="chip" data-gpmode="tilt">TILT</button>
-            </div>
-          </div>
-          <div class="setting-row stack">
-            <span>TILT PRESET</span>
-            <div class="chip-strip" id="tiltPresetTabs">
-              <button type="button" class="chip" data-tpreset="sim">SIM &plusmn;48&deg;</button>
-              <button type="button" class="chip active" data-tpreset="gt">GT &plusmn;42&deg;</button>
-              <button type="button" class="chip" data-tpreset="f1">F1 &plusmn;34&deg;</button>
-              <button type="button" class="chip" data-tpreset="arcade">ARC &plusmn;36&deg;</button>
-              <button type="button" class="chip" data-tpreset="drift">DRIFT &plusmn;55&deg;</button>
-              <button type="button" class="chip" data-tpreset="truck">TRUCK &plusmn;90&deg;</button>
-              <button type="button" class="chip" data-tpreset="bed">BED &plusmn;40&deg;</button>
-            </div>
-          </div>
-          <div class="setting-row stack">
-            <span>STEERING PLANE</span>
-            <div class="chip-strip" id="tiltPlaneTabs">
-              <button type="button" class="chip active" data-tplane="GRAVITY_HYBRID">HYBRID</button>
-              <button type="button" class="chip" data-tplane="GRAVITY_WHEEL">WHEEL</button>
-              <button type="button" class="chip" data-tplane="FREE_AXIS_3D">3D FREE</button>
-            </div>
-          </div>
-          <div class="setting-row">
-            <span>INVERT STEER</span>
-            <button type="button" class="hw-btn xs" id="tiltInvertBtn" aria-pressed="false">OFF</button>
-          </div>
-          <label class="slider-row">
-            <span>RESP</span>
-            <input type="range" id="tiltRespSlider" min="0.50" max="2.00" step="0.05" value="1.00" />
-            <span class="slider-val" id="tiltRespVal">1.00&times;</span>
-          </label>
-          <label class="slider-row">
-            <span>RTC BOOST</span>
-            <input type="range" id="tiltRtcSlider" min="1.0" max="2.5" step="0.1" value="1.8" />
-            <span class="slider-val" id="tiltRtcVal">1.8&times;</span>
-          </label>
-          <label class="slider-row">
-            <span>DEADZONE</span>
-            <input type="range" id="tiltDzSlider" min="0.0" max="4.0" step="0.1" value="0.6" />
-            <span class="slider-val" id="tiltDzVal">0.6&deg;</span>
-          </label>
-          <label class="slider-row">
-            <span>CURVE EXP</span>
-            <input type="range" id="tiltExpSlider" min="0.70" max="2.20" step="0.05" value="1.25" />
-            <span class="slider-val" id="tiltExpVal">1.25</span>
-          </label>
-          <label class="slider-row">
-            <span>ANTI-DZ</span>
-            <input type="range" id="tiltAntiDzSlider" min="0" max="30" step="1" value="0" />
-            <span class="slider-val" id="tiltAntiDzVal">0%</span>
-          </label>
-          <div class="status-line">Keep Anti-DZ 0% for ViGEm/analog; raise only for KB fallback or legacy deadzone games.</div>
-          <label class="slider-row">
-            <span>V-SCALE</span>
-            <input type="range" id="gyroVScaleSlider" min="0.50" max="1.30" step="0.01" value="0.89" />
-            <span class="slider-val" id="gyroVScaleVal">0.89</span>
-          </label>
-          <label class="slider-row">
-            <span>ACCEL</span>
-            <input type="range" id="gyroAccelSlider" min="1.0" max="3.0" step="0.1" value="1.0" />
-            <span class="slider-val" id="gyroAccelVal">OFF</span>
-          </label>
-          <div class="setting-row stack">
-            <span>GRAVITY SIGN</span>
-            <div class="chip-strip" id="gyroGravTabs">
-              <button type="button" class="chip active" data-ggrav="auto">AUTO</button>
-              <button type="button" class="chip" data-ggrav="std">STD</button>
-              <button type="button" class="chip" data-ggrav="inv">INV</button>
-            </div>
-          </div>
-          <button type="button" class="hw-btn sm" id="gyroCalibrateBtn">CALIBRATE GYRO</button>
-          <div class="status-line" id="gyroCalStatus" aria-live="polite">Hold steady to zero drift.</div>
-        </div>
 
-        <div class="hw-card">
-          <div class="hw-card-head"><span>HOST TELEMETRY</span></div>
-          <dl class="kv" id="hostInfo">
-            <div><dt>Host</dt><dd id="infoHost">-</dd></div>
-            <div><dt>OS / Version</dt><dd id="infoOs">-</dd></div>
-            <div><dt>CPU / RAM</dt><dd id="infoCpuRam">-</dd></div>
-            <div><dt>PC Battery</dt><dd id="infoPcBat">-</dd></div>
-            <div><dt>Active Window</dt><dd id="infoActiveApp">-</dd></div>
-            <div><dt>LAN IP</dt><dd id="infoLan">-</dd></div>
-            <div><dt>Tailscale IP</dt><dd id="infoTs">-</dd></div>
-            <div><dt>Gamepad</dt><dd id="infoGamepad">-</dd></div>
-            <div><dt>Events Sent</dt><dd id="infoEvents">0</dd></div>
-          </dl>
-        </div>
+          <div class="seg-tabs settings-cats" role="tablist" aria-label="Settings category">
+            <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-scat="gyro">GYRO</button>
+            <button type="button" class="seg-tab" role="tab" aria-selected="false" data-scat="racing">RACING</button>
+            <button type="button" class="seg-tab" role="tab" aria-selected="false" data-scat="input">INPUT &amp; AUDIO</button>
+          </div>
 
-        <div class="hw-card">
-          <div class="hw-card-head">
-            <span>DIAGNOSTICS LOG</span>
-            <div class="head-actions">
-              <button type="button" class="text-action" id="copyLogBtn">COPY</button>
-              <button type="button" class="text-action" id="clearLogBtn">CLEAR</button>
+          <!-- GYRO Category -->
+          <div class="settings-pane active" id="scat-gyro">
+            <div class="hw-card">
+              <div class="hw-card-head"><span>GYRO CORE</span></div>
+              <div class="setting-row stack">
+                <span>GYRO SPACE</span>
+                <div class="chip-strip" id="gyroSpaceTabs">
+                  <button type="button" class="chip active" data-gspace="player">PLAYER</button>
+                  <button type="button" class="chip" data-gspace="local">LOCAL</button>
+                  <button type="button" class="chip" data-gspace="world">WORLD</button>
+                </div>
+              </div>
+              <div class="setting-row stack">
+                <span>FILTER MODE</span>
+                <div class="chip-strip" id="gyroFilterTabs">
+                  <button type="button" class="chip active" data-gfilter="iso">ISO</button>
+                  <button type="button" class="chip" data-gfilter="tiered">TIERED</button>
+                </div>
+              </div>
+              <div class="setting-row stack">
+                <span>GAMEPAD MODE</span>
+                <div class="chip-strip" id="gpGyroModeTabs">
+                  <button type="button" class="chip active" data-gpmode="off">OFF</button>
+                  <button type="button" class="chip" data-gpmode="mouse">MOUSE</button>
+                  <button type="button" class="chip" data-gpmode="rstick">STICK</button>
+                  <button type="button" class="chip" data-gpmode="tilt">TILT</button>
+                </div>
+              </div>
+              <div class="setting-row stack">
+                <span>GRAVITY SIGN</span>
+                <div class="chip-strip" id="gyroGravTabs">
+                  <button type="button" class="chip active" data-ggrav="auto">AUTO</button>
+                  <button type="button" class="chip" data-ggrav="std">STD</button>
+                  <button type="button" class="chip" data-ggrav="inv">INV</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="hw-card">
+              <div class="hw-card-head"><span>GYRO RESPONSE</span></div>
+              <div class="rotary-grid-2">
+                <label class="slider-row rotary-host">
+                  <span class="rot-label">V-SCALE</span>
+                  <input type="range" id="gyroVScaleSlider" min="0.50" max="1.30" step="0.01" value="0.89" />
+                  <span class="slider-val" id="gyroVScaleVal">0.89</span>
+                </label>
+                <label class="slider-row rotary-host">
+                  <span class="rot-label">ACCEL</span>
+                  <input type="range" id="gyroAccelSlider" min="1.0" max="3.0" step="0.1" value="1.0" />
+                  <span class="slider-val" id="gyroAccelVal">OFF</span>
+                </label>
+              </div>
+              <div class="silk-rule">calibration</div>
+              <button type="button" class="hw-btn sm" id="gyroCalibrateBtn">CALIBRATE GYRO</button>
+              <div class="status-line" id="gyroCalStatus" aria-live="polite">Hold steady to zero drift.</div>
             </div>
           </div>
-          <pre class="diag-log" id="diagLog"></pre>
-        </div>
-      </section>
-    </main>
 
-    <!-- BottomHardwareNav (matches Android HardwarePrimitives.kt) -->
-    <nav class="tabbar" role="tablist" aria-label="Controller views">
-      <button type="button" class="tab active" role="tab" aria-selected="true" aria-controls="panel-pad" data-tab="pad">
-        <span class="tab-bar" aria-hidden="true"></span>
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 14h18M12 14v6"/></svg>
-        <span>PAD</span>
-      </button>
-      <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-game" data-tab="game">
-        <span class="tab-bar" aria-hidden="true"></span>
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="4"/><path d="M6 12h4M8 10v4M15 11h.01M18 13h.01"/></svg>
-        <span>GAME</span>
-      </button>
-      <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-key" data-tab="key">
-        <span class="tab-bar" aria-hidden="true"></span>
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M7 13h10"/></svg>
-        <span>KEY</span>
-      </button>
-      <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-deck" data-tab="deck">
-        <span class="tab-bar" aria-hidden="true"></span>
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
-        <span>DECK</span>
-      </button>
-      <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-link" data-tab="link">
-        <span class="tab-bar" aria-hidden="true"></span>
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-        <span>LINK</span>
-      </button>
-    </nav>
+          <!-- RACING Category -->
+          <div class="settings-pane" id="scat-racing">
+            <div class="hw-card">
+              <div class="hw-card-head"><span>RACING WHEEL &amp; TILT</span></div>
+              <div class="setting-row stack">
+                <span>TILT PRESET</span>
+                <div class="chip-strip" id="tiltPresetTabs">
+                  <button type="button" class="chip" data-tpreset="sim">SIM &plusmn;48&deg;</button>
+                  <button type="button" class="chip active" data-tpreset="gt">GT &plusmn;42&deg;</button>
+                  <button type="button" class="chip" data-tpreset="f1">F1 &plusmn;34&deg;</button>
+                  <button type="button" class="chip" data-tpreset="arcade">ARC &plusmn;36&deg;</button>
+                  <button type="button" class="chip" data-tpreset="drift">DRIFT &plusmn;55&deg;</button>
+                  <button type="button" class="chip" data-tpreset="truck">TRUCK &plusmn;90&deg;</button>
+                  <button type="button" class="chip" data-tpreset="bed">BED &plusmn;40&deg;</button>
+                </div>
+              </div>
+              <div class="setting-row stack">
+                <span>STEERING PLANE</span>
+                <div class="chip-strip" id="tiltPlaneTabs">
+                  <button type="button" class="chip active" data-tplane="GRAVITY_HYBRID">HYBRID</button>
+                  <button type="button" class="chip" data-tplane="GRAVITY_WHEEL">WHEEL</button>
+                  <button type="button" class="chip" data-tplane="FREE_AXIS_3D">3D FREE</button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <span>INVERT STEER</span>
+                <button type="button" class="hw-btn sm" id="tiltInvertBtn" aria-pressed="false">OFF</button>
+              </div>
+            </div>
+
+            <div class="hw-card">
+              <div class="hw-card-head"><span>STEERING CURVE</span></div>
+              <div class="rotary-grid-2">
+                <label class="slider-row rotary-host">
+                  <span class="rot-label">RESP</span>
+                  <input type="range" id="tiltRespSlider" min="0.50" max="2.00" step="0.05" value="1.00" />
+                  <span class="slider-val" id="tiltRespVal">1.00&times;</span>
+                </label>
+                <label class="slider-row rotary-host">
+                  <span class="rot-label">RTC BOOST</span>
+                  <input type="range" id="tiltRtcSlider" min="1.0" max="2.5" step="0.1" value="1.8" />
+                  <span class="slider-val" id="tiltRtcVal">1.8&times;</span>
+                </label>
+                <label class="slider-row rotary-host">
+                  <span class="rot-label">DEADZONE</span>
+                  <input type="range" id="tiltDzSlider" min="0.0" max="4.0" step="0.1" value="0.6" />
+                  <span class="slider-val" id="tiltDzVal">0.6&deg;</span>
+                </label>
+                <label class="slider-row rotary-host">
+                  <span class="rot-label">CURVE EXP</span>
+                  <input type="range" id="tiltExpSlider" min="0.70" max="2.20" step="0.05" value="1.25" />
+                  <span class="slider-val" id="tiltExpVal">1.25</span>
+                </label>
+                <label class="slider-row rotary-host">
+                  <span class="rot-label">ANTI-DZ</span>
+                  <input type="range" id="tiltAntiDzSlider" min="0" max="30" step="1" value="0" />
+                  <span class="slider-val" id="tiltAntiDzVal">0%</span>
+                </label>
+              </div>
+              <div class="status-line">Keep Anti-DZ 0% for ViGEm/analog; raise only for KB fallback or legacy deadzone games.</div>
+            </div>
+          </div>
+
+          <!-- INPUT & AUDIO Category -->
+          <div class="settings-pane" id="scat-input">
+            <div class="hw-card">
+              <div class="hw-card-head"><span>TOUCHPAD &amp; POINTER</span></div>
+              <div class="rotary-grid-2">
+                <label class="slider-row rotary-host">
+                  <span class="rot-label">POINTER</span>
+                  <input type="range" id="sensSlider" min="0.5" max="3.5" step="0.1" value="1.6" />
+                  <span class="slider-val" id="sensVal">1.6&times;</span>
+                </label>
+                <label class="slider-row rotary-host">
+                  <span class="rot-label">SCROLL</span>
+                  <input type="range" id="scrollSensSlider" min="0.4" max="2.5" step="0.1" value="1.0" />
+                  <span class="slider-val" id="scrollSensVal">1.0&times;</span>
+                </label>
+                <label class="slider-row rotary-host">
+                  <span class="rot-label">LINK SENS</span>
+                  <input type="range" id="linkSensSlider" min="0.5" max="3.5" step="0.1" value="1.6" />
+                  <span class="slider-val" id="linkSensVal">1.6&times;</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="hw-card">
+              <div class="hw-card-head"><span>HAPTICS &amp; SOUND</span></div>
+              <div class="setting-row">
+                <span>HAPTICS</span>
+                <button type="button" class="hw-btn sm" id="hapticsToggleBtn" aria-pressed="true">ON</button>
+              </div>
+              <div class="setting-row stack">
+                <span>MECHANICAL KEY SOUND</span>
+                <div class="chip-strip" id="soundProfileTabs">
+                  <button type="button" class="chip active" data-sound="off">OFF</button>
+                  <button type="button" class="chip" data-sound="blue">BLUE</button>
+                  <button type="button" class="chip" data-sound="brown">BROWN</button>
+                  <button type="button" class="chip" data-sound="red">RED</button>
+                  <button type="button" class="chip" data-sound="thock">THOCK</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Ceramic Bottom Tactile Switch Rail -->
+      <nav class="tabbar" role="tablist" aria-label="Controller views">
+        <button type="button" class="tab active" role="tab" aria-selected="true" aria-controls="panel-pad" data-tab="pad">
+          <span class="tab-bar" aria-hidden="true"></span>
+          <span class="tab-led" aria-hidden="true"></span>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 14h18M12 14v6"/></svg>
+          <span>pad</span>
+        </button>
+        <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-game" data-tab="game">
+          <span class="tab-bar" aria-hidden="true"></span>
+          <span class="tab-led" aria-hidden="true"></span>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="4"/><path d="M6 12h4M8 10v4M15 11h.01M18 13h.01"/></svg>
+          <span>game</span>
+        </button>
+        <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-key" data-tab="key">
+          <span class="tab-bar" aria-hidden="true"></span>
+          <span class="tab-led" aria-hidden="true"></span>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M7 13h10"/></svg>
+          <span>key</span>
+        </button>
+        <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-deck" data-tab="deck">
+          <span class="tab-bar" aria-hidden="true"></span>
+          <span class="tab-led" aria-hidden="true"></span>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          <span>deck</span>
+        </button>
+        <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-link" data-tab="link">
+          <span class="tab-bar" aria-hidden="true"></span>
+          <span class="tab-led" aria-hidden="true"></span>
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          <span>link</span>
+        </button>
+      </nav>
+    </div>
+    <div class="chassis-engraved" aria-hidden="true">flippad [v1.0.8]</div>
   </div>
 
   <!-- OLED Dim Scrim -->
   <div class="oled-scrim hidden" id="oledScrim" role="button" tabindex="0" aria-label="Tap to wake screen">
-    <div class="oled-text">OLED DIM &bull; TAP TO WAKE</div>
+    <div class="oled-text">oled dim &bull; tap to wake</div>
   </div>
 
-  <!-- Reusable Modal Sheet (Macro Studio, Add Chip, Save Layout, Export/Import, Quick Menu) -->
+  <!-- Reusable Modal Sheet -->
   <div class="modal-backdrop hidden" id="modalBackdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal-card">
       <div class="modal-head">
@@ -728,6 +839,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=1.0.7"></script>
+  <script src="/app.js?v=1.0.8"></script>
 </body>
 </html>

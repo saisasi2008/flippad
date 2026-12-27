@@ -28,17 +28,21 @@ struct HttpResp {
     body: String,
 }
 
-async fn http_get(port: u16, path: &str) -> TestResult<HttpResp> {
+async fn http_get_raw(
+    port: u16,
+    path: &str,
+) -> TestResult<(u16, HashMap<String, String>, Vec<u8>)> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await?;
 
     let mut raw = Vec::new();
     timeout(Duration::from_secs(2), stream.read_to_end(&mut raw)).await??;
-    let text = String::from_utf8(raw)?;
-    let (head, resp_body) = text
-        .split_once("\r\n\r\n")
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or("missing HTTP header terminator")?;
+    let head = std::str::from_utf8(&raw[..sep])?;
     let mut lines = head.split("\r\n");
     let status: u16 = lines
         .next()
@@ -53,10 +57,15 @@ async fn http_get(port: u16, path: &str) -> TestResult<HttpResp> {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
+    Ok((status, headers, raw[sep + 4..].to_vec()))
+}
+
+async fn http_get(port: u16, path: &str) -> TestResult<HttpResp> {
+    let (status, headers, raw_body) = http_get_raw(port, path).await?;
     Ok(HttpResp {
         status,
         headers,
-        body: resp_body.to_string(),
+        body: String::from_utf8(raw_body)?,
     })
 }
 
@@ -196,7 +205,7 @@ async fn udp_server_discover_hello_ping_input_battery_and_close_release() -> Tes
         assert_eq!(welcome["t"], "welcome");
         assert_eq!(welcome["pinOk"], true);
         assert_eq!(welcome["os"], "windows");
-        assert_eq!(welcome["version"], "1.0.7");
+        assert_eq!(welcome["version"], "1.0.8");
         assert!(welcome["vigem"].is_boolean());
 
         // ping -> pong
@@ -469,7 +478,27 @@ async fn http_web_ui_traversal_guard_api_info_and_ws_upgrade() -> TestResult {
                 .get("content-type")
                 .is_some_and(|ct| ct.contains("text/html"))
         );
-        assert!(home.body.contains("FLIP-PAD"));
+        assert!(home.body.contains("flippad"));
+        assert!(
+            home.headers
+                .get("content-security-policy")
+                .is_some_and(|csp| csp.contains("font-src 'self'"))
+        );
+
+        let (font_status, font_headers, font_body) =
+            http_get_raw(ports.web, "/fonts/hanken-grotesk-300.woff2").await?;
+        assert_eq!(font_status, 200);
+        assert!(
+            font_headers
+                .get("content-type")
+                .is_some_and(|ct| ct.contains("font/woff2"))
+        );
+        assert!(
+            font_headers
+                .get("cache-control")
+                .is_some_and(|cc| cc.contains("immutable"))
+        );
+        assert!(font_body.starts_with(b"wOF2"));
 
         let css = http_get(ports.web, "/style.css").await?;
         assert_eq!(css.status, 200);

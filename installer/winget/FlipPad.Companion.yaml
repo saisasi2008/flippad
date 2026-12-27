@@ -3,7 +3,7 @@
 # Update PackageVersion, InstallerUrl, and InstallerSha256 from SHA256SUMS.txt on release.
 
 PackageIdentifier: FlipPad.Companion
-PackageVersion: 1.0.7
+PackageVersion: 1.0.8
 PackageLocale: en-US
 Publisher: FlipPad Open Source
 PublisherUrl: https://github.com/saisasi2008/flippad

@@ -12,11 +12,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,6 +42,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
@@ -60,25 +63,32 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import dev.flippad.data.ControlRemap
 import dev.flippad.data.ControlRemapKind
 import dev.flippad.data.GamepadControlConfig
@@ -93,21 +103,33 @@ import dev.flippad.data.TrackpadMode
 import dev.flippad.domain.GamepadButtons
 import dev.flippad.domain.GamepadState
 import dev.flippad.sensors.MotionEngine
-import dev.flippad.sensors.MotionMath
 import dev.flippad.ui.components.AnalogStickPad
 import dev.flippad.ui.components.AnalogTriggerPad
+import dev.flippad.ui.components.CeramicPanel
+import dev.flippad.ui.components.ChannelSpacer
 import dev.flippad.ui.components.DPadControl
+import dev.flippad.ui.components.DotMatrixVuColumn
 import dev.flippad.ui.components.FaceGlyphKind
 import dev.flippad.ui.components.GripPaddleButton
 import dev.flippad.ui.components.HoldTouchButton
 import dev.flippad.ui.components.MicroBadge
+import dev.flippad.ui.components.OledBracketBox
+import dev.flippad.ui.components.OledCavity
 import dev.flippad.ui.components.QuickMenuButton
 import dev.flippad.ui.components.SteamEmblemButton
 import dev.flippad.ui.components.SteamTrackpad
 import dev.flippad.ui.components.TactileButton
+import dev.flippad.ui.components.flippadTick
+import dev.flippad.ui.components.rememberAnodizedGrainBrush
 import dev.flippad.ui.theme.FlipPadColors
+import dev.flippad.ui.theme.HankenGroteskFamily
+import dev.flippad.ui.theme.RedHatMonoFamily
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 private data class FaceButtonSpec(
     val mask: Int,
@@ -118,30 +140,30 @@ private data class FaceButtonSpec(
 
 private fun faceSpecs(style: GamepadGlyphStyle, switchSwapLogical: Boolean = false): List<FaceButtonSpec> = when (style) {
     GamepadGlyphStyle.XBOX -> listOf(
-        FaceButtonSpec(GamepadButtons.Y, "Y", FaceGlyphKind.TEXT, FlipPadColors.StatusYellow),
-        FaceButtonSpec(GamepadButtons.X, "X", FaceGlyphKind.TEXT, FlipPadColors.StatusCyan),
-        FaceButtonSpec(GamepadButtons.B, "B", FaceGlyphKind.TEXT, FlipPadColors.StatusRed),
-        FaceButtonSpec(GamepadButtons.A, "A", FaceGlyphKind.TEXT, FlipPadColors.StatusGreen),
+        FaceButtonSpec(GamepadButtons.Y, "Y", FaceGlyphKind.TEXT, FlipPadColors.GameXboxY),
+        FaceButtonSpec(GamepadButtons.X, "X", FaceGlyphKind.TEXT, FlipPadColors.GameXboxX),
+        FaceButtonSpec(GamepadButtons.B, "B", FaceGlyphKind.TEXT, FlipPadColors.GameXboxB),
+        FaceButtonSpec(GamepadButtons.A, "A", FaceGlyphKind.TEXT, FlipPadColors.GameXboxA),
     )
     GamepadGlyphStyle.PLAYSTATION -> listOf(
-        FaceButtonSpec(GamepadButtons.Y, "△", FaceGlyphKind.PS_TRIANGLE, FlipPadColors.StatusGreen),
-        FaceButtonSpec(GamepadButtons.X, "□", FaceGlyphKind.PS_SQUARE, FlipPadColors.StatusPink),
-        FaceButtonSpec(GamepadButtons.B, "○", FaceGlyphKind.PS_CIRCLE, FlipPadColors.StatusRed),
-        FaceButtonSpec(GamepadButtons.A, "×", FaceGlyphKind.PS_CROSS, FlipPadColors.StatusCyan),
+        FaceButtonSpec(GamepadButtons.Y, "△", FaceGlyphKind.PS_TRIANGLE, FlipPadColors.GameXboxA),
+        FaceButtonSpec(GamepadButtons.X, "□", FaceGlyphKind.PS_SQUARE, FlipPadColors.GamePsPink),
+        FaceButtonSpec(GamepadButtons.B, "○", FaceGlyphKind.PS_CIRCLE, FlipPadColors.GameXboxB),
+        FaceButtonSpec(GamepadButtons.A, "×", FaceGlyphKind.PS_CROSS, FlipPadColors.GameXboxX),
     )
     GamepadGlyphStyle.SWITCH -> if (switchSwapLogical) {
         listOf(
-            FaceButtonSpec(GamepadButtons.X, "X", FaceGlyphKind.TEXT, FlipPadColors.FlipperAmber),
-            FaceButtonSpec(GamepadButtons.Y, "Y", FaceGlyphKind.TEXT, FlipPadColors.FlipperAmber),
-            FaceButtonSpec(GamepadButtons.A, "A", FaceGlyphKind.TEXT, FlipPadColors.FlipperOrange),
-            FaceButtonSpec(GamepadButtons.B, "B", FaceGlyphKind.TEXT, FlipPadColors.FlipperOrange),
+            FaceButtonSpec(GamepadButtons.X, "X", FaceGlyphKind.TEXT, FlipPadColors.StatusWarnCeramic),
+            FaceButtonSpec(GamepadButtons.Y, "Y", FaceGlyphKind.TEXT, FlipPadColors.StatusWarnCeramic),
+            FaceButtonSpec(GamepadButtons.A, "A", FaceGlyphKind.TEXT, FlipPadColors.AmberInkCeramic),
+            FaceButtonSpec(GamepadButtons.B, "B", FaceGlyphKind.TEXT, FlipPadColors.AmberInkCeramic),
         )
     } else {
         listOf(
-            FaceButtonSpec(GamepadButtons.Y, "X", FaceGlyphKind.TEXT, FlipPadColors.FlipperAmber),
-            FaceButtonSpec(GamepadButtons.X, "Y", FaceGlyphKind.TEXT, FlipPadColors.FlipperAmber),
-            FaceButtonSpec(GamepadButtons.B, "A", FaceGlyphKind.TEXT, FlipPadColors.FlipperOrange),
-            FaceButtonSpec(GamepadButtons.A, "B", FaceGlyphKind.TEXT, FlipPadColors.FlipperOrange),
+            FaceButtonSpec(GamepadButtons.Y, "X", FaceGlyphKind.TEXT, FlipPadColors.StatusWarnCeramic),
+            FaceButtonSpec(GamepadButtons.X, "Y", FaceGlyphKind.TEXT, FlipPadColors.StatusWarnCeramic),
+            FaceButtonSpec(GamepadButtons.B, "A", FaceGlyphKind.TEXT, FlipPadColors.AmberInkCeramic),
+            FaceButtonSpec(GamepadButtons.A, "B", FaceGlyphKind.TEXT, FlipPadColors.AmberInkCeramic),
         )
     }
 }
@@ -284,10 +306,13 @@ fun GamepadScreen(
     sensorHealth: MotionEngine.SensorHealth = MotionEngine.SensorHealth.OK,
     sensorKind: MotionEngine.SensorKind = MotionEngine.SensorKind.GYROSCOPE,
     btGamepadUnsupported: Boolean = false,
+    racingPresetLabel: String = "gt racing",
+    tiltMaxAngleDeg: Float = 42f,
 ) {
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val density = LocalDensity.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val grainBrush = rememberAnodizedGrainBrush()
 
     // Plain mutable holder (non-Compose state) so 60Hz stick updates cause ZERO recompositions
     val live = remember {
@@ -363,7 +388,6 @@ fun GamepadScreen(
         }
     }
 
-    // Release all sticks/triggers/buttons when entering Edit Mode, pausing app, or leaving GAME tab.
     LaunchedEffect(editMode) {
         if (editMode) {
             live.reset()
@@ -389,255 +413,249 @@ fun GamepadScreen(
     val glyphLabels = remember(glyphStyle) { glyphLabelsFor(glyphStyle) }
     val selectedCfg = activeLayout.controls.firstOrNull { it.id == selectedControlId }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(FlipPadColors.BgObsidian)
-            .padding(horizontal = 6.dp, vertical = if (isLandscape) 3.dp else 4.dp),
-        verticalArrangement = Arrangement.spacedBy(if (isLandscape) 3.dp else 4.dp),
-    ) {
-        // Top Bar: swaps seamlessly between Play Controls and Edit Toolbar
-        if (editMode) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TactileButton(
-                    label = "GRID",
-                    icon = Icons.Rounded.GridOn,
-                    active = activeLayout.snapToGrid,
-                    ledColor = if (activeLayout.snapToGrid) FlipPadColors.StatusGreen else null,
-                    onClick = onToggleSnapToGrid,
-                    hapticsEnabled = hapticsEnabled,
-                    height = 34.dp,
-                    fontSize = 9.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                TactileButton(
-                    label = "L↔R",
-                    icon = Icons.Rounded.Flip,
-                    onClick = onMirrorLayout,
-                    hapticsEnabled = hapticsEnabled,
-                    height = 34.dp,
-                    fontSize = 9.sp,
-                    modifier = Modifier.weight(0.9f),
-                )
-                TactileButton(
-                    label = "SAVE",
-                    icon = Icons.Rounded.BookmarkAdd,
-                    onClick = {
-                        saveName = if (layoutPreset == GamepadLayoutPreset.CUSTOM) activeLayout.name else "My Steam Pad"
-                        showSaveDialog = true
-                    },
-                    hapticsEnabled = hapticsEnabled,
-                    height = 34.dp,
-                    fontSize = 9.sp,
-                    modifier = Modifier.weight(0.95f),
-                )
-                TactileButton(
-                    label = "RST",
-                    icon = Icons.Rounded.RestartAlt,
-                    accent = FlipPadColors.StatusRed,
-                    onClick = onResetLayout,
-                    hapticsEnabled = hapticsEnabled,
-                    height = 34.dp,
-                    fontSize = 9.sp,
-                    modifier = Modifier.weight(0.85f),
-                )
-                TactileButton(
-                    label = "DONE",
-                    icon = Icons.Rounded.Check,
-                    active = true,
-                    accent = FlipPadColors.StatusGreen,
-                    onClick = onToggleEditMode,
-                    hapticsEnabled = hapticsEnabled,
-                    height = 34.dp,
-                    fontSize = 9.sp,
-                    modifier = Modifier.weight(0.95f),
-                )
-            }
-        } else {
-            val ctrlHeight = if (isLandscape) 30.dp else 40.dp
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(modifier = Modifier.weight(1.1f)) {
+    Column(modifier = modifier.fillMaxSize()) {
+        // Top Ceramic Toolbar Module
+        CeramicPanel(
+            cornerRadius = 10.dp,
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = if (isLandscape) 4.dp else 6.dp),
+        ) {
+            if (editMode) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     TactileButton(
-                        label = if (layoutPreset == GamepadLayoutPreset.CUSTOM) {
-                            activeLayout.name.take(7).uppercase()
-                        } else {
-                            presetShortLabel(layoutPreset, isLandscape)
-                        },
-                        subLabel = if (isLandscape) null else "LAYOUT",
-                        active = layoutPreset == GamepadLayoutPreset.STEAM,
-                        onClick = { showPresetMenu = true },
+                        label = "GRID",
+                        icon = Icons.Rounded.GridOn,
+                        active = activeLayout.snapToGrid,
+                        ledColor = if (activeLayout.snapToGrid) FlipPadColors.LedAmberCore else null,
+                        onClick = onToggleSnapToGrid,
                         hapticsEnabled = hapticsEnabled,
-                        height = ctrlHeight,
-                        fontSize = 9.sp,
-                        modifier = Modifier.fillMaxWidth(),
+                        height = 38.dp,
+                        fontSize = 10.5.sp,
+                        modifier = Modifier.weight(1f),
                     )
-                    DropdownMenu(
-                        expanded = showPresetMenu,
-                        onDismissRequest = { showPresetMenu = false },
-                        containerColor = FlipPadColors.SurfaceCharcoal,
-                    ) {
-                        listOf(
-                            GamepadLayoutPreset.STEAM,
-                            GamepadLayoutPreset.STANDARD,
-                            GamepadLayoutPreset.RACING,
-                            GamepadLayoutPreset.FPS,
-                            GamepadLayoutPreset.MINIMAL,
-                        ).forEach { preset ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = if (preset == GamepadLayoutPreset.STEAM) "STEAM PAD (DECK)" else preset.label.uppercase(),
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = if (preset == layoutPreset) FontWeight.Black else FontWeight.Medium,
-                                        color = if (preset == layoutPreset) FlipPadColors.FlipperOrange else FlipPadColors.TextPrimary,
-                                        fontSize = 11.sp,
-                                    )
-                                },
-                                onClick = {
-                                    showPresetMenu = false
-                                    onChangePreset(preset)
-                                },
-                            )
-                        }
-                        if (customLayouts.isNotEmpty()) {
-                            customLayouts.forEach { custom ->
+                    TactileButton(
+                        label = "L↔R",
+                        icon = Icons.Rounded.Flip,
+                        onClick = onMirrorLayout,
+                        hapticsEnabled = hapticsEnabled,
+                        height = 38.dp,
+                        fontSize = 10.5.sp,
+                        modifier = Modifier.weight(0.85f),
+                    )
+                    TactileButton(
+                        label = "SAVE",
+                        icon = Icons.Rounded.BookmarkAdd,
+                        onClick = {
+                            saveName = if (layoutPreset == GamepadLayoutPreset.CUSTOM) activeLayout.name else "My Steam Pad"
+                            showSaveDialog = true
+                        },
+                        hapticsEnabled = hapticsEnabled,
+                        height = 38.dp,
+                        fontSize = 10.5.sp,
+                        modifier = Modifier.weight(0.95f),
+                    )
+                    TactileButton(
+                        label = "RST",
+                        icon = Icons.Rounded.RestartAlt,
+                        iconTint = FlipPadColors.StatusErrCeramic,
+                        onClick = onResetLayout,
+                        hapticsEnabled = hapticsEnabled,
+                        height = 38.dp,
+                        fontSize = 10.5.sp,
+                        modifier = Modifier.weight(0.85f),
+                    )
+                    TactileButton(
+                        label = "DONE",
+                        icon = Icons.Rounded.Check,
+                        enamelFill = true,
+                        onClick = onToggleEditMode,
+                        hapticsEnabled = hapticsEnabled,
+                        height = 38.dp,
+                        fontSize = 10.5.sp,
+                        modifier = Modifier.weight(0.95f),
+                    )
+                }
+            } else {
+                val ctrlHeight = if (isLandscape) 34.dp else 42.dp
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(modifier = Modifier.weight(1.1f)) {
+                        TactileButton(
+                            label = if (layoutPreset == GamepadLayoutPreset.CUSTOM) {
+                                activeLayout.name.take(7).uppercase()
+                            } else {
+                                presetShortLabel(layoutPreset, isLandscape)
+                            },
+                            active = layoutPreset == GamepadLayoutPreset.RACING,
+                            onClick = { showPresetMenu = true },
+                            hapticsEnabled = hapticsEnabled,
+                            height = ctrlHeight,
+                            fontSize = 10.5.sp,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        DropdownMenu(
+                            expanded = showPresetMenu,
+                            onDismissRequest = { showPresetMenu = false },
+                            containerColor = FlipPadColors.Ceramic,
+                        ) {
+                            listOf(
+                                GamepadLayoutPreset.STEAM,
+                                GamepadLayoutPreset.STANDARD,
+                                GamepadLayoutPreset.RACING,
+                                GamepadLayoutPreset.FPS,
+                                GamepadLayoutPreset.MINIMAL,
+                            ).forEach { preset ->
                                 DropdownMenuItem(
                                     text = {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            modifier = Modifier.fillMaxWidth(),
-                                        ) {
-                                            Text(
-                                                text = "★ ${custom.name}",
-                                                fontFamily = FontFamily.Monospace,
-                                                color = FlipPadColors.FlipperAmber,
-                                                fontSize = 11.sp,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            Spacer(Modifier.width(8.dp))
-                                            Icon(
-                                                imageVector = Icons.Rounded.Delete,
-                                                contentDescription = "Delete layout",
-                                                tint = FlipPadColors.StatusRed.copy(alpha = 0.8f),
-                                                modifier = Modifier
-                                                    .size(16.dp)
-                                                    .clickable { onDeleteCustomLayout(custom.id) },
-                                            )
-                                        }
+                                        Text(
+                                            text = if (preset == GamepadLayoutPreset.STEAM) "STEAM PAD (DECK)" else preset.label.uppercase(),
+                                            fontFamily = HankenGroteskFamily,
+                                            fontWeight = if (preset == layoutPreset) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (preset == layoutPreset) FlipPadColors.AmberInkCeramic else FlipPadColors.InkPrimary,
+                                            fontSize = 12.sp,
+                                        )
                                     },
                                     onClick = {
                                         showPresetMenu = false
-                                        onLoadCustomLayout(custom)
+                                        onChangePreset(preset)
                                     },
                                 )
                             }
+                            if (customLayouts.isNotEmpty()) {
+                                customLayouts.forEach { custom ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            ) {
+                                                Text(
+                                                    text = custom.name,
+                                                    fontFamily = HankenGroteskFamily,
+                                                    color = FlipPadColors.InkPrimary,
+                                                    fontSize = 12.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                IconButton(
+                                                    onClick = { onDeleteCustomLayout(custom.id) },
+                                                    modifier = Modifier.size(36.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Delete,
+                                                        contentDescription = "Delete layout ${custom.name}",
+                                                        tint = FlipPadColors.StatusErrCeramic,
+                                                        modifier = Modifier.size(16.dp),
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        onClick = {
+                                            showPresetMenu = false
+                                            onLoadCustomLayout(custom)
+                                        },
+                                    )
+                                }
+                            }
                         }
                     }
-                }
 
-                TactileButton(
-                    label = when (glyphStyle) {
-                        GamepadGlyphStyle.XBOX -> "XBOX"
-                        GamepadGlyphStyle.PLAYSTATION -> "PS5"
-                        GamepadGlyphStyle.SWITCH -> "NSW"
-                    },
-                    subLabel = if (isLandscape) null else "GLYPH",
-                    onClick = {
-                        val entries = GamepadGlyphStyle.entries
-                        onChangeGlyph(entries[(glyphStyle.ordinal + 1) % entries.size])
-                    },
-                    hapticsEnabled = hapticsEnabled,
-                    height = ctrlHeight,
-                    fontSize = 9.sp,
-                    modifier = Modifier.weight(0.8f),
-                )
-                val isTiltMode = gamepadGyroMode == GamepadGyroMode.TILT_STEER
-                val isRightStickMode = gamepadGyroMode == GamepadGyroMode.RIGHT_STICK
-                val isGyroOff = gamepadGyroMode == GamepadGyroMode.OFF
-                val motionAccent = when {
-                    gyroEnabled && (
-                        sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED ||
-                            sensorHealth == MotionEngine.SensorHealth.NO_DATA
-                        ) -> FlipPadColors.StatusRed
-                    gyroEnabled && (
-                        sensorHealth == MotionEngine.SensorHealth.CALIBRATING ||
-                            sensorHealth == MotionEngine.SensorHealth.UNRELIABLE
-                        ) -> FlipPadColors.FlipperAmber
-                    isRightStickMode -> FlipPadColors.FlipperAmber
-                    else -> FlipPadColors.StatusCyan
-                }
-                TactileButton(
-                    label = when {
-                        isGyroOff -> "G:OFF"
-                        !gyroAvailable && isTiltMode -> "NO TILT"
-                        !gyroAvailable -> "NO GYRO"
-                        gyroEnabled && sensorHealth == MotionEngine.SensorHealth.CALIBRATING -> "CAL…"
-                        gyroEnabled && sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED -> "ERR"
-                        gyroEnabled && sensorHealth == MotionEngine.SensorHealth.NO_DATA -> "STALLED"
-                        gyroEnabled && sensorHealth == MotionEngine.SensorHealth.UNRELIABLE -> "UNREL."
-                        gyroEnabled && isTiltMode -> "TILT ON"
-                        gyroEnabled && isRightStickMode -> "RS ON"
-                        gyroEnabled -> "GYRO"
-                        isTiltMode -> "TILT"
-                        isRightStickMode -> "RS GYR"
-                        else -> "GYRO"
-                    },
-                    active = gyroEnabled,
-                    accent = motionAccent,
-                    enabled = isGyroOff || gyroAvailable,
-                    ledColor = when {
-                        isGyroOff -> null
-                        !gyroAvailable -> FlipPadColors.StatusRed.copy(alpha = 0.6f)
-                        gyroEnabled -> motionAccent
-                        else -> null
-                    },
-                    onClick = if (isGyroOff) onCycleGyroMode else onToggleGyro,
-                    hapticsEnabled = hapticsEnabled,
-                    height = ctrlHeight,
-                    fontSize = 9.sp,
-                    modifier = Modifier.weight(0.75f),
-                )
-                if (gyroEnabled) {
                     TactileButton(
-                        label = "",
-                        icon = Icons.Rounded.MyLocation,
-                        iconTint = FlipPadColors.FlipperAmber,
-                        onClick = onRecenterGyro,
+                        label = when (glyphStyle) {
+                            GamepadGlyphStyle.XBOX -> "XBOX"
+                            GamepadGlyphStyle.PLAYSTATION -> "PS5"
+                            GamepadGlyphStyle.SWITCH -> "NSW"
+                        },
+                        onClick = {
+                            val entries = GamepadGlyphStyle.entries
+                            onChangeGlyph(entries[(glyphStyle.ordinal + 1) % entries.size])
+                        },
                         hapticsEnabled = hapticsEnabled,
                         height = ctrlHeight,
-                        modifier = Modifier.width(34.dp),
+                        fontSize = 10.5.sp,
+                        modifier = Modifier.weight(0.78f),
+                    )
+                    val isTiltMode = gamepadGyroMode == GamepadGyroMode.TILT_STEER
+                    val isRightStickMode = gamepadGyroMode == GamepadGyroMode.RIGHT_STICK
+                    val isGyroOff = gamepadGyroMode == GamepadGyroMode.OFF
+                    TactileButton(
+                        label = when {
+                            isGyroOff -> "G:OFF"
+                            !gyroAvailable && isTiltMode -> "NO TILT"
+                            !gyroAvailable -> "NO GYR"
+                            gyroEnabled && sensorHealth == MotionEngine.SensorHealth.CALIBRATING -> "CAL…"
+                            gyroEnabled && sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED -> "ERR"
+                            gyroEnabled && sensorHealth == MotionEngine.SensorHealth.NO_DATA -> "STALL"
+                            gyroEnabled && sensorHealth == MotionEngine.SensorHealth.UNRELIABLE -> "UNREL"
+                            gyroEnabled && isTiltMode -> "TILT"
+                            gyroEnabled && isRightStickMode -> "RS"
+                            gyroEnabled -> "GYRO"
+                            isTiltMode -> "TILT"
+                            isRightStickMode -> "RS GYR"
+                            else -> "GYRO"
+                        },
+                        active = gyroEnabled,
+                        enabled = isGyroOff || gyroAvailable,
+                        ledColor = when {
+                            isGyroOff -> null
+                            !gyroAvailable -> FlipPadColors.StatusErrCeramic
+                            gyroEnabled && (
+                                sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED ||
+                                    sensorHealth == MotionEngine.SensorHealth.NO_DATA
+                                ) -> FlipPadColors.StatusErrOled
+                            gyroEnabled && (
+                                sensorHealth == MotionEngine.SensorHealth.CALIBRATING ||
+                                    sensorHealth == MotionEngine.SensorHealth.UNRELIABLE
+                                ) -> FlipPadColors.StatusWarnOled
+                            gyroEnabled -> FlipPadColors.LedAmberCore
+                            else -> FlipPadColors.LedOff
+                        },
+                        onClick = if (isGyroOff) onCycleGyroMode else onToggleGyro,
+                        hapticsEnabled = hapticsEnabled,
+                        height = ctrlHeight,
+                        fontSize = 10.5.sp,
+                        modifier = Modifier.weight(0.85f),
+                    )
+                    if (gyroEnabled) {
+                        TactileButton(
+                            label = "",
+                            icon = Icons.Rounded.MyLocation,
+                            iconTint = FlipPadColors.AmberInkCeramic,
+                            onClick = onRecenterGyro,
+                            hapticsEnabled = hapticsEnabled,
+                            height = ctrlHeight,
+                            contentDescriptionOverride = "Recenter steering or gyro",
+                            modifier = Modifier.width(38.dp),
+                        )
+                    }
+                    TactileButton(
+                        label = "EDIT",
+                        icon = if (isLandscape) null else Icons.Rounded.Tune,
+                        onClick = onToggleEditMode,
+                        hapticsEnabled = hapticsEnabled,
+                        height = ctrlHeight,
+                        fontSize = 10.5.sp,
+                        modifier = Modifier.weight(0.85f),
+                    )
+                    TactileButton(
+                        label = "",
+                        icon = if (landscapeLocked) Icons.Rounded.ScreenLockRotation else Icons.Rounded.ScreenRotation,
+                        active = landscapeLocked,
+                        onClick = onToggleLandscapeLock,
+                        hapticsEnabled = hapticsEnabled,
+                        height = ctrlHeight,
+                        contentDescriptionOverride = if (landscapeLocked) "Unlock orientation" else "Lock landscape orientation",
+                        modifier = Modifier.width(38.dp),
                     )
                 }
-                TactileButton(
-                    label = "EDIT",
-                    icon = Icons.Rounded.Tune,
-                    active = false,
-                    onClick = onToggleEditMode,
-                    hapticsEnabled = hapticsEnabled,
-                    height = ctrlHeight,
-                    fontSize = 9.sp,
-                    modifier = Modifier.weight(0.85f),
-                )
-                TactileButton(
-                    label = "",
-                    icon = if (landscapeLocked) Icons.Rounded.ScreenLockRotation else Icons.Rounded.ScreenRotation,
-                    active = landscapeLocked,
-                    onClick = onToggleLandscapeLock,
-                    hapticsEnabled = hapticsEnabled,
-                    height = ctrlHeight,
-                    modifier = Modifier.width(34.dp),
-                )
             }
         }
 
@@ -645,63 +663,78 @@ fun GamepadScreen(
             val isTiltMode = gamepadGyroMode == GamepadGyroMode.TILT_STEER
             val motionHint: Pair<String, Color>? = when {
                 btGamepadUnsupported ->
-                    "BT KB+MOUSE PROFILE: SWITCH TO COMBO ALL FOR GAMEPAD" to FlipPadColors.FlipperAmber
+                    "BT KB+MOUSE profile: switch to COMBO ALL in Link for gamepad" to FlipPadColors.StatusWarnCeramic
                 gamepadGyroMode == GamepadGyroMode.OFF -> null
                 !gyroAvailable && isTiltMode ->
-                    "TILT UNAVAILABLE — NO MOTION SENSOR" to FlipPadColors.StatusRed
+                    "Tilt unavailable — no motion sensor detected" to FlipPadColors.StatusErrCeramic
                 !gyroAvailable && sensorKind == MotionEngine.SensorKind.ACCELEROMETER ->
-                    "GYRO UNAVAILABLE — TILT-ONLY SENSOR (USE TOUCHPAD)" to FlipPadColors.FlipperAmber
+                    "Gyro unavailable — tilt-only sensor (use touchpad)" to FlipPadColors.StatusWarnCeramic
                 !gyroAvailable ->
-                    "GYRO UNAVAILABLE — NO GYRO SENSOR" to FlipPadColors.StatusRed
+                    "Gyro unavailable — no gyro sensor" to FlipPadColors.StatusErrCeramic
                 gyroEnabled && sensorHealth == MotionEngine.SensorHealth.CALIBRATING ->
-                    "CALIBRATING — HOLD STILL…" to FlipPadColors.FlipperAmber
+                    "Calibrating — hold still…" to FlipPadColors.StatusWarnCeramic
                 gyroEnabled && sensorHealth == MotionEngine.SensorHealth.NO_DATA ->
-                    "SENSOR STALLED — NO DATA" to FlipPadColors.StatusRed
+                    "Sensor stalled — no data received" to FlipPadColors.StatusErrCeramic
                 gyroEnabled && sensorHealth == MotionEngine.SensorHealth.REGISTER_FAILED ->
-                    "SENSOR REGISTRATION FAILED" to FlipPadColors.StatusRed
+                    "Sensor registration failed" to FlipPadColors.StatusErrCeramic
                 gyroEnabled && sensorHealth == MotionEngine.SensorHealth.UNRELIABLE ->
-                    "SENSOR UNRELIABLE — MOVE IN FIGURE-8" to FlipPadColors.FlipperAmber
+                    "Sensor unreliable — move phone in figure-8" to FlipPadColors.StatusWarnCeramic
                 gyroEnabled && gyroActivationMode != GyroActivationMode.TOGGLE ->
-                    "${gamepadGyroMode.label.uppercase()} • ${gyroActivationMode.label.uppercase()}" to FlipPadColors.StatusCyan
+                    "${gamepadGyroMode.label}  •  ${gyroActivationMode.label}" to FlipPadColors.StatusCyanCeramic
                 else -> null
             }
             if (motionHint != null) {
-                Text(
-                    text = motionHint.first,
-                    color = motionHint.second,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 8.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                ChannelSpacer(4.dp)
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(FlipPadColors.SurfaceCharcoal, RoundedCornerShape(3.dp))
-                        .border(1.dp, motionHint.second.copy(alpha = 0.45f), RoundedCornerShape(3.dp))
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                )
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(FlipPadColors.Ceramic)
+                        .border(1.dp, motionHint.second.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = motionHint.first,
+                        color = motionHint.second,
+                        fontFamily = HankenGroteskFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
 
+        // Flagship meris lvx Recessed OLED Racing Wheel Instrument Cluster
         if (gamepadGyroMode == GamepadGyroMode.TILT_STEER && gyroEnabled && !editMode) {
+            ChannelSpacer(5.dp)
             SteeringGaugeBar(
                 angle = steeringAngle,
                 angleDeg = steeringAngleDeg,
+                presetTitle = racingPresetLabel,
+                maxAngleDeg = tiltMaxAngleDeg,
+                isCompact = isLandscape,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
 
-        // Freeform Normalized Canvas (supports Portrait & Landscape independently!)
+        ChannelSpacer(5.dp)
+
+        // Anodized Aluminum / Matte Ceramic Freeform Controller Canvas
         BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(4.dp))
-                .background(if (editMode) FlipPadColors.SurfaceCharcoal else FlipPadColors.BgObsidian)
+                .clip(RoundedCornerShape(12.dp))
+                .background(if (editMode) FlipPadColors.CeramicLo else FlipPadColors.ChassisMid)
+                .drawBehind {
+                    if (!editMode) drawRect(brush = grainBrush)
+                }
                 .border(
                     width = 1.dp,
-                    color = if (editMode) FlipPadColors.FlipperDim else FlipPadColors.BorderHairline.copy(alpha = 0.5f),
-                    shape = RoundedCornerShape(4.dp),
+                    color = if (editMode) FlipPadColors.AmberInkCeramic else FlipPadColors.ChassisChannel.copy(alpha = 0.25f),
+                    shape = RoundedCornerShape(12.dp),
                 )
                 .pointerInput(editMode) {
                     if (editMode) {
@@ -712,35 +745,33 @@ fun GamepadScreen(
             val canvasW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
             val canvasH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
 
-            // Subtle technical dot grid in Edit Mode
             if (editMode) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val step = activeLayout.gridSize.coerceIn(0.025f, 0.2f)
                     val dotColor = if (activeLayout.snapToGrid) {
-                        FlipPadColors.EditGridDot
+                        FlipPadColors.InkMuted.copy(alpha = 0.45f)
                     } else {
-                        FlipPadColors.BorderHairline.copy(alpha = 0.45f)
+                        FlipPadColors.HairlineRule
                     }
                     var gx = step
                     while (gx < 1f) {
                         var gy = step
                         while (gy < 1f) {
-                            drawCircle(dotColor, radius = 1.6.dp.toPx(), center = Offset(gx * size.width, gy * size.height))
+                            drawCircle(dotColor, radius = 1.5.dp.toPx(), center = Offset(gx * size.width, gy * size.height))
                             gy += step
                         }
                         gx += step
                     }
-                    // Center axes guides
                     val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
                     drawLine(
-                        FlipPadColors.FlipperDim.copy(alpha = 0.35f),
+                        FlipPadColors.AmberInkCeramic.copy(alpha = 0.35f),
                         Offset(size.width / 2f, 0f),
                         Offset(size.width / 2f, size.height),
                         1.dp.toPx(),
                         pathEffect = dash,
                     )
                     drawLine(
-                        FlipPadColors.FlipperDim.copy(alpha = 0.35f),
+                        FlipPadColors.AmberInkCeramic.copy(alpha = 0.35f),
                         Offset(0f, size.height / 2f),
                         Offset(size.width, size.height / 2f),
                         1.dp.toPx(),
@@ -760,7 +791,7 @@ fun GamepadScreen(
                 val offsetX = (cfg.x * canvasW - wPx / 2f).roundToInt()
                 val offsetY = (cfg.y * canvasH - hPx / 2f).roundToInt()
                 val effectiveAlpha = if (editMode && !cfg.visible) {
-                    0.26f
+                    0.28f
                 } else {
                     (cfg.opacity * activeLayout.globalOpacity).coerceIn(0.2f, 1f)
                 }
@@ -782,7 +813,6 @@ fun GamepadScreen(
                         .alpha(effectiveAlpha),
                     contentAlignment = Alignment.Center,
                 ) {
-                    // Render the actual hardware control widget
                     RenderGamepadControl(
                         cfg = cfg,
                         faces = faces,
@@ -815,7 +845,6 @@ fun GamepadScreen(
                         onQuickMenu = onToggleEditMode,
                     )
 
-                    // Edit-Mode interception overlay (blocks live game input, handles select + drag!)
                     if (editMode) {
                         Box(
                             modifier = Modifier
@@ -847,7 +876,7 @@ fun GamepadScreen(
                                 },
                         ) {
                             Canvas(modifier = Modifier.fillMaxSize()) {
-                                val strokeColor = if (isSelected) FlipPadColors.FlipperOrange else FlipPadColors.TextMuted.copy(alpha = 0.55f)
+                                val strokeColor = if (isSelected) FlipPadColors.AmberInkCeramic else FlipPadColors.InkMuted.copy(alpha = 0.55f)
                                 val dash = if (isSelected) null else PathEffect.dashPathEffect(floatArrayOf(5f, 5f), 0f)
                                 drawRect(
                                     color = strokeColor,
@@ -855,10 +884,10 @@ fun GamepadScreen(
                                 )
                                 if (isSelected) {
                                     val c = 5.dp.toPx()
-                                    drawRect(FlipPadColors.FlipperOrange, Offset(0f, 0f), Size(c, c))
-                                    drawRect(FlipPadColors.FlipperOrange, Offset(size.width - c, 0f), Size(c, c))
-                                    drawRect(FlipPadColors.FlipperOrange, Offset(0f, size.height - c), Size(c, c))
-                                    drawRect(FlipPadColors.FlipperOrange, Offset(size.width - c, size.height - c), Size(c, c))
+                                    drawRect(FlipPadColors.AmberInkCeramic, Offset(0f, 0f), Size(c, c))
+                                    drawRect(FlipPadColors.AmberInkCeramic, Offset(size.width - c, 0f), Size(c, c))
+                                    drawRect(FlipPadColors.AmberInkCeramic, Offset(0f, size.height - c), Size(c, c))
+                                    drawRect(FlipPadColors.AmberInkCeramic, Offset(size.width - c, size.height - c), Size(c, c))
                                 }
                             }
                         }
@@ -868,18 +897,20 @@ fun GamepadScreen(
 
             if (editMode && selectedCfg == null) {
                 MicroBadge(
-                    text = "TAP OR DRAG ANY CONTROL TO CUSTOMIZE",
-                    textColor = FlipPadColors.FlipperAmber,
-                    borderColor = FlipPadColors.FlipperOrange.copy(alpha = 0.5f),
+                    text = "TAP OR DRAG ANY CONTROL",
+                    textColor = FlipPadColors.InkPrimary,
+                    backgroundColor = FlipPadColors.Ceramic,
+                    borderColor = FlipPadColors.AmberInkCeramic,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = 8.dp),
+                        .padding(bottom = 10.dp),
                 )
             }
         }
 
-        // Compact Inspector Bar for the selected control in Edit Mode
+        // Inspector Bar in Edit Mode
         if (editMode && selectedCfg != null) {
+            ChannelSpacer(5.dp)
             ControlInspectorBar(
                 cfg = selectedCfg,
                 onUpdate = onUpdateControl,
@@ -895,20 +926,23 @@ fun GamepadScreen(
     if (showSaveDialog) {
         AlertDialog(
             onDismissRequest = { showSaveDialog = false },
-            containerColor = FlipPadColors.SurfaceCharcoal,
+            containerColor = FlipPadColors.Ceramic,
+            titleContentColor = FlipPadColors.InkPrimary,
             title = {
-                Text("SAVE CUSTOM LAYOUT", fontFamily = FontFamily.Monospace, color = FlipPadColors.FlipperOrange, fontSize = 13.sp)
+                Text("Save Custom Layout", fontFamily = HankenGroteskFamily, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
             },
             text = {
                 OutlinedTextField(
                     value = saveName,
                     onValueChange = { saveName = it },
-                    label = { Text("Layout Name", fontFamily = FontFamily.Monospace, fontSize = 10.sp) },
+                    label = { Text("Layout Name", fontFamily = HankenGroteskFamily, fontSize = 11.5.sp) },
                     singleLine = true,
-                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = FlipPadColors.TextPrimary),
+                    textStyle = TextStyle(fontFamily = HankenGroteskFamily, fontSize = 13.sp, color = FlipPadColors.InkPrimary),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = FlipPadColors.FlipperOrange,
-                        unfocusedBorderColor = FlipPadColors.BorderStrong,
+                        focusedBorderColor = FlipPadColors.InkPrimary,
+                        unfocusedBorderColor = FlipPadColors.HairlineRule,
+                        focusedContainerColor = FlipPadColors.CeramicLo,
+                        unfocusedContainerColor = FlipPadColors.CeramicLo,
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -921,12 +955,12 @@ fun GamepadScreen(
                         showSaveDialog = false
                     },
                 ) {
-                    Text("SAVE", color = FlipPadColors.FlipperOrange, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    Text("SAVE", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showSaveDialog = false }) {
-                    Text("CANCEL", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace)
+                    Text("CANCEL", color = FlipPadColors.InkSecondary, fontFamily = HankenGroteskFamily)
                 }
             },
         )
@@ -935,25 +969,28 @@ fun GamepadScreen(
     if (showCustomRemapDialog && selectedCfg != null) {
         AlertDialog(
             onDismissRequest = { showCustomRemapDialog = false },
-            containerColor = FlipPadColors.SurfaceCharcoal,
+            containerColor = FlipPadColors.Ceramic,
+            titleContentColor = FlipPadColors.InkPrimary,
             title = {
                 Text(
-                    text = "CUSTOM KEY COMBO • ${controlDisplayName(selectedCfg.id)}",
-                    fontFamily = FontFamily.Monospace,
-                    color = FlipPadColors.FlipperOrange,
-                    fontSize = 12.sp,
+                    text = "Custom Remap • ${controlDisplayName(selectedCfg.id)}",
+                    fontFamily = HankenGroteskFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 16.sp,
                 )
             },
             text = {
                 OutlinedTextField(
                     value = customRemapText,
                     onValueChange = { customRemapText = it },
-                    placeholder = { Text("e.g. Ctrl+C, Space, F5, Shift+Tab", fontFamily = FontFamily.Monospace, fontSize = 10.sp) },
+                    placeholder = { Text("e.g. Ctrl+C, Space, F5, Shift+Tab", fontFamily = RedHatMonoFamily, fontSize = 11.sp) },
                     singleLine = true,
-                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = FlipPadColors.TextPrimary),
+                    textStyle = TextStyle(fontFamily = RedHatMonoFamily, fontSize = 12.5.sp, color = FlipPadColors.InkPrimary),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = FlipPadColors.FlipperOrange,
-                        unfocusedBorderColor = FlipPadColors.BorderStrong,
+                        focusedBorderColor = FlipPadColors.InkPrimary,
+                        unfocusedBorderColor = FlipPadColors.HairlineRule,
+                        focusedContainerColor = FlipPadColors.CeramicLo,
+                        unfocusedContainerColor = FlipPadColors.CeramicLo,
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -971,12 +1008,12 @@ fun GamepadScreen(
                         showCustomRemapDialog = false
                     },
                 ) {
-                    Text("APPLY", color = FlipPadColors.FlipperOrange, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    Text("APPLY", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showCustomRemapDialog = false }) {
-                    Text("CANCEL", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace)
+                    Text("CANCEL", color = FlipPadColors.InkSecondary, fontFamily = HankenGroteskFamily)
                 }
             },
         )
@@ -1025,7 +1062,7 @@ private fun RenderGamepadControl(
                     label = if (tiltOwnsLeftStick) "TILT" else glyphLabels.ls,
                     externalX = if (tiltOwnsLeftStick) steeringAngle else 0f,
                     size = scaledW,
-                    accent = if (tiltOwnsLeftStick) FlipPadColors.StatusCyan else FlipPadColors.FlipperOrange,
+                    accent = if (tiltOwnsLeftStick) FlipPadColors.StatusCyanOled else FlipPadColors.LedAmberCore,
                     hapticsEnabled = hapticsEnabled && !tiltOwnsLeftStick,
                     responseExponent = 1.0f,
                     innerDeadzone = 0.08f,
@@ -1034,7 +1071,6 @@ private fun RenderGamepadControl(
                     onStickClick = if (tiltOwnsLeftStick) null else { down -> onButton(GamepadButtons.LS, down) },
                 )
                 if (tiltOwnsLeftStick) {
-                    // Block manual dragging while tilt steering owns lx
                     Box(
                         modifier = Modifier
                             .matchParentSize()
@@ -1052,7 +1088,7 @@ private fun RenderGamepadControl(
         GamepadControlId.RIGHT_STICK -> AnalogStickPad(
             label = glyphLabels.rs,
             size = scaledW,
-            accent = FlipPadColors.StatusCyan,
+            accent = FlipPadColors.StatusCyanOled,
             hapticsEnabled = hapticsEnabled,
             responseExponent = 1.65f,
             innerDeadzone = 0.08f,
@@ -1070,7 +1106,7 @@ private fun RenderGamepadControl(
             mode = cfg.trackpadMode,
             sensitivity = pointerSensitivity,
             scrollSensitivity = scrollSensitivity,
-            accent = FlipPadColors.FlipperAmber,
+            accent = FlipPadColors.OledAmber,
             size = scaledW,
             hapticsEnabled = hapticsEnabled,
             onMouseDelta = onTrackpadMouseDelta,
@@ -1083,7 +1119,7 @@ private fun RenderGamepadControl(
             mode = cfg.trackpadMode,
             sensitivity = pointerSensitivity,
             scrollSensitivity = scrollSensitivity,
-            accent = FlipPadColors.FlipperOrange,
+            accent = FlipPadColors.LedAmberCore,
             size = scaledW,
             hapticsEnabled = hapticsEnabled,
             onMouseDelta = onTrackpadMouseDelta,
@@ -1099,14 +1135,14 @@ private fun RenderGamepadControl(
         )
         GamepadControlId.L2 -> AnalogTriggerPad(
             label = if (layoutPreset == GamepadLayoutPreset.RACING) "BRK ${glyphLabels.l2}" else if (layoutPreset == GamepadLayoutPreset.FPS) "ADS ${glyphLabels.l2}" else badge ?: glyphLabels.l2,
-            accent = FlipPadColors.FlipperAmber,
+            accent = FlipPadColors.OledAmber,
             hapticsEnabled = hapticsEnabled,
             onValueChange = onTriggerLeft,
             modifier = Modifier.size(scaledW, scaledH),
         )
         GamepadControlId.R2 -> AnalogTriggerPad(
             label = if (layoutPreset == GamepadLayoutPreset.RACING) "GAS ${glyphLabels.r2}" else if (layoutPreset == GamepadLayoutPreset.FPS) "FIRE ${glyphLabels.r2}" else badge ?: glyphLabels.r2,
-            accent = FlipPadColors.FlipperOrange,
+            accent = FlipPadColors.LedAmberCore,
             hapticsEnabled = hapticsEnabled,
             onValueChange = onTriggerRight,
             modifier = Modifier.size(scaledW, scaledH),
@@ -1182,31 +1218,28 @@ private fun ControlInspectorBar(
         GamepadControlId.HOME,
     )
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(FlipPadColors.SurfaceCharcoal, RoundedCornerShape(4.dp))
-            .border(1.dp, FlipPadColors.FlipperOrange.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+    CeramicPanel(
+        cornerRadius = 10.dp,
+        borderColor = FlipPadColors.AmberInkCeramic.copy(alpha = 0.7f),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 MicroBadge(
                     text = controlDisplayName(cfg.id),
-                    textColor = FlipPadColors.TextDark,
-                    backgroundColor = FlipPadColors.FlipperOrange,
-                    borderColor = FlipPadColors.FlipperOrange,
+                    textColor = FlipPadColors.OnAmberFill,
+                    backgroundColor = FlipPadColors.AmberFillCeramic,
+                    borderColor = FlipPadColors.AmberFillCeramic,
                 )
                 Text(
                     text = String.format("%.2f, %.2f", cfg.x, cfg.y),
-                    color = FlipPadColors.TextMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 9.sp,
+                    color = FlipPadColors.InkSecondary,
+                    fontFamily = RedHatMonoFamily,
+                    fontSize = 10.5.sp,
                 )
             }
             TactileButton(
@@ -1215,58 +1248,59 @@ private fun ControlInspectorBar(
                 active = cfg.visible,
                 onClick = { onUpdate(cfg.copy(visible = !cfg.visible)) },
                 hapticsEnabled = hapticsEnabled,
-                height = 26.dp,
-                fontSize = 8.sp,
-                modifier = Modifier.width(82.dp),
+                height = 36.dp,
+                fontSize = 10.5.sp,
+                modifier = Modifier.width(102.dp),
             )
         }
 
-        // Scale + Opacity side-by-side compact sliders
+        Spacer(Modifier.height(6.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "SCALE ${String.format("%.2f", cfg.scale)}×",
-                    color = FlipPadColors.TextPrimary,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 8.sp,
+                    color = FlipPadColors.InkLabel,
+                    fontFamily = RedHatMonoFamily,
+                    fontSize = 10.5.sp,
                 )
                 Slider(
                     value = cfg.scale.coerceIn(0.5f, 2.0f),
                     onValueChange = { onUpdate(cfg.copy(scale = it)) },
                     valueRange = 0.5f..2.0f,
                     colors = SliderDefaults.colors(
-                        thumbColor = FlipPadColors.FlipperOrange,
-                        activeTrackColor = FlipPadColors.FlipperOrange,
-                        inactiveTrackColor = FlipPadColors.BorderStrong,
+                        thumbColor = FlipPadColors.InkPrimary,
+                        activeTrackColor = FlipPadColors.AmberFillCeramic,
+                        inactiveTrackColor = FlipPadColors.HairlineRule,
                     ),
-                    modifier = Modifier.height(22.dp),
+                    modifier = Modifier.height(34.dp),
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "ALPHA ${(cfg.opacity * 100).toInt()}%",
-                    color = FlipPadColors.TextPrimary,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 8.sp,
+                    color = FlipPadColors.InkLabel,
+                    fontFamily = RedHatMonoFamily,
+                    fontSize = 10.5.sp,
                 )
                 Slider(
                     value = cfg.opacity.coerceIn(0.2f, 1.0f),
                     onValueChange = { onUpdate(cfg.copy(opacity = it)) },
                     valueRange = 0.2f..1.0f,
                     colors = SliderDefaults.colors(
-                        thumbColor = FlipPadColors.FlipperAmber,
-                        activeTrackColor = FlipPadColors.FlipperAmber,
-                        inactiveTrackColor = FlipPadColors.BorderStrong,
+                        thumbColor = FlipPadColors.InkPrimary,
+                        activeTrackColor = FlipPadColors.AmberFillCeramic,
+                        inactiveTrackColor = FlipPadColors.HairlineRule,
                     ),
-                    modifier = Modifier.height(22.dp),
+                    modifier = Modifier.height(34.dp),
                 )
             }
         }
 
         if (isTrackpad) {
+            Spacer(Modifier.height(4.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1283,13 +1317,14 @@ private fun ControlInspectorBar(
                         active = cfg.trackpadMode == mode,
                         onClick = { onUpdate(cfg.copy(trackpadMode = mode)) },
                         hapticsEnabled = hapticsEnabled,
-                        height = 26.dp,
-                        fontSize = 9.sp,
+                        height = 36.dp,
+                        fontSize = 10.5.sp,
                         modifier = Modifier.weight(1f),
                     )
                 }
             }
         } else if (isRemappable) {
+            Spacer(Modifier.height(4.dp))
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1300,35 +1335,39 @@ private fun ControlInspectorBar(
                     val selected = cfg.remap == remap
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(3.dp))
-                            .background(if (selected) FlipPadColors.KeycapPressed else FlipPadColors.KeycapElevated)
-                            .border(1.dp, if (selected) FlipPadColors.FlipperOrange else FlipPadColors.BorderHairline, RoundedCornerShape(3.dp))
+                            .heightIn(min = 34.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (selected) FlipPadColors.InkPrimary else FlipPadColors.CeramicHi)
+                            .border(1.dp, if (selected) FlipPadColors.InkPrimary else FlipPadColors.HairlineRule, RoundedCornerShape(5.dp))
                             .clickable { onUpdate(cfg.copy(remap = remap)) }
-                            .padding(horizontal = 7.dp, vertical = 4.dp),
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = chipLabel,
-                            color = if (selected) FlipPadColors.FlipperOrange else FlipPadColors.TextPrimary,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 8.sp,
+                            color = if (selected) FlipPadColors.OledInk else FlipPadColors.InkPrimary,
+                            fontFamily = RedHatMonoFamily,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 10.5.sp,
                         )
                     }
                 }
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(FlipPadColors.KeycapElevated)
-                        .border(1.dp, FlipPadColors.FlipperAmber, RoundedCornerShape(3.dp))
+                        .heightIn(min = 34.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(FlipPadColors.AmberWashCeramic)
+                        .border(1.dp, FlipPadColors.AmberInkCeramic, RoundedCornerShape(5.dp))
                         .clickable(onClick = onOpenCustomRemap)
-                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = "CUSTOM...",
-                        color = FlipPadColors.FlipperAmber,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 8.sp,
+                        color = FlipPadColors.AmberInkCeramic,
+                        fontFamily = RedHatMonoFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 10.5.sp,
                     )
                 }
             }
@@ -1337,10 +1376,8 @@ private fun ControlInspectorBar(
 }
 
 /**
- * Compound multi-touch ABXY / PlayStation / Switch diamond cluster:
- * - Single pointer surface with per-PointerId union map (supports multi-finger claw grip)
- * - Enter/Exit Schmitt-trigger hysteresis (`1.15 * r` / `1.38 * r`) for smooth thumb-roll (A->B)
- * - Adjacent midpoint chord zones (`0.50 * r` / `0.65 * r`) for 1-thumb dual presses (e.g. jump+dash)
+ * Compound multi-touch ABXY / PlayStation / Switch diamond cluster.
+ * Single pointer surface with Schmitt-trigger hysteresis (`1.15r` / `1.38r`) + adjacent chord zones (`0.50r` / `0.65r`).
  */
 @Composable
 private fun AbxyDiamond(
@@ -1349,7 +1386,7 @@ private fun AbxyDiamond(
     hapticsEnabled: Boolean,
     onBtn: (Int, Boolean) -> Unit,
 ) {
-    val view = androidx.compose.ui.platform.LocalView.current
+    val view = LocalView.current
     val latestSpecs by rememberUpdatedState(specs)
     val latestOnBtn by rememberUpdatedState(onBtn)
     val latestHaptics by rememberUpdatedState(hapticsEnabled)
@@ -1359,6 +1396,7 @@ private fun AbxyDiamond(
     Box(
         modifier = Modifier
             .size(clusterSize)
+            .semantics { contentDescription = "Face buttons cluster" }
             .pointerInput(specs) {
                 val pointerMasks = LinkedHashMap<Long, Int>()
                 fun emitUnion() {
@@ -1368,13 +1406,13 @@ private fun AbxyDiamond(
                     if (next != prev) {
                         val newlyPressed = next and prev.inv()
                         if (newlyPressed != 0 && latestHaptics) {
-                            view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                            view.flippadTick(true)
                         }
                         activeMask = next
                         for (spec in latestSpecs) {
                             val wasDown = (prev and spec.mask) != 0
                             val isDown = (next and spec.mask) != 0
-                            if (wasDown != isDown) { latestOnBtn(spec.mask, isDown) }
+                            if (wasDown != isDown) latestOnBtn(spec.mask, isDown)
                         }
                     }
                 }
@@ -1386,10 +1424,10 @@ private fun AbxyDiamond(
                     val rBtn = (minOf(w, h) / 3.05f) * 0.5f
                     val spread = rBtn * 1.92f
                     val centers = arrayOf(
-                        Offset(cx, cy - spread), // 0: Top (Y/Triangle)
-                        Offset(cx - spread, cy), // 1: Left (X/Square)
-                        Offset(cx + spread, cy), // 2: Right (B/Circle)
-                        Offset(cx, cy + spread), // 3: Bottom (A/Cross)
+                        Offset(cx, cy - spread),
+                        Offset(cx - spread, cy),
+                        Offset(cx + spread, cy),
+                        Offset(cx, cy + spread),
                     )
                     val rEnter = rBtn * 1.15f
                     val rExit = rBtn * 1.38f
@@ -1397,10 +1435,9 @@ private fun AbxyDiamond(
                     for (i in 0 until 4) {
                         val spec = latestSpecs[i]
                         val wasDown = (prevMask and spec.mask) != 0
-                        val d = kotlin.math.hypot(pos.x - centers[i].x, pos.y - centers[i].y)
+                        val d = hypot(pos.x - centers[i].x, pos.y - centers[i].y)
                         if (d <= (if (wasDown) rExit else rEnter)) mask = mask or spec.mask
                     }
-                    // Adjacent midpoint chord zones (allows 1-thumb A+X, A+B, Y+X, Y+B)
                     val pairs = arrayOf(0 to 1, 0 to 2, 3 to 1, 3 to 2)
                     val rChordEnter = rBtn * 0.50f
                     val rChordExit = rBtn * 0.65f
@@ -1409,7 +1446,7 @@ private fun AbxyDiamond(
                         val wasChord = (prevMask and mPair) == mPair
                         val mx = (centers[i].x + centers[j].x) * 0.5f
                         val my = (centers[i].y + centers[j].y) * 0.5f
-                        val d = kotlin.math.hypot(pos.x - mx, pos.y - my)
+                        val d = hypot(pos.x - mx, pos.y - my)
                         if (d <= (if (wasChord) rChordExit else rChordEnter)) mask = mask or mPair
                     }
                     return mask
@@ -1452,30 +1489,38 @@ private fun AbxyDiamond(
         )
         positions.forEach { (align, spec) ->
             val pressed = (activeMask and spec.mask) != 0
-            val fg = if (pressed) spec.accent else FlipPadColors.TextPrimary
+            val fg = if (pressed) Color.White else spec.accent
             Box(
                 modifier = Modifier
                     .align(align)
                     .size(buttonSize)
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = spec.label
+                    }
                     .clip(RoundedCornerShape(50))
-                    .background(if (pressed) FlipPadColors.KeycapPressed else FlipPadColors.KeycapElevated)
-                    .border(if (pressed) 1.5.dp else 1.dp, if (pressed) spec.accent else FlipPadColors.BorderStrong, RoundedCornerShape(50)),
+                    .background(if (pressed) spec.accent else FlipPadColors.CeramicHi)
+                    .border(
+                        if (pressed) 2.dp else 1.25.dp,
+                        if (pressed) FlipPadColors.ChassisChannel else FlipPadColors.HairlineRule,
+                        RoundedCornerShape(50),
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 when (spec.glyph) {
                     FaceGlyphKind.TEXT -> Text(
                         text = spec.label,
                         color = fg,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Black,
-                        fontSize = 14.sp,
+                        fontFamily = HankenGroteskFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
                         maxLines = 1,
                         softWrap = false,
                     )
                     FaceGlyphKind.PS_CROSS -> Canvas(Modifier.size(16.dp)) {
                         val sw = 2.4.dp.toPx()
-                        drawLine(fg, Offset(2f, 2f), Offset(size.width - 2f, size.height - 2f), sw, androidx.compose.ui.graphics.StrokeCap.Round)
-                        drawLine(fg, Offset(size.width - 2f, 2f), Offset(2f, size.height - 2f), sw, androidx.compose.ui.graphics.StrokeCap.Round)
+                        drawLine(fg, Offset(2f, 2f), Offset(size.width - 2f, size.height - 2f), sw, StrokeCap.Round)
+                        drawLine(fg, Offset(size.width - 2f, 2f), Offset(2f, size.height - 2f), sw, StrokeCap.Round)
                     }
                     FaceGlyphKind.PS_CIRCLE -> Canvas(Modifier.size(16.dp)) {
                         drawCircle(fg, size.minDimension * 0.42f, style = Stroke(2.4.dp.toPx()))
@@ -1484,7 +1529,7 @@ private fun AbxyDiamond(
                         drawRect(fg, Offset(2f, 2f), Size(size.width - 4f, size.height - 4f), style = Stroke(2.4.dp.toPx()))
                     }
                     FaceGlyphKind.PS_TRIANGLE -> Canvas(Modifier.size(16.dp)) {
-                        val p = androidx.compose.ui.graphics.Path().apply {
+                        val p = Path().apply {
                             moveTo(size.width / 2f, 1.5f)
                             lineTo(size.width - 1.5f, size.height - 2f)
                             lineTo(1.5f, size.height - 2f)
@@ -1498,43 +1543,151 @@ private fun AbxyDiamond(
     }
 }
 
+/**
+ * Flagship `meris lvx` Recessed OLED Racing Instrument Cluster.
+ * Left/right vertical dot-matrix VU columns + steering angle arc + live degree/percentage brackets.
+ */
 @Composable
 private fun SteeringGaugeBar(
     angle: Float,
     angleDeg: Float = 0f,
+    presetTitle: String = "gt racing",
+    maxAngleDeg: Float = 42f,
+    isCompact: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val clamped = angle.coerceIn(-1f, 1f)
-    val barColor = when {
-        abs(clamped) >= 0.92f -> FlipPadColors.FlipperOrange
-        abs(clamped) >= 0.55f -> FlipPadColors.FlipperAmber
-        else -> FlipPadColors.StatusCyan
-    }
-    Box(
-        modifier = modifier
-            .height(20.dp)
-            .background(FlipPadColors.SurfaceCharcoal, RoundedCornerShape(3.dp))
-            .border(1.dp, FlipPadColors.BorderHairline, RoundedCornerShape(3.dp))
-            .padding(horizontal = 6.dp),
-        contentAlignment = Alignment.Center,
+    val leftVu = if (clamped < 0f) abs(clamped) else 0f
+    val rightVu = if (clamped > 0f) clamped else 0f
+    val needleColor = if (abs(clamped) >= 0.92f) FlipPadColors.LedAmberCore else FlipPadColors.OledInk
+    val rows = if (isCompact) 7 else 10
+
+    OledCavity(
+        modifier = modifier,
+        cornerRadius = 10.dp,
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = if (isCompact) 5.dp else 8.dp),
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val mid = size.width / 2f
-            drawLine(FlipPadColors.BorderStrong, Offset(mid, 2f), Offset(mid, size.height - 2f), 2f)
-            val barW = abs(clamped) * mid
-            val left = if (clamped >= 0f) mid else mid - barW
-            drawRect(
-                color = barColor.copy(alpha = 0.68f),
-                topLeft = Offset(left, 4f),
-                size = Size(barW, size.height - 8f),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            DotMatrixVuColumn(
+                level = leftVu,
+                columns = 3,
+                rows = rows,
+                dotSize = 3.dp,
+                dotGap = 2.dp,
+            )
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(if (isCompact) 2.dp else 4.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = presetTitle.lowercase(),
+                        color = FlipPadColors.OledInk,
+                        fontFamily = HankenGroteskFamily,
+                        fontWeight = FontWeight.Light,
+                        fontSize = if (isCompact) 15.sp else 20.sp,
+                        letterSpacing = (-0.3).sp,
+                        maxLines = 1,
+                    )
+                    OledBracketBox(
+                        text = "±${maxAngleDeg.roundToInt()}°",
+                        textColor = FlipPadColors.OledInkSecondary,
+                    )
+                }
+
+                // Vector steering arc inside OLED glass
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(if (isCompact) 18.dp else 26.dp),
+                ) {
+                    val arcW = minOf(size.width * 0.78f, 180.dp.toPx())
+                    val left = (size.width - arcW) / 2f
+                    val arcH = size.height * 1.45f
+                    val top = 2.dp.toPx()
+                    val strokeBg = Stroke(2.dp.toPx(), cap = StrokeCap.Round)
+                    drawArc(
+                        color = FlipPadColors.OledDotOff,
+                        startAngle = 200f,
+                        sweepAngle = 140f,
+                        useCenter = false,
+                        topLeft = Offset(left, top),
+                        size = Size(arcW, arcH),
+                        style = strokeBg,
+                    )
+                    // Center tick
+                    val cx = size.width / 2f
+                    drawLine(
+                        color = FlipPadColors.OledStroke,
+                        start = Offset(cx, 0f),
+                        end = Offset(cx, 6.dp.toPx()),
+                        strokeWidth = 1.5.dp.toPx(),
+                    )
+                    // Active deflection sweep
+                    val sweep = clamped * 70f
+                    if (abs(sweep) > 0.5f) {
+                        drawArc(
+                            color = needleColor,
+                            startAngle = 270f,
+                            sweepAngle = sweep,
+                            useCenter = false,
+                            topLeft = Offset(left, top),
+                            size = Size(arcW, arcH),
+                            style = Stroke(3.dp.toPx(), cap = StrokeCap.Round),
+                        )
+                    }
+                    // Needle dot on arc
+                    val needleRad = ((270f + sweep) * (PI / 180.0))
+                    val rx = arcW / 2f
+                    val ry = arcH / 2f
+                    val nx = cx + (cos(needleRad) * rx).toFloat()
+                    val ny = (top + ry) + (sin(needleRad) * ry).toFloat()
+                    drawCircle(
+                        color = if (abs(clamped) >= 0.92f) FlipPadColors.LedAmberCore else FlipPadColors.OledInk,
+                        radius = 3.6.dp.toPx(),
+                        center = Offset(nx, ny),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = String.format("%+.1f° steer", angleDeg),
+                        color = if (abs(clamped) >= 0.92f) FlipPadColors.OledAmber else FlipPadColors.OledInkSecondary,
+                        fontFamily = RedHatMonoFamily,
+                        fontSize = 10.5.sp,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                    )
+                    Text(
+                        text = String.format("%+d%% lock", (clamped * 100f).roundToInt()),
+                        color = FlipPadColors.OledMicro,
+                        fontFamily = RedHatMonoFamily,
+                        fontSize = 10.5.sp,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                    )
+                }
+            }
+
+            DotMatrixVuColumn(
+                level = rightVu,
+                columns = 3,
+                rows = rows,
+                dotSize = 3.dp,
+                dotGap = 2.dp,
             )
         }
-        Text(
-            text = "STEER ${String.format("%+d° • %+d%%", angleDeg.roundToInt(), (clamped * 100).roundToInt())}",
-            color = FlipPadColors.TextPrimary,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 8.sp,
-        )
     }
 }

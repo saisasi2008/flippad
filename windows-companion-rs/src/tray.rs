@@ -535,7 +535,8 @@ mod platform {
                 continue;
             }
             let mut cmd = std::process::Command::new(&candidate);
-            cmd.arg(format!("--app={url}")).arg("--window-size=470,660");
+            cmd.arg(format!("--app={url}"))
+                .arg("--window-size=1020,640");
             if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
                 let profile_dir = PathBuf::from(local_app_data)
                     .join("FlipPad")

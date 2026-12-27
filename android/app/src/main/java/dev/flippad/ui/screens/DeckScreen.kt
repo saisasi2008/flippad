@@ -1,5 +1,6 @@
 package dev.flippad.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -8,11 +9,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,6 +47,7 @@ import androidx.compose.material.icons.rounded.Tab
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -51,11 +55,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,7 +68,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,36 +78,44 @@ import dev.flippad.domain.MacroPreset
 import dev.flippad.domain.MacroStep
 import dev.flippad.domain.PerAppMacroProfiles
 import dev.flippad.domain.TargetOs
-import dev.flippad.ui.components.HardwareCard
+import dev.flippad.ui.components.CeramicPanel
+import dev.flippad.ui.components.DotMatrixVuColumn
 import dev.flippad.ui.components.MicroBadge
+import dev.flippad.ui.components.OledBracketBox
+import dev.flippad.ui.components.OledCavity
+import dev.flippad.ui.components.SilkscreenRule
 import dev.flippad.ui.components.TactileButton
 import dev.flippad.ui.theme.FlipPadColors
+import dev.flippad.ui.theme.HankenGroteskFamily
+import dev.flippad.ui.theme.RedHatMonoFamily
+import kotlinx.coroutines.delay
 import java.util.UUID
 
 private data class DeckAction(
     val label: String,
     val cmd: String,
     val icon: ImageVector,
-    val accent: Color = FlipPadColors.FlipperOrange,
+    val accent: Color = FlipPadColors.InkPrimary,
+    val showLedDot: Boolean = false,
 )
 
 private val deckActions = listOf(
     DeckAction("VOL-", "vol_down", Icons.AutoMirrored.Rounded.VolumeDown),
     DeckAction("VOL+", "vol_up", Icons.AutoMirrored.Rounded.VolumeUp),
-    DeckAction("MUTE", "mute", Icons.AutoMirrored.Rounded.VolumeOff, FlipPadColors.FlipperAmber),
+    DeckAction("MUTE", "mute", Icons.AutoMirrored.Rounded.VolumeOff, FlipPadColors.AmberInkCeramic, showLedDot = true),
     DeckAction("PREV", "prev", Icons.Rounded.FastRewind),
-    DeckAction("PLAY", "play_pause", Icons.Rounded.PlayArrow, FlipPadColors.StatusGreen),
+    DeckAction("PLAY", "play_pause", Icons.Rounded.PlayArrow, FlipPadColors.StatusOkCeramic, showLedDot = true),
     DeckAction("NEXT", "next", Icons.Rounded.FastForward),
     DeckAction("BRI-", "bright_down", Icons.Rounded.BrightnessLow),
     DeckAction("BRI+", "bright_up", Icons.Rounded.BrightnessHigh),
-    DeckAction("LOCK", "lock", Icons.Rounded.Lock, FlipPadColors.StatusRed),
+    DeckAction("LOCK", "lock", Icons.Rounded.Lock, FlipPadColors.StatusErrCeramic, showLedDot = true),
     DeckAction("DESK", "desktop", Icons.Rounded.DesktopWindows),
     DeckAction("TASK", "taskmgr", Icons.Rounded.Memory),
     DeckAction("ALT+TB", "alttab", Icons.Rounded.SwapHoriz),
-    DeckAction("SHOT", "screenshot", Icons.Rounded.Screenshot, FlipPadColors.StatusCyan),
-    DeckAction("CLOSE", "close_tab", Icons.Rounded.Close, FlipPadColors.FlipperAmber),
+    DeckAction("SHOT", "screenshot", Icons.Rounded.Screenshot, FlipPadColors.StatusCyanCeramic),
+    DeckAction("CLOSE", "close_tab", Icons.Rounded.Close, FlipPadColors.AmberInkCeramic),
     DeckAction("NEWTAB", "new_tab", Icons.Rounded.Tab),
-    DeckAction("SLEEP", "sleep", Icons.Rounded.NightsStay, FlipPadColors.StatusRed),
+    DeckAction("SLEEP", "sleep", Icons.Rounded.NightsStay, FlipPadColors.StatusErrCeramic),
 )
 
 private val dslChips = listOf(
@@ -145,11 +156,20 @@ fun DeckScreen(
     var manualProfileId by remember { mutableStateOf<String?>(null) }
     var timerSeconds by remember { mutableIntStateOf(0) }
     var timerRunning by remember { mutableStateOf(false) }
+    var pulseLevel by remember { mutableFloatStateOf(0f) }
+
     val shownAppProfile = remember(activeAppProfile, manualProfileId) {
         if (manualProfileId != null) {
             PerAppMacroProfiles.profiles.firstOrNull { it.id == manualProfileId }
         } else {
             activeAppProfile
+        }
+    }
+
+    LaunchedEffect(pulseLevel) {
+        if (pulseLevel > 0f) {
+            delay(90L)
+            pulseLevel = 0f
         }
     }
 
@@ -164,17 +184,75 @@ fun DeckScreen(
         }
     }
 
+    fun triggerPulse() {
+        pulseLevel = 0.92f
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(FlipPadColors.BgObsidian)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        HardwareCard(
-            title = "Laptop Deck",
-            trailing = { MicroBadge(text = targetOs.name, textColor = FlipPadColors.FlipperAmber) },
+        // Recessed OLED Deck Status Strip
+        OledCavity(
+            modifier = Modifier.fillMaxWidth(),
+            cornerRadius = 10.dp,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    DotMatrixVuColumn(
+                        level = pulseLevel,
+                        columns = 2,
+                        rows = 8,
+                        dotSize = 2.5.dp,
+                        dotGap = 1.5.dp,
+                    )
+                    Column {
+                        Text(
+                            text = "macro deck",
+                            color = FlipPadColors.OledInk,
+                            fontFamily = HankenGroteskFamily,
+                            fontWeight = FontWeight.Light,
+                            fontSize = 20.sp,
+                            letterSpacing = (-0.25).sp,
+                        )
+                        Text(
+                            text = "${targetOs.name.lowercase()}  •  ${customMacros.size} custom",
+                            color = FlipPadColors.OledMicro,
+                            fontFamily = RedHatMonoFamily,
+                            fontSize = 10.5.sp,
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    if (timerSeconds > 0) {
+                        OledBracketBox(
+                            text = "%02d:%02d".format(timerSeconds / 60, timerSeconds % 60),
+                            textColor = if (timerRunning) FlipPadColors.StatusOkOled else FlipPadColors.OledAmber,
+                            strokeColor = if (timerRunning) FlipPadColors.StatusOkOled else FlipPadColors.OledAmber,
+                        )
+                    }
+                    OledBracketBox(
+                        text = shownAppProfile?.label ?: "AUTO",
+                        textColor = if (shownAppProfile != null) FlipPadColors.OledInk else FlipPadColors.OledInkSecondary,
+                    )
+                }
+            }
+        }
+
+        // 16-Action Laptop Deck Ceramic Module
+        CeramicPanel(
+            title = "laptop deck",
+            trailing = { MicroBadge(text = targetOs.name, textColor = FlipPadColors.AmberInkCeramic) },
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 deckActions.chunked(4).forEach { row ->
@@ -183,10 +261,18 @@ fun DeckScreen(
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         row.forEach { action ->
-                            DeckTile(
-                                action = action,
+                            TactileButton(
+                                label = action.label,
+                                icon = action.icon,
+                                iconTint = action.accent,
+                                ledColor = if (action.showLedDot) FlipPadColors.LedOff else null,
+                                onClick = {
+                                    triggerPulse()
+                                    onSystemCommand(action.cmd)
+                                },
                                 hapticsEnabled = hapticsEnabled,
-                                onClick = { onSystemCommand(action.cmd) },
+                                height = 50.dp,
+                                fontSize = 10.5.sp,
                                 modifier = Modifier.weight(1f),
                             )
                         }
@@ -195,109 +281,112 @@ fun DeckScreen(
             }
         }
 
-        // Clipboard Bridge + Presenter Mode
-        HardwareCard(
-            title = "Clipboard & Presenter",
+        // Clipboard Bridge & Presenter Module
+        CeramicPanel(
+            title = "clipboard & presenter",
             trailing = {
-                val timerLabel = if (timerSeconds > 0) {
+                val badge = if (timerSeconds > 0) {
                     "%02d:%02d".format(timerSeconds / 60, timerSeconds % 60)
+                } else if (presenterExpanded) {
+                    "SLIDES ON"
                 } else {
-                    if (presenterExpanded) "SLIDES ON" else "PRO TOOLS"
+                    "READY"
                 }
                 MicroBadge(
-                    text = timerLabel,
-                    textColor = if (timerRunning) FlipPadColors.StatusGreen else FlipPadColors.StatusCyan,
+                    text = badge,
+                    textColor = if (timerRunning) FlipPadColors.StatusOkCeramic else FlipPadColors.InkSecondary,
                 )
             },
         ) {
+            SilkscreenRule(label = "clipboard")
+            Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 TactileButton(
                     label = "TYPE CLIPBOARD",
-                    active = true,
-                    accent = FlipPadColors.FlipperOrange,
+                    enamelFill = true,
                     onClick = {
+                        triggerPulse()
                         val text = clipboard.getText()?.text.orEmpty()
                         onTypeClipboard(text)
                     },
                     hapticsEnabled = hapticsEnabled,
-                    height = 36.dp,
-                    fontSize = 9.sp,
+                    height = 44.dp,
+                    fontSize = 10.5.sp,
                     modifier = Modifier.weight(1.2f),
                 )
                 TactileButton(
                     label = if (presenterExpanded) "HIDE SLIDES" else "PRESENTER",
                     active = presenterExpanded,
-                    accent = FlipPadColors.StatusCyan,
+                    ledColor = if (presenterExpanded) FlipPadColors.LedAmberCore else FlipPadColors.LedOff,
                     onClick = { presenterExpanded = !presenterExpanded },
                     hapticsEnabled = hapticsEnabled,
-                    height = 36.dp,
-                    fontSize = 9.sp,
+                    height = 44.dp,
+                    fontSize = 10.5.sp,
                     modifier = Modifier.weight(1f),
                 )
             }
-            if (presenterExpanded) {
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    TactileButton(
-                        label = "◀ PREV SLIDE",
-                        onClick = { onQuickChip("{Left}") },
-                        hapticsEnabled = hapticsEnabled,
-                        height = 48.dp,
-                        fontSize = 11.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TactileButton(
-                        label = "NEXT SLIDE ▶",
-                        active = true,
-                        accent = FlipPadColors.StatusGreen,
-                        onClick = { onQuickChip("{Right}") },
-                        hapticsEnabled = hapticsEnabled,
-                        height = 48.dp,
-                        fontSize = 11.sp,
-                        modifier = Modifier.weight(1.2f),
-                    )
-                }
-                Spacer(Modifier.height(5.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    TactileButton(label = "F5 START", onClick = { onQuickChip("{F5}") }, hapticsEnabled = hapticsEnabled, height = 32.dp, fontSize = 9.sp, modifier = Modifier.weight(1f))
-                    TactileButton(label = "B BLANK", onClick = { onQuickChip("{B}") }, hapticsEnabled = hapticsEnabled, height = 32.dp, fontSize = 9.sp, modifier = Modifier.weight(1f))
-                    TactileButton(label = "ESC END", onClick = { onQuickChip("{Esc}") }, hapticsEnabled = hapticsEnabled, height = 32.dp, fontSize = 9.sp, modifier = Modifier.weight(1f))
-                }
-                Spacer(Modifier.height(5.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    TactileButton(label = "5M", onClick = { timerSeconds = 300; timerRunning = true }, hapticsEnabled = hapticsEnabled, height = 28.dp, fontSize = 9.sp, modifier = Modifier.weight(1f))
-                    TactileButton(label = "10M", onClick = { timerSeconds = 600; timerRunning = true }, hapticsEnabled = hapticsEnabled, height = 28.dp, fontSize = 9.sp, modifier = Modifier.weight(1f))
-                    TactileButton(label = "15M", onClick = { timerSeconds = 900; timerRunning = true }, hapticsEnabled = hapticsEnabled, height = 28.dp, fontSize = 9.sp, modifier = Modifier.weight(1f))
-                    TactileButton(
-                        label = if (timerRunning) "PAUSE" else "RESET",
-                        accent = FlipPadColors.FlipperAmber,
-                        onClick = {
-                            if (timerRunning) timerRunning = false else timerSeconds = 0
-                        },
-                        hapticsEnabled = hapticsEnabled,
-                        height = 28.dp,
-                        fontSize = 9.sp,
-                        modifier = Modifier.weight(1.1f),
-                    )
+            AnimatedVisibility(visible = presenterExpanded) {
+                Column(modifier = Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SilkscreenRule(label = "slides")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        TactileButton(
+                            label = "PREV SLIDE",
+                            icon = Icons.Rounded.FastRewind,
+                            onClick = { triggerPulse(); onQuickChip("{Left}") },
+                            hapticsEnabled = hapticsEnabled,
+                            height = 48.dp,
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TactileButton(
+                            label = "NEXT SLIDE",
+                            icon = Icons.Rounded.FastForward,
+                            enamelFill = true,
+                            onClick = { triggerPulse(); onQuickChip("{Right}") },
+                            hapticsEnabled = hapticsEnabled,
+                            height = 48.dp,
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1.2f),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        TactileButton("F5 START", { triggerPulse(); onQuickChip("{F5}") }, Modifier.weight(1f), hapticsEnabled = hapticsEnabled, height = 40.dp, fontSize = 10.5.sp)
+                        TactileButton("B BLANK", { triggerPulse(); onQuickChip("{B}") }, Modifier.weight(1f), hapticsEnabled = hapticsEnabled, height = 40.dp, fontSize = 10.5.sp)
+                        TactileButton("ESC END", { triggerPulse(); onQuickChip("{Esc}") }, Modifier.weight(1f), hapticsEnabled = hapticsEnabled, height = 40.dp, fontSize = 10.5.sp)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        TactileButton("5M", { timerSeconds = 300; timerRunning = true }, Modifier.weight(1f), hapticsEnabled = hapticsEnabled, height = 40.dp, fontSize = 10.5.sp)
+                        TactileButton("10M", { timerSeconds = 600; timerRunning = true }, Modifier.weight(1f), hapticsEnabled = hapticsEnabled, height = 40.dp, fontSize = 10.5.sp)
+                        TactileButton("15M", { timerSeconds = 900; timerRunning = true }, Modifier.weight(1f), hapticsEnabled = hapticsEnabled, height = 40.dp, fontSize = 10.5.sp)
+                        TactileButton(
+                            label = if (timerRunning) "PAUSE" else "RESET",
+                            active = timerRunning,
+                            onClick = { if (timerRunning) timerRunning = false else timerSeconds = 0 },
+                            hapticsEnabled = hapticsEnabled,
+                            height = 40.dp,
+                            fontSize = 10.5.sp,
+                            modifier = Modifier.weight(1.1f),
+                        )
+                    }
                 }
             }
         }
 
-        // Context-Aware Per-App Macro Profiles (auto-switches from PC foreground telemetry)
-        HardwareCard(
-            title = "App Macro Profiles",
+        // Per-App Macro Profiles
+        CeramicPanel(
+            title = "app macro profiles",
             trailing = {
                 val badge = when {
                     manualProfileId != null -> shownAppProfile?.label ?: "MANUAL"
@@ -307,7 +396,7 @@ fun DeckScreen(
                 }
                 MicroBadge(
                     text = badge,
-                    textColor = if (shownAppProfile != null) FlipPadColors.StatusGreen else FlipPadColors.TextMuted,
+                    textColor = if (shownAppProfile != null) FlipPadColors.StatusOkCeramic else FlipPadColors.InkMuted,
                 )
             },
         ) {
@@ -318,29 +407,27 @@ fun DeckScreen(
                 TactileButton(
                     label = "AUTO",
                     active = manualProfileId == null,
-                    accent = FlipPadColors.StatusCyan,
                     onClick = { manualProfileId = null },
                     hapticsEnabled = hapticsEnabled,
-                    height = 28.dp,
-                    fontSize = 8.sp,
+                    height = 40.dp,
+                    fontSize = 10.5.sp,
                     modifier = Modifier.weight(1f),
                 )
                 PerAppMacroProfiles.profiles.forEach { profile ->
                     TactileButton(
                         label = profile.label,
                         active = manualProfileId == profile.id || (manualProfileId == null && activeAppProfile?.id == profile.id),
-                        accent = FlipPadColors.FlipperOrange,
                         onClick = { manualProfileId = profile.id },
                         hapticsEnabled = hapticsEnabled,
-                        height = 28.dp,
-                        fontSize = 8.sp,
+                        height = 40.dp,
+                        fontSize = 10.5.sp,
                         modifier = Modifier.weight(1f),
                     )
                 }
             }
             if (shownAppProfile != null) {
-                Spacer(Modifier.height(6.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Spacer(Modifier.height(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     shownAppProfile.macros.chunked(2).forEach { row ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -349,12 +436,10 @@ fun DeckScreen(
                             row.forEach { macro ->
                                 TactileButton(
                                     label = macro.name.uppercase(),
-                                    active = false,
-                                    accent = FlipPadColors.StatusGreen,
-                                    onClick = { onRunMacro(macro) },
+                                    onClick = { triggerPulse(); onRunMacro(macro) },
                                     hapticsEnabled = hapticsEnabled,
-                                    height = 34.dp,
-                                    fontSize = 9.sp,
+                                    height = 42.dp,
+                                    fontSize = 10.5.sp,
                                     modifier = Modifier.weight(1f),
                                 )
                             }
@@ -363,29 +448,30 @@ fun DeckScreen(
                     }
                 }
             } else {
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "Connect via Wi-Fi to auto-detect VS Code, Chrome, PowerPoint, or VLC — or tap a profile above.",
-                    color = FlipPadColors.TextMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 9.sp,
+                    text = "Connect via Wi-Fi to auto-detect VS Code, Chrome, PowerPoint, or VLC — or pick a profile above.",
+                    color = FlipPadColors.InkSecondary,
+                    fontFamily = HankenGroteskFamily,
+                    fontSize = 12.sp,
                 )
             }
         }
 
-        HardwareCard(
-            title = "Macro Studio",
+        // Macro Studio
+        CeramicPanel(
+            title = "macro studio",
             trailing = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SmallHeaderAction("EXPORT", Icons.Rounded.Upload) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    HeaderChip("EXP", Icons.Rounded.Upload) {
                         exportText = onExportJson()
                         showExportDialog = true
                     }
-                    SmallHeaderAction("IMPORT", Icons.Rounded.Download) {
+                    HeaderChip("IMP", Icons.Rounded.Download) {
                         importText = clipboard.getText()?.text.orEmpty()
                         showImportDialog = true
                     }
-                    SmallHeaderAction("NEW", Icons.Rounded.Add) {
+                    HeaderChip("NEW", Icons.Rounded.Add) {
                         editingMacro = null
                         showMacroModal = true
                     }
@@ -393,21 +479,15 @@ fun DeckScreen(
             },
         ) {
             if (customMacros.isNotEmpty()) {
-                Text(
-                    text = "CUSTOM (${customMacros.size})",
-                    color = FlipPadColors.FlipperAmber,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 9.sp,
-                )
-                Spacer(Modifier.height(4.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                SilkscreenRule(label = "custom (${customMacros.size})")
+                Spacer(Modifier.height(6.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     customMacros.forEach { macro ->
                         MacroRow(
                             macro = macro,
                             isCustom = true,
                             hapticsEnabled = hapticsEnabled,
-                            onRun = { onRunMacro(macro) },
+                            onRun = { triggerPulse(); onRunMacro(macro) },
                             onEdit = {
                                 editingMacro = macro
                                 showMacroModal = true
@@ -419,23 +499,16 @@ fun DeckScreen(
                 Spacer(Modifier.height(10.dp))
             }
 
-            Text(
-                text = "BUILT-IN PRESETS",
-                color = FlipPadColors.TextMuted,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                fontSize = 9.sp,
-            )
-            Spacer(Modifier.height(4.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            SilkscreenRule(label = "built-in presets")
+            Spacer(Modifier.height(6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 builtInMacros.forEach { macro ->
                     MacroRow(
                         macro = macro,
                         isCustom = false,
                         hapticsEnabled = hapticsEnabled,
-                        onRun = { onRunMacro(macro) },
+                        onRun = { triggerPulse(); onRunMacro(macro) },
                         onEdit = {
-                            // Clone built-in into editable custom macro
                             editingMacro = macro.copy(id = "", isBuiltIn = false, name = "${macro.name} (Copy)")
                             showMacroModal = true
                         },
@@ -461,9 +534,10 @@ fun DeckScreen(
     if (showExportDialog) {
         AlertDialog(
             onDismissRequest = { showExportDialog = false },
-            containerColor = FlipPadColors.SurfaceCharcoal,
+            containerColor = FlipPadColors.Ceramic,
+            titleContentColor = FlipPadColors.InkPrimary,
             title = {
-                Text("Export JSON", fontFamily = FontFamily.Monospace, color = FlipPadColors.FlipperOrange, fontSize = 14.sp)
+                Text("Export JSON", fontFamily = HankenGroteskFamily, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
             },
             text = {
                 OutlinedTextField(
@@ -471,10 +545,12 @@ fun DeckScreen(
                     onValueChange = {},
                     readOnly = true,
                     maxLines = 10,
-                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = FlipPadColors.TextPrimary),
+                    textStyle = TextStyle(fontFamily = RedHatMonoFamily, fontSize = 11.sp, color = FlipPadColors.InkPrimary),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = FlipPadColors.FlipperOrange,
-                        unfocusedBorderColor = FlipPadColors.BorderStrong,
+                        focusedBorderColor = FlipPadColors.InkPrimary,
+                        unfocusedBorderColor = FlipPadColors.HairlineRule,
+                        focusedContainerColor = FlipPadColors.CeramicLo,
+                        unfocusedContainerColor = FlipPadColors.CeramicLo,
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -487,14 +563,14 @@ fun DeckScreen(
                         showExportDialog = false
                     },
                 ) {
-                    Icon(Icons.Rounded.ContentCopy, null, tint = FlipPadColors.FlipperOrange, modifier = Modifier.size(14.dp))
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy JSON", tint = FlipPadColors.AmberInkCeramic, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("COPY", color = FlipPadColors.FlipperOrange, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    Text("COPY", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showExportDialog = false }) {
-                    Text("CLOSE", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace)
+                    Text("CLOSE", color = FlipPadColors.InkSecondary, fontFamily = HankenGroteskFamily)
                 }
             },
         )
@@ -503,20 +579,23 @@ fun DeckScreen(
     if (showImportDialog) {
         AlertDialog(
             onDismissRequest = { showImportDialog = false },
-            containerColor = FlipPadColors.SurfaceCharcoal,
+            containerColor = FlipPadColors.Ceramic,
+            titleContentColor = FlipPadColors.InkPrimary,
             title = {
-                Text("Import JSON", fontFamily = FontFamily.Monospace, color = FlipPadColors.FlipperOrange, fontSize = 14.sp)
+                Text("Import JSON", fontFamily = HankenGroteskFamily, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
             },
             text = {
                 OutlinedTextField(
                     value = importText,
                     onValueChange = { importText = it },
-                    placeholder = { Text("Paste FlipPad JSON export...", fontFamily = FontFamily.Monospace, fontSize = 10.sp) },
+                    placeholder = { Text("Paste FlipPad JSON export...", fontFamily = RedHatMonoFamily, fontSize = 11.sp) },
                     maxLines = 10,
-                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = FlipPadColors.TextPrimary),
+                    textStyle = TextStyle(fontFamily = RedHatMonoFamily, fontSize = 11.sp, color = FlipPadColors.InkPrimary),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = FlipPadColors.FlipperOrange,
-                        unfocusedBorderColor = FlipPadColors.BorderStrong,
+                        focusedBorderColor = FlipPadColors.InkPrimary,
+                        unfocusedBorderColor = FlipPadColors.HairlineRule,
+                        focusedContainerColor = FlipPadColors.CeramicLo,
+                        unfocusedContainerColor = FlipPadColors.CeramicLo,
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -529,12 +608,12 @@ fun DeckScreen(
                         if (ok) showImportDialog = false
                     },
                 ) {
-                    Text("IMPORT", color = FlipPadColors.FlipperOrange, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    Text("IMPORT", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showImportDialog = false }) {
-                    Text("CANCEL", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace)
+                    Text("CANCEL", color = FlipPadColors.InkSecondary, fontFamily = HankenGroteskFamily)
                 }
             },
         )
@@ -542,47 +621,29 @@ fun DeckScreen(
 }
 
 @Composable
-private fun DeckTile(
-    action: DeckAction,
-    hapticsEnabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    TactileButton(
-        label = action.label,
-        icon = action.icon,
-        iconTint = action.accent,
-        onClick = onClick,
-        hapticsEnabled = hapticsEnabled,
-        height = 50.dp,
-        fontSize = 9.sp,
-        modifier = modifier,
-    )
-}
-
-@Composable
-private fun SmallHeaderAction(
+private fun HeaderChip(
     label: String,
     icon: ImageVector,
     onClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(3.dp))
-            .background(FlipPadColors.KeycapElevated)
-            .border(1.dp, FlipPadColors.BorderStrong, RoundedCornerShape(3.dp))
+            .heightIn(min = 34.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(FlipPadColors.CeramicHi)
+            .border(1.dp, FlipPadColors.HairlineRule, RoundedCornerShape(6.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 3.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, contentDescription = label, tint = FlipPadColors.FlipperOrange, modifier = Modifier.size(12.dp))
+        Icon(icon, contentDescription = label, tint = FlipPadColors.AmberInkCeramic, modifier = Modifier.size(13.dp))
         Spacer(Modifier.width(3.dp))
         Text(
             text = label,
-            color = FlipPadColors.TextPrimary,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 9.sp,
+            color = FlipPadColors.InkPrimary,
+            fontFamily = HankenGroteskFamily,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 10.5.sp,
             maxLines = 1,
             softWrap = false,
         )
@@ -601,63 +662,67 @@ private fun MacroRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(FlipPadColors.BgObsidian, RoundedCornerShape(3.dp))
-            .border(1.dp, FlipPadColors.BorderHairline, RoundedCornerShape(3.dp))
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = macro.name,
-                    color = FlipPadColors.TextPrimary,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 11.sp,
+                    color = FlipPadColors.InkPrimary,
+                    fontFamily = HankenGroteskFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 MicroBadge(
                     text = macro.category.uppercase().take(6),
-                    textColor = if (isCustom) FlipPadColors.FlipperOrange else FlipPadColors.TextMuted,
+                    textColor = if (isCustom) FlipPadColors.AmberInkCeramic else FlipPadColors.InkMuted,
                 )
             }
             Text(
                 text = macro.sequence,
-                color = FlipPadColors.TextMuted,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 9.sp,
+                color = FlipPadColors.InkSecondary,
+                fontFamily = RedHatMonoFamily,
+                fontSize = 10.5.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        Icon(
-            imageVector = Icons.Rounded.Edit,
-            contentDescription = "Edit macro",
-            tint = FlipPadColors.TextMuted,
-            modifier = Modifier
-                .size(20.dp)
-                .clickable(onClick = onEdit),
-        )
-        if (isCustom) {
+        IconButton(
+            onClick = onEdit,
+            modifier = Modifier.size(40.dp),
+        ) {
             Icon(
-                imageVector = Icons.Rounded.Delete,
-                contentDescription = "Delete macro",
-                tint = FlipPadColors.StatusRed.copy(alpha = 0.8f),
-                modifier = Modifier
-                    .size(20.dp)
-                    .clickable(onClick = onDelete),
+                imageVector = Icons.Rounded.Edit,
+                contentDescription = "Edit macro ${macro.name}",
+                tint = FlipPadColors.InkSecondary,
+                modifier = Modifier.size(18.dp),
             )
+        }
+        if (isCustom) {
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.size(40.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Delete,
+                    contentDescription = "Delete macro ${macro.name}",
+                    tint = FlipPadColors.StatusErrCeramic,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
         TactileButton(
             label = "RUN",
             active = true,
             onClick = onRun,
             hapticsEnabled = hapticsEnabled,
-            height = 30.dp,
-            fontSize = 9.sp,
-            modifier = Modifier.width(46.dp),
+            height = 40.dp,
+            fontSize = 10.5.sp,
+            modifier = Modifier.width(52.dp),
         )
     }
 }
@@ -677,14 +742,15 @@ private fun MacroEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = FlipPadColors.SurfaceCharcoal,
+        containerColor = FlipPadColors.Ceramic,
+        titleContentColor = FlipPadColors.InkPrimary,
         title = {
             Text(
-                text = if (initial?.id.isNullOrEmpty()) "NEW MACRO" else "EDIT MACRO",
-                color = FlipPadColors.FlipperOrange,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                fontSize = 14.sp,
+                text = if (initial?.id.isNullOrEmpty()) "New Macro" else "Edit Macro",
+                color = FlipPadColors.InkPrimary,
+                fontFamily = HankenGroteskFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 17.sp,
             )
         },
         text = {
@@ -695,47 +761,48 @@ private fun MacroEditorDialog(
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("Name", fontFamily = FontFamily.Monospace, fontSize = 10.sp) },
+                    label = { Text("Name", fontFamily = HankenGroteskFamily, fontSize = 11.5.sp) },
                     singleLine = true,
-                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = FlipPadColors.TextPrimary),
+                    textStyle = TextStyle(fontFamily = HankenGroteskFamily, fontSize = 13.sp, color = FlipPadColors.InkPrimary),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = FlipPadColors.FlipperOrange,
-                        unfocusedBorderColor = FlipPadColors.BorderStrong,
+                        focusedBorderColor = FlipPadColors.InkPrimary,
+                        unfocusedBorderColor = FlipPadColors.HairlineRule,
+                        focusedContainerColor = FlipPadColors.CeramicLo,
+                        unfocusedContainerColor = FlipPadColors.CeramicLo,
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = category,
                     onValueChange = { category = it },
-                    label = { Text("Category", fontFamily = FontFamily.Monospace, fontSize = 10.sp) },
+                    label = { Text("Category", fontFamily = HankenGroteskFamily, fontSize = 11.5.sp) },
                     singleLine = true,
-                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = FlipPadColors.TextPrimary),
+                    textStyle = TextStyle(fontFamily = HankenGroteskFamily, fontSize = 13.sp, color = FlipPadColors.InkPrimary),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = FlipPadColors.FlipperOrange,
-                        unfocusedBorderColor = FlipPadColors.BorderStrong,
+                        focusedBorderColor = FlipPadColors.InkPrimary,
+                        unfocusedBorderColor = FlipPadColors.HairlineRule,
+                        focusedContainerColor = FlipPadColors.CeramicLo,
+                        unfocusedContainerColor = FlipPadColors.CeramicLo,
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = sequence,
                     onValueChange = { sequence = it },
-                    label = { Text("Bracket DSL Sequence", fontFamily = FontFamily.Monospace, fontSize = 10.sp) },
-                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = FlipPadColors.FlipperAmber),
+                    label = { Text("Bracket DSL Sequence", fontFamily = HankenGroteskFamily, fontSize = 11.5.sp) },
+                    textStyle = TextStyle(fontFamily = RedHatMonoFamily, fontSize = 11.5.sp, color = FlipPadColors.AmberInkCeramic),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = FlipPadColors.FlipperOrange,
-                        unfocusedBorderColor = FlipPadColors.BorderStrong,
+                        focusedBorderColor = FlipPadColors.InkPrimary,
+                        unfocusedBorderColor = FlipPadColors.HairlineRule,
+                        focusedContainerColor = FlipPadColors.CeramicLo,
+                        unfocusedContainerColor = FlipPadColors.CeramicLo,
                     ),
                     minLines = 2,
                     maxLines = 4,
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                Text(
-                    text = "QUICK INSERT",
-                    color = FlipPadColors.TextMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 9.sp,
-                )
+                SilkscreenRule(label = "quick insert")
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -743,36 +810,29 @@ private fun MacroEditorDialog(
                     dslChips.forEach { chip ->
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(3.dp))
-                                .background(FlipPadColors.KeycapElevated)
-                                .border(1.dp, FlipPadColors.BorderHairline, RoundedCornerShape(3.dp))
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(FlipPadColors.CeramicHi)
+                                .border(1.dp, FlipPadColors.HairlineRule, RoundedCornerShape(5.dp))
                                 .clickable { sequence += chip }
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
                         ) {
-                            Text(chip, color = FlipPadColors.TextPrimary, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                            Text(chip, color = FlipPadColors.InkPrimary, fontFamily = RedHatMonoFamily, fontSize = 10.5.sp)
                         }
                     }
                 }
 
-                // Live step preview
-                Text(
-                    text = "PREVIEW (${parsedSteps.size} steps)",
-                    color = FlipPadColors.StatusGreen,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 9.sp,
-                )
+                SilkscreenRule(label = "preview (${parsedSteps.size})")
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     parsedSteps.forEach { step ->
                         val (tag, col) = when (step) {
-                            is MacroStep.KeyCombo -> "KEY(${step.usages.size})" to FlipPadColors.FlipperOrange
-                            is MacroStep.TypeText -> "TXT\"${step.text.take(8)}\"" to FlipPadColors.TextPrimary
-                            is MacroStep.DelayMs -> "WAIT ${step.millis}ms" to FlipPadColors.FlipperAmber
-                            is MacroStep.Consumer -> "MEDIA ${step.control.label}" to FlipPadColors.StatusCyan
-                            is MacroStep.MouseClick -> "CLICK" to FlipPadColors.StatusGreen
+                            is MacroStep.KeyCombo -> "KEY(${step.usages.size})" to FlipPadColors.AmberInkCeramic
+                            is MacroStep.TypeText -> "TXT\"${step.text.take(8)}\"" to FlipPadColors.InkPrimary
+                            is MacroStep.DelayMs -> "WAIT ${step.millis}ms" to FlipPadColors.StatusWarnCeramic
+                            is MacroStep.Consumer -> "MEDIA ${step.control.label}" to FlipPadColors.StatusCyanCeramic
+                            is MacroStep.MouseClick -> "CLICK" to FlipPadColors.StatusOkCeramic
                         }
                         MicroBadge(text = tag, textColor = col)
                     }
@@ -795,12 +855,12 @@ private fun MacroEditorDialog(
                     )
                 },
             ) {
-                Text("SAVE", color = FlipPadColors.FlipperOrange, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                Text("SAVE", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("CANCEL", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace)
+                Text("CANCEL", color = FlipPadColors.InkSecondary, fontFamily = HankenGroteskFamily)
             }
         },
     )

@@ -1578,7 +1578,7 @@
           clearAlert();
           setStatus('ok', 'WEB');
           $('authBanner')?.classList.add('hidden');
-          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.7'})`;
+          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.8'})`;
           if ($('pairStatus')) $('pairStatus').textContent = status;
           logDiag('WS', status);
           send({ t: 'telemetry' });
@@ -1696,7 +1696,7 @@
       const info = await res.json();
       activeHostInfo = info;
       if ($('infoHost')) $('infoHost').textContent = info.hostName || '-';
-      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.7'}`;
+      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.8'}`;
       if ($('infoLan')) $('infoLan').textContent = (info.lanIps && info.lanIps.length) ? info.lanIps.join(', ') : '-';
       if ($('infoTs')) $('infoTs').textContent = info.tailscaleIp || 'Not detected';
       if ($('infoGamepad')) $('infoGamepad').textContent = info.vigem ? `ViGEmBus (${info.gamepadMode})` : `Keyboard (${info.gamepadMode})`;
@@ -1766,8 +1766,38 @@
   }
 
   // ===== Tab Navigation =====
+  const OLED_MODE_TITLES = {
+    pad: 'air mouse',
+    game: 'gamepad',
+    key: 'keyboard',
+    deck: 'macro deck',
+    link: 'link host',
+    settings: 'settings',
+  };
+  let lastActiveTab = 'pad';
+  let oledSwapTimer = null;
+  function setOledModeTitle(label) {
+    const node = $('oledModeTitle');
+    if (!node || node.textContent === label) return;
+    if (oledSwapTimer) {
+      clearTimeout(oledSwapTimer);
+      oledSwapTimer = null;
+    }
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      node.textContent = label;
+      node.classList.remove('oled-swap');
+      return;
+    }
+    node.textContent = label;
+    node.classList.add('oled-swap');
+    oledSwapTimer = setTimeout(() => {
+      node.classList.remove('oled-swap');
+      oledSwapTimer = null;
+    }, 45);
+  }
   function switchTab(name) {
     releaseAllInputs();
+    if (name !== 'settings') lastActiveTab = name;
     document.querySelectorAll('.tab').forEach((t) => {
       const on = t.dataset.tab === name;
       t.classList.toggle('active', on);
@@ -1776,6 +1806,9 @@
     document.querySelectorAll('.panel').forEach((p) => {
       p.classList.toggle('active', p.id === `panel-${name}`);
     });
+    $('settingsBtn')?.setAttribute('aria-pressed', name === 'settings' ? 'true' : 'false');
+    const isTiltOn = name === 'game' && typeof tiltActive !== 'undefined' && tiltActive;
+    setOledModeTitle(isTiltOn ? 'gt racing' : (OLED_MODE_TITLES[name] || name));
     tick(false);
   }
   document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => switchTab(t.dataset.tab)));
@@ -1811,8 +1844,16 @@
     }).catch(() => {});
   }
 
-  // ===== Reusable Modal Sheet =====
+  // ===== Reusable Modal Sheet (with Escape, Focus Trap & Focus Restore) =====
+  let modalPrevFocus = null;
+  function getModalFocusable() {
+    const bd = $('modalBackdrop');
+    if (!bd) return [];
+    return Array.from(bd.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+      .filter((el) => el.offsetParent !== null);
+  }
   function openModal(title, bodyBuilder, footButtons) {
+    modalPrevFocus = document.activeElement;
     $('modalTitle').textContent = title;
     const body = $('modalBody');
     const foot = $('modalFoot');
@@ -1826,11 +1867,52 @@
       foot.appendChild(b);
     }
     $('modalBackdrop').classList.remove('hidden');
+    requestAnimationFrame(() => {
+      const focusables = getModalFocusable();
+      if (focusables.length > 0) {
+        try { focusables[0].focus(); } catch {}
+      }
+    });
   }
-  function closeModal() { $('modalBackdrop').classList.add('hidden'); }
+  function closeModal() {
+    const bd = $('modalBackdrop');
+    if (!bd || bd.classList.contains('hidden')) return;
+    bd.classList.add('hidden');
+    if (modalPrevFocus && typeof modalPrevFocus.focus === 'function' && document.contains(modalPrevFocus)) {
+      try { modalPrevFocus.focus(); } catch {}
+    }
+    modalPrevFocus = null;
+  }
   $('modalCloseBtn')?.addEventListener('click', closeModal);
   $('modalBackdrop')?.addEventListener('click', (e) => {
     if (e.target === $('modalBackdrop')) closeModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    const bd = $('modalBackdrop');
+    const modalOpen = bd && !bd.classList.contains('hidden');
+    if (modalOpen) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeModal();
+      } else if (e.key === 'Tab') {
+        const focusables = getModalFocusable();
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+      return;
+    }
+    if (e.key === 'Escape' && $('panel-settings')?.classList.contains('active')) {
+      e.preventDefault();
+      switchTab(lastActiveTab || 'pad');
+    }
   });
 
   // ===== Key / Chord Helpers (Matches Android HidCharMap + ActionSequenceParser) =====
@@ -2287,11 +2369,7 @@
     applySensUI();
     persistSettings();
   });
-  $('padSensToggle')?.addEventListener('click', () => {
-    const d = $('padSensDrawer');
-    const open = d.classList.toggle('hidden');
-    $('padSensToggle').setAttribute('aria-expanded', open ? 'false' : 'true');
-  });
+  // padSensToggle opens #panel-settings (input category) via the hardware enhancement block below.
 
   // ===== Next-Gen Gyro Air-Mouse, Right-Stick & Tilt Steering =====
   // Uses Generic Sensor API (HTTPS Chromium) with clean DeviceMotion/DeviceOrientation fallback,
@@ -2479,6 +2557,9 @@
     else if (settings.gpGyroMode === 'rstick') btn.textContent = 'STICK';
     else if (settings.gpGyroMode === 'mouse') btn.textContent = 'MOUSE';
     else btn.textContent = 'TILT';
+    if ($('panel-game')?.classList.contains('active')) {
+      setOledModeTitle(tiltActive ? 'gt racing' : 'gamepad');
+    }
   }
 
   function resetGyroPipelines() {
@@ -5117,6 +5198,306 @@
       .catch(() => {});
   }
 
-  logDiag('INIT', 'FlipPad Web Controller v1.0.7 ready');
+  // ===== Meris LVX Hardware Instrument Enhancements (Settings Nav, Rotary Dials, VU Ballistics, Arc Needle) =====
+  function setSettingsCategory(cat) {
+    document.querySelectorAll('.settings-cats .seg-tab[data-scat]').forEach((tab) => {
+      const on = tab.dataset.scat === cat;
+      tab.classList.toggle('active', on);
+      tab.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    document.querySelectorAll('.settings-pane').forEach((pane) => {
+      pane.classList.toggle('active', pane.id === `scat-${cat}`);
+    });
+    syncAllRotaryVisuals();
+  }
+  function openSettings(cat) {
+    if (cat) setSettingsCategory(cat);
+    switchTab('settings');
+  }
+  document.querySelectorAll('.settings-cats .seg-tab[data-scat]').forEach((tab) => {
+    tab.addEventListener('click', () => { setSettingsCategory(tab.dataset.scat); tick(false); });
+  });
+  $('settingsBtn')?.addEventListener('click', () => {
+    if ($('panel-settings')?.classList.contains('active')) switchTab(lastActiveTab || 'pad');
+    else openSettings();
+  });
+  $('settingsBackBtn')?.addEventListener('click', () => switchTab(lastActiveTab || 'pad'));
+  $('linkOpenSettingsBtn')?.addEventListener('click', () => openSettings('gyro'));
+  $('padSensToggle')?.addEventListener('click', () => openSettings('input'));
+
+  // Style A Ceramic Rotary Dials synced bidirectionally to native range inputs
+  const rotarySyncers = [];
+  function syncAllRotaryVisuals() {
+    rotarySyncers.forEach((fn) => fn());
+  }
+  function initMerisRotaryDials() {
+    const hosts = document.querySelectorAll('.slider-row.rotary-host');
+    const DETENTS = 11;
+    hosts.forEach((host) => {
+      const input = host.querySelector('input[type="range"]');
+      if (!input || host.classList.contains('rot-ready')) return;
+      const labelEl = host.querySelector('.rot-label');
+      const valEl = host.querySelector('.slider-val');
+      const min = Number(input.min || 0);
+      const max = Number(input.max || 1);
+      const step = Number(input.step || 0.01);
+      const defaultVal = Number(input.defaultValue || input.value || min);
+
+      const knob = document.createElement('div');
+      knob.className = 'meris-knob';
+      knob.setAttribute('role', 'slider');
+      knob.setAttribute('tabindex', '0');
+      knob.setAttribute('aria-label', labelEl ? labelEl.textContent.trim() : input.id);
+      knob.setAttribute('aria-valuemin', String(min));
+      knob.setAttribute('aria-valuemax', String(max));
+
+      const svgNS = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(svgNS, 'svg');
+      svg.setAttribute('viewBox', '0 0 68 68');
+      svg.setAttribute('aria-hidden', 'true');
+      const dots = [];
+      for (let i = 0; i < DETENTS; i++) {
+        const angDeg = -225 + (i / (DETENTS - 1)) * 270;
+        const rad = (angDeg * Math.PI) / 180;
+        const cx = 34 + Math.cos(rad) * 28.5;
+        const cy = 34 + Math.sin(rad) * 28.5;
+        const dot = document.createElementNS(svgNS, 'circle');
+        dot.setAttribute('cx', cx.toFixed(1));
+        dot.setAttribute('cy', cy.toFixed(1));
+        dot.setAttribute('r', '1.6');
+        dot.setAttribute('fill', '#9a9d99');
+        svg.appendChild(dot);
+        dots.push(dot);
+      }
+      const well = document.createElement('div');
+      well.className = 'meris-knob-well';
+      const face = document.createElement('div');
+      face.className = 'meris-knob-face';
+      well.appendChild(face);
+      knob.append(svg, well);
+
+      host.classList.add('rot-ready');
+      host.insertBefore(knob, input);
+
+      function snap(raw) {
+        const clamped = Math.max(min, Math.min(max, raw));
+        const steps = Math.round((clamped - min) / step);
+        const decimals = (String(step).split('.')[1] || '').length;
+        return Number((min + steps * step).toFixed(decimals));
+      }
+      function updateVisual() {
+        const v = Number(input.value);
+        const t = max > min ? Math.max(0, Math.min(1, (v - min) / (max - min))) : 0;
+        const deg = -135 + t * 270;
+        face.style.transform = `rotate(${deg.toFixed(1)}deg)`;
+        const activeIdx = Math.round(t * (DETENTS - 1));
+        dots.forEach((d, idx) => {
+          d.setAttribute('fill', idx <= activeIdx ? '#161719' : '#9a9d99');
+        });
+        knob.setAttribute('aria-valuenow', String(v));
+        if (valEl) knob.setAttribute('aria-valuetext', valEl.textContent.trim());
+      }
+      function emitValue(next) {
+        const val = snap(next);
+        if (Number(input.value) !== val) {
+          input.value = String(val);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        updateVisual();
+      }
+
+      let dragging = false;
+      let startY = 0;
+      let startVal = 0;
+      let lastDetent = -1;
+      knob.addEventListener('pointerdown', (e) => {
+        dragging = true;
+        startY = e.clientY;
+        startVal = Number(input.value);
+        lastDetent = Math.round(((startVal - min) / (max - min)) * (DETENTS - 1));
+        knob.setPointerCapture?.(e.pointerId);
+      });
+      knob.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        const spanPx = e.shiftKey ? 540 : 180;
+        const dy = startY - e.clientY;
+        const next = startVal + (dy / spanPx) * (max - min);
+        emitValue(next);
+        const curDetent = Math.round(((Number(input.value) - min) / (max - min)) * (DETENTS - 1));
+        if (curDetent !== lastDetent) {
+          lastDetent = curDetent;
+          try { if (settings.haptics && navigator.vibrate) navigator.vibrate(4); } catch {}
+        }
+      });
+      knob.addEventListener('pointerup', () => {
+        if (!dragging) return;
+        dragging = false;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      knob.addEventListener('pointercancel', () => { dragging = false; });
+      knob.addEventListener('dblclick', () => emitValue(defaultVal));
+      knob.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        emitValue(Number(input.value) + (e.deltaY < 0 ? step : -step));
+      }, { passive: false });
+      knob.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowUp' || e.key === 'ArrowRight') { e.preventDefault(); emitValue(Number(input.value) + step); }
+        else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') { e.preventDefault(); emitValue(Number(input.value) - step); }
+        else if (e.key === 'PageUp') { e.preventDefault(); emitValue(Number(input.value) + step * 5); }
+        else if (e.key === 'PageDown') { e.preventDefault(); emitValue(Number(input.value) - step * 5); }
+        else if (e.key === 'Home') { e.preventDefault(); emitValue(min); }
+        else if (e.key === 'End') { e.preventDefault(); emitValue(max); }
+        else if (e.key === 'Enter') { e.preventDefault(); emitValue(defaultVal); }
+      });
+      input.addEventListener('input', updateVisual);
+      rotarySyncers.push(updateVisual);
+      updateVisual();
+    });
+  }
+  initMerisRotaryDials();
+  setTimeout(syncAllRotaryVisuals, 120);
+
+  // Dot-Matrix VU Ballistics (tau_attack=16ms, tau_decay=220ms, 600ms peak-hold, zero idle CPU)
+  const merisReducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)');
+  function createMerisVu(canvasId, cols, rows) {
+    const canvas = $(canvasId);
+    const ctx = canvas ? canvas.getContext('2d') : null;
+    const levels = new Array(cols).fill(0);
+    const targets = new Array(cols).fill(0);
+    const peaks = new Array(cols).fill(0);
+    const peakHoldMs = new Array(cols).fill(0);
+    let rafId = 0;
+    let lastTs = 0;
+
+    function draw() {
+      if (!ctx || !canvas) return;
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.clearRect(0, 0, w, h);
+      const cellW = w / cols;
+      const cellH = h / rows;
+      const r = Math.max(1.2, Math.min(cellW, cellH) * 0.3);
+      for (let c = 0; c < cols; c++) {
+        const lit = Math.round(levels[c] * rows);
+        const peakRow = peaks[c] > 0.05 ? Math.min(rows - 1, Math.floor(peaks[c] * rows)) : -1;
+        for (let row = 0; row < rows; row++) {
+          const idxBot = rows - 1 - row;
+          const ratio = (idxBot + 1) / rows;
+          let color = '#22252a';
+          if (idxBot < lit) {
+            color = ratio >= 0.88 ? '#ff5a1a' : ratio >= 0.7 ? '#ffbf75' : '#efefea';
+          } else if (idxBot === peakRow && !(merisReducedMotion && merisReducedMotion.matches)) {
+            color = ratio >= 0.85 ? '#ff5a1a' : '#ffbf75';
+          }
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.arc(c * cellW + cellW * 0.5, row * cellH + cellH * 0.5, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+    function step(ts) {
+      if (!lastTs) lastTs = ts;
+      const dt = Math.min(0.1, Math.max(0.001, (ts - lastTs) / 1000));
+      lastTs = ts;
+      const attackK = 1 - Math.exp(-dt / 0.016);
+      const decayK = 1 - Math.exp(-dt / 0.220);
+      let active = false;
+      for (let c = 0; c < cols; c++) {
+        const tgt = targets[c];
+        levels[c] += (tgt - levels[c]) * (tgt > levels[c] ? attackK : decayK);
+        if (levels[c] < 0.01 && tgt === 0) levels[c] = 0;
+        if (levels[c] >= peaks[c]) {
+          peaks[c] = levels[c];
+          peakHoldMs[c] = 600;
+        } else if (peakHoldMs[c] > 0) {
+          peakHoldMs[c] -= dt * 1000;
+        } else {
+          peaks[c] = Math.max(levels[c], peaks[c] - 0.95 * dt);
+        }
+        targets[c] = Math.max(0, targets[c] - dt * 3.0);
+        if (levels[c] > 0.01 || peaks[c] > 0.02 || targets[c] > 0.01) active = true;
+      }
+      draw();
+      if (active && !document.hidden) rafId = requestAnimationFrame(step);
+      else { rafId = 0; lastTs = 0; }
+    }
+    draw();
+    return {
+      pulse(intensity) {
+        const v = Math.max(0, Math.min(1, intensity));
+        for (let c = 0; c < cols; c++) {
+          const wgt = cols === 1 ? 1 : (0.68 + 0.32 * Math.sin((c + 1) * 1.4));
+          targets[c] = Math.max(targets[c], Math.min(1, v * wgt));
+        }
+        if (merisReducedMotion && merisReducedMotion.matches) {
+          for (let c = 0; c < cols; c++) { levels[c] = targets[c]; peaks[c] = 0; targets[c] = 0; }
+          draw();
+          return;
+        }
+        if (!rafId && !document.hidden) { lastTs = 0; rafId = requestAnimationFrame(step); }
+      },
+    };
+  }
+  const topVu = createMerisVu('topVu', 3, 6);
+  const padVuL = createMerisVu('padVuL', 3, 12);
+  const padVuR = createMerisVu('padVuR', 3, 12);
+  const tiltVuL = createMerisVu('tiltVuL', 2, 8);
+  const tiltVuR = createMerisVu('tiltVuR', 2, 8);
+
+  // Passive velocity reactivity on touchpad, scroll strip, keys, deck, and sticks
+  let lastPadPx = null;
+  $('touchpad')?.addEventListener('pointermove', (e) => {
+    if (!e.buttons && e.pointerType === 'mouse') return;
+    const now = { x: e.clientX, y: e.clientY };
+    if (lastPadPx) {
+      const dist = Math.hypot(now.x - lastPadPx.x, now.y - lastPadPx.y);
+      const lvl = Math.min(1, 0.18 + dist / 34);
+      padVuL.pulse(lvl);
+      padVuR.pulse(Math.min(1, lvl * 0.85));
+      topVu.pulse(lvl * 0.72);
+    }
+    lastPadPx = now;
+  }, { passive: true });
+  $('touchpad')?.addEventListener('pointerup', () => { lastPadPx = null; }, { passive: true });
+  $('scrollStrip')?.addEventListener('pointermove', () => {
+    padVuR.pulse(0.7);
+    topVu.pulse(0.5);
+  }, { passive: true });
+  document.addEventListener('pointerdown', (e) => {
+    const btn = e.target && e.target.closest ? e.target.closest('.kbtn, .deck-tile, .macro-tile, .hold-btn, .gbtn, .paddle-btn, .trigger-btn') : null;
+    if (btn) topVu.pulse(0.62);
+  }, { passive: true });
+
+  // Spun-metal joystick anisotropic sheen tracking
+  ['leftStick', 'rightStick'].forEach((id) => {
+    const pad = $(id);
+    if (!pad) return;
+    pad.addEventListener('pointermove', (e) => {
+      const r = pad.getBoundingClientRect();
+      const ang = (Math.atan2(e.clientY - (r.top + r.height / 2), e.clientX - (r.left + r.width / 2)) * 180) / Math.PI;
+      const knob = pad.querySelector('.stick-knob');
+      if (knob) knob.style.setProperty('--stick-ang', `${ang.toFixed(0)}deg`);
+    }, { passive: true });
+  });
+
+  // Live OLED Steering Arc Needle + VU bars synced to #tiltAngleText
+  const tiltAngleEl = $('tiltAngleText');
+  const tiltNeedle = $('tiltArcNeedle');
+  if (tiltAngleEl && tiltNeedle && window.MutationObserver) {
+    new MutationObserver(() => {
+      const txt = tiltAngleEl.textContent || '';
+      const pctMatch = txt.match(/([+-]?\d+)%/);
+      const norm = pctMatch ? Math.max(-1, Math.min(1, Number(pctMatch[1]) / 100)) : 0;
+      const deg = norm * 66;
+      tiltNeedle.setAttribute('transform', `rotate(${deg.toFixed(1)} 44 18)`);
+      tiltNeedle.setAttribute('stroke', Math.abs(norm) >= 0.92 ? '#ff5a1a' : '#f2f2ee');
+      if (norm < -0.04) tiltVuL.pulse(Math.min(1, Math.abs(norm)));
+      else if (norm > 0.04) tiltVuR.pulse(Math.min(1, Math.abs(norm)));
+    }).observe(tiltAngleEl, { childList: true, characterData: true, subtree: true });
+  }
+
+  // ===== Boot =====
+  logDiag('INIT', 'FlipPad Web Controller v1.0.8 ready');
   refreshInfo().finally(() => connect(false));
 })();

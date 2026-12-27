@@ -42,6 +42,12 @@ const ASSET_ICON_192_PNG: &[u8] = include_bytes!("../web/icon-192.png");
 const ASSET_ICON_512_PNG: &[u8] = include_bytes!("../web/icon-512.png");
 const ASSET_FAVICON_ICO: &[u8] = include_bytes!("../web/favicon.ico");
 const ASSET_SW_JS: &[u8] = include_bytes!("../web/sw.js");
+const ASSET_FONT_HANKEN_300: &[u8] = include_bytes!("../web/fonts/hanken-grotesk-300.woff2");
+const ASSET_FONT_HANKEN_400: &[u8] = include_bytes!("../web/fonts/hanken-grotesk-400.woff2");
+const ASSET_FONT_HANKEN_500: &[u8] = include_bytes!("../web/fonts/hanken-grotesk-500.woff2");
+const ASSET_FONT_HANKEN_600: &[u8] = include_bytes!("../web/fonts/hanken-grotesk-600.woff2");
+const ASSET_FONT_MONO_400: &[u8] = include_bytes!("../web/fonts/red-hat-mono-400.woff2");
+const ASSET_FONT_MONO_500: &[u8] = include_bytes!("../web/fonts/red-hat-mono-500.woff2");
 const REPO_URL: &str = "https://github.com/saisasi2008/flippad";
 const ADB_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const NET_PROFILE_POLL_INTERVAL: Duration = Duration::from_secs(20);
@@ -72,11 +78,11 @@ const MAX_RATE_LIMIT_MS: u64 = 300_000;
 const BASE_RATE_LIMIT_MS: u64 = 30_000;
 const PIN_LOCKOUT_THRESHOLD: u32 = 5;
 
-const CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; base-uri 'none'; frame-ancestors 'none'";
+const CSP_HEADER: &str = "default-src 'self'; font-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; base-uri 'none'; frame-ancestors 'none'";
 const PERMISSIONS_POLICY_HEADER: &str =
     "accelerometer=(self), gyroscope=(self), magnetometer=(self)";
-const QR_FG_COLOR: &str = "#FF8C00";
-const QR_BG_COLOR: &str = "#0B0B0D";
+const QR_FG_COLOR: &str = "#111214";
+const QR_BG_COLOR: &str = "#F6F6F3";
 
 /// Error returned when starting or configuring [`FlipPadServer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4033,11 +4039,19 @@ async fn handle_http_connection<S>(
                 "/icon-512.png" => Some((ASSET_ICON_512_PNG, "image/png")),
                 "/favicon.ico" => Some((ASSET_FAVICON_ICO, "image/x-icon")),
                 "/sw.js" => Some((ASSET_SW_JS, "application/javascript; charset=utf-8")),
+                "/fonts/hanken-grotesk-300.woff2" => Some((ASSET_FONT_HANKEN_300, "font/woff2")),
+                "/fonts/hanken-grotesk-400.woff2" => Some((ASSET_FONT_HANKEN_400, "font/woff2")),
+                "/fonts/hanken-grotesk-500.woff2" => Some((ASSET_FONT_HANKEN_500, "font/woff2")),
+                "/fonts/hanken-grotesk-600.woff2" => Some((ASSET_FONT_HANKEN_600, "font/woff2")),
+                "/fonts/red-hat-mono-400.woff2" => Some((ASSET_FONT_MONO_400, "font/woff2")),
+                "/fonts/red-hat-mono-500.woff2" => Some((ASSET_FONT_MONO_500, "font/woff2")),
                 _ => None,
             };
             match asset {
                 Some((bytes, content_type)) => {
-                    let cache_control = if matches!(
+                    let cache_control = if pathname.starts_with("/fonts/") {
+                        "public, max-age=31536000, immutable"
+                    } else if matches!(
                         pathname.as_str(),
                         "/" | "/index.html" | "/desktop" | "/desktop.html" | "/sw.js" | "/cert"
                     ) {
@@ -4367,75 +4381,88 @@ fn render_cert_setup_page(shared: &SharedServer, net_info: &NetworkInfo) -> Stri
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FlipPad Local HTTPS Setup</title>
 <style>
-:root{{--bg:#0b0b0d;--panel:#141418;--line:#26262f;--fg:#f2f2f5;--muted:#a2a2b0;--amber:#ff8c00;--amber2:#ffb347;--ok:#38e57d}}
+@font-face{{font-family:'Hanken Grotesk';font-weight:300;font-style:normal;font-display:swap;src:url('/fonts/hanken-grotesk-300.woff2') format('woff2')}}
+@font-face{{font-family:'Hanken Grotesk';font-weight:400;font-style:normal;font-display:swap;src:url('/fonts/hanken-grotesk-400.woff2') format('woff2')}}
+@font-face{{font-family:'Hanken Grotesk';font-weight:500;font-style:normal;font-display:swap;src:url('/fonts/hanken-grotesk-500.woff2') format('woff2')}}
+@font-face{{font-family:'Hanken Grotesk';font-weight:600;font-style:normal;font-display:swap;src:url('/fonts/hanken-grotesk-600.woff2') format('woff2')}}
+@font-face{{font-family:'Red Hat Mono';font-weight:400;font-style:normal;font-display:swap;src:url('/fonts/red-hat-mono-400.woff2') format('woff2')}}
+@font-face{{font-family:'Red Hat Mono';font-weight:500;font-style:normal;font-display:swap;src:url('/fonts/red-hat-mono-500.woff2') format('woff2')}}
+:root{{--studio:#e8eae8;--chassis-top:#caccc7;--chassis-bot:#bfc1bc;--channel:#16181a;--ceramic:#f4f4f1;--ceramic-lo:#e9eae6;--oled:#101114;--oled-ink:#f2f2ee;--oled-micro:#9b9e9d;--ink:#161719;--label:#333538;--muted:#4e5154;--engraved:#434642;--amber-ink:#b83800;--amber-led:#ff5a1a;--rule:rgba(75,78,80,.28);--sans:'Hanken Grotesk',system-ui,-apple-system,sans-serif;--mono:'Red Hat Mono',ui-monospace,Consolas,monospace}}
 *{{box-sizing:border-box}}
-body{{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:20px 16px 40px}}
-.wrap{{max-width:620px;margin:0 auto}}
-.brand{{display:flex;align-items:center;gap:12px;margin-bottom:18px}}
-.badge{{width:40px;height:40px;border-radius:10px;background:#141418;border:1.5px solid var(--amber);display:grid;place-items:center;font-weight:800;color:var(--amber);letter-spacing:.5px}}
-h1{{margin:0;font-size:20px;line-height:1.2}}
-.sub{{margin:2px 0 0;font-size:13px;color:var(--muted)}}
-.card{{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}}
-.card h2{{margin:0 0 10px;font-size:15px;color:var(--amber2);letter-spacing:.3px}}
-.fp-box{{background:#0e0e12;border:1px solid #3a2a14;border-radius:10px;padding:12px;margin:12px 0}}
-.fp-box.warn{{border-color:#5f3b16}}
-.fp-label{{font-size:11px;font-weight:700;letter-spacing:.7px;color:var(--amber2);margin-bottom:6px}}
-.fp-val{{display:block;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;word-break:break-all;color:#fff}}
-.fp-note{{font-size:13px;color:var(--muted)}}
+body{{margin:0;min-height:100vh;background:radial-gradient(circle at 18% 0%,#f2f3f1 0%,var(--studio) 56%,#dde0dd 100%);color:var(--ink);font:400 15px/1.55 var(--sans);padding:20px 14px 40px}}
+.chassis{{max-width:650px;margin:0 auto;padding:8px;border-radius:16px;background:linear-gradient(180deg,var(--chassis-top) 0%,var(--chassis-bot) 100%);box-shadow:0 20px 44px -14px rgba(18,22,20,.24),0 4px 12px -2px rgba(18,22,20,.12),inset 0 1px 0 rgba(255,255,255,.58),inset 0 -1.5px 0 rgba(17,18,20,.24)}}
+.stack{{background:var(--channel);border-radius:12px;padding:5px;display:flex;flex-direction:column;gap:5px}}
+.oled{{background:linear-gradient(180deg,#17181c 0%,var(--oled) 30%,#0c0d10 100%);color:var(--oled-ink);border-radius:10px;padding:18px 20px;box-shadow:inset 0 2px 7px rgba(0,0,0,.78),inset 0 0 0 1px rgba(0,0,0,.88);display:flex;align-items:center;gap:14px}}
+.badge{{width:42px;height:42px;flex-shrink:0;border-radius:9px;background:#1a1c20;border:1px solid rgba(242,242,238,.28);display:grid;place-items:center;font:500 13px/1 var(--mono);color:var(--oled-ink);position:relative}}
+.badge::after{{content:'';position:absolute;top:5px;right:5px;width:5px;height:5px;border-radius:50%;background:var(--amber-led);box-shadow:0 0 6px rgba(255,90,26,.65)}}
+h1{{margin:0;font:300 24px/1.15 var(--sans);letter-spacing:-.02em;text-transform:lowercase}}
+.sub{{margin:4px 0 0;font:400 12px/1.35 var(--mono);color:var(--oled-micro)}}
+.card{{background:linear-gradient(180deg,#f7f7f5 0%,var(--ceramic) 100%);border-radius:10px;padding:16px 18px;box-shadow:inset 0 1px 0 rgba(255,255,255,.85),inset 0 -1px 0 rgba(17,18,20,.12)}}
+.card h2{{margin:0 0 10px;font:600 12px/1.2 var(--sans);letter-spacing:.08em;text-transform:uppercase;color:var(--amber-ink);border-bottom:1px solid var(--rule);padding-bottom:7px}}
+.fp-box{{background:linear-gradient(180deg,#17181c 0%,var(--oled) 40%,#0c0d10 100%);border-radius:8px;padding:12px 14px;margin:14px 0;box-shadow:inset 0 2px 6px rgba(0,0,0,.72)}}
+.fp-box.warn{{box-shadow:inset 0 2px 6px rgba(0,0,0,.72),inset 0 0 0 1px rgba(255,132,77,.48)}}
+.fp-label{{font:500 11px/1.2 var(--mono);letter-spacing:.08em;color:#ff844d;margin-bottom:6px;text-transform:uppercase}}
+.fp-val{{display:block;font:500 12.5px/1.45 var(--mono);word-break:break-all;color:var(--oled-ink)}}
+.fp-note{{font:400 13px/1.45 var(--sans);color:#c5c7c4}}
 .actions{{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}}
-.btn{{display:inline-flex;align-items:center;justify-content:center;padding:11px 16px;border-radius:9px;text-decoration:none;font-weight:700;font-size:14px;border:1px solid var(--line);color:var(--fg);background:#1b1b22}}
-.btn.primary{{background:var(--amber);border-color:var(--amber);color:#0b0b0d}}
+.btn{{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 16px;border-radius:7px;text-decoration:none;font:600 13px/1 var(--sans);letter-spacing:.02em;border:1px solid rgba(17,18,20,.22);color:var(--ink);background:linear-gradient(180deg,#eceeeb 0%,#cfd2cd 100%);box-shadow:inset 0 1px 0 rgba(255,255,255,.78),0 2px 4px rgba(17,18,20,.1)}}
+.btn:focus-visible{{outline:2px solid var(--amber-ink);outline-offset:2px}}
+.btn.primary{{background:linear-gradient(180deg,#c94105 0%,var(--amber-ink) 100%);border-color:#8d2b00;color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.28),0 2px 5px rgba(17,18,20,.18)}}
 .btn.disabled{{opacity:.5;cursor:not-allowed}}
 ol{{margin:0;padding-left:20px}}
-li{{margin:6px 0;color:#e3e3ea;font-size:14px}}
-code{{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#0e0e12;border:1px solid var(--line);border-radius:5px;padding:1px 5px;font-size:12.5px;color:var(--amber2);word-break:break-all}}
-.note{{font-size:13px;color:var(--muted);margin:10px 0 0}}
+li{{margin:7px 0;color:var(--label);font-size:14px}}
+code{{font:500 12px/1.3 var(--mono);background:var(--ceramic-lo);border-radius:4px;padding:1px 5px;color:var(--ink);word-break:break-all}}
+.note{{font-size:13px;color:var(--muted);margin:12px 0 0}}
 .back{{margin-top:10px;font-size:13px;color:var(--muted)}}
-.back a{{color:var(--amber2)}}
+.back a{{color:var(--amber-ink);font-weight:600}}
+.engraved{{margin:8px 6px 2px;text-align:right;font:500 11px/1 var(--mono);color:var(--engraved);letter-spacing:.06em;text-shadow:0 1px 0 rgba(255,255,255,.35)}}
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="brand">
-    <div class="badge">FP</div>
-    <div>
-      <h1>FlipPad Local HTTPS Setup</h1>
-      <p class="sub">Host: {host_name} &middot; Needed for Gyro Air-Mouse, Tilt Steering, Wake Lock &amp; PWA install</p>
+<div class="chassis">
+  <div class="stack">
+    <div class="oled">
+      <div class="badge">FP</div>
+      <div>
+        <h1>flippad local https</h1>
+        <p class="sub">host: {host_name} &middot; unlocks gyro, tilt wheel, wake lock &amp; pwa</p>
+      </div>
+    </div>
+    <div class="card">
+      <p style="margin:0;font-size:14px;color:var(--label)">Mobile browsers block motion sensors on plain HTTP LAN addresses. Installing this PC's local FlipPad certificate unlocks HTTPS + WSS for this PC only.</p>
+      {fp_block}
+      <div class="actions">
+        {dl_button}
+        <a class="btn" href="{https_url}">{open_label}</a>
+      </div>
+      <p class="note">Restricted to local/private networks only (<code>localhost</code>, <code>.local</code>, RFC1918 LAN, and Tailscale). Private CA key stays only on your PC.</p>
+    </div>
+    <div class="card">
+      <h2>Android (Chrome)</h2>
+      <ol>
+        <li>Tap <strong>Download FlipPad CA (.crt)</strong> above.</li>
+        <li>Open <strong>Settings &rarr; Security &amp; privacy &rarr; Encryption &amp; credentials &rarr; Install a certificate &rarr; CA certificate</strong>.</li>
+        <li>Tap <strong>Install anyway</strong>, choose <code>FlipPad-CA.crt</code>, and confirm.</li>
+        <li>Tap <strong>Open HTTPS Controller</strong> above. (Android may show a standard &ldquo;Network may be monitored&rdquo; notice for any user CA.)</li>
+      </ol>
+    </div>
+    <div class="card">
+      <h2>iPhone / iPad (Safari)</h2>
+      <ol>
+        <li>Tap <strong>Download FlipPad CA (.crt)</strong> and tap <strong>Allow</strong> to download the profile.</li>
+        <li>Open <strong>Settings &rarr; General &rarr; VPN &amp; Device Management</strong> and install the FlipPad Local CA profile.</li>
+        <li>Open <strong>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</strong> and enable <strong>Full Trust</strong> for FlipPad Local CA.</li>
+        <li>Open <strong>Settings &rarr; Safari &rarr; Motion &amp; Orientation Access</strong> and ensure it is enabled.</li>
+        <li>Tap <strong>Open HTTPS Controller</strong> above.</li>
+      </ol>
+    </div>
+    <div class="card">
+      <h2>Optional Fallback (Android Chrome without CA)</h2>
+      <p style="margin:0;font-size:14px;color:var(--label)">If you prefer not to install a certificate on Android Chrome, open <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>, add <code>{chrome_origin}</code>, set it to <strong>Enabled</strong>, and relaunch Chrome.</p>
+      <p class="back">Or return to <a href="{http_url}">HTTP Controller ({chrome_origin})</a> (touchpad, keyboard &amp; gamepad buttons work without HTTPS).</p>
     </div>
   </div>
-  <div class="card">
-    <p style="margin:0;font-size:14px;color:#e3e3ea">Mobile browsers block motion sensors on plain HTTP LAN addresses. Installing this PC's local FlipPad certificate unlocks HTTPS + WSS for this PC only.</p>
-    {fp_block}
-    <div class="actions">
-      {dl_button}
-      <a class="btn" href="{https_url}">{open_label}</a>
-    </div>
-    <p class="note">Restricted to local/private networks only (<code>localhost</code>, <code>.local</code>, RFC1918 LAN, and Tailscale). Private CA key stays only on your PC.</p>
-  </div>
-  <div class="card">
-    <h2>Android (Chrome)</h2>
-    <ol>
-      <li>Tap <strong>Download FlipPad CA (.crt)</strong> above.</li>
-      <li>Open <strong>Settings &rarr; Security &amp; privacy &rarr; Encryption &amp; credentials &rarr; Install a certificate &rarr; CA certificate</strong>.</li>
-      <li>Tap <strong>Install anyway</strong>, choose <code>FlipPad-CA.crt</code>, and confirm.</li>
-      <li>Tap <strong>Open HTTPS Controller</strong> above. (Android may show a standard &ldquo;Network may be monitored&rdquo; notice for any user CA.)</li>
-    </ol>
-  </div>
-  <div class="card">
-    <h2>iPhone / iPad (Safari)</h2>
-    <ol>
-      <li>Tap <strong>Download FlipPad CA (.crt)</strong> and tap <strong>Allow</strong> to download the profile.</li>
-      <li>Open <strong>Settings &rarr; General &rarr; VPN &amp; Device Management</strong> and install the FlipPad Local CA profile.</li>
-      <li>Open <strong>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</strong> and enable <strong>Full Trust</strong> for FlipPad Local CA.</li>
-      <li>Open <strong>Settings &rarr; Safari &rarr; Motion &amp; Orientation Access</strong> and ensure it is enabled.</li>
-      <li>Tap <strong>Open HTTPS Controller</strong> above.</li>
-    </ol>
-  </div>
-  <div class="card">
-    <h2>Optional Fallback (Android Chrome without CA)</h2>
-    <p style="margin:0;font-size:14px;color:#e3e3ea">If you prefer not to install a certificate on Android Chrome, open <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>, add <code>{chrome_origin}</code>, set it to <strong>Enabled</strong>, and relaunch Chrome.</p>
-    <p class="back">Or return to <a href="{http_url}">HTTP Controller ({chrome_origin})</a> (touchpad, keyboard &amp; gamepad buttons work without HTTPS).</p>
-  </div>
+  <div class="engraved">flippad [v1.0.8]</div>
 </div>
 </body>
 </html>

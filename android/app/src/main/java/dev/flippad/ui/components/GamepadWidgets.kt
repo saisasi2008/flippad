@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -34,6 +35,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -42,7 +44,11 @@ import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -52,7 +58,11 @@ import dev.flippad.domain.MouseButtons
 import dev.flippad.domain.PointerMath
 import dev.flippad.sensors.MotionMath
 import dev.flippad.ui.theme.FlipPadColors
+import dev.flippad.ui.theme.HankenGroteskFamily
+import dev.flippad.ui.theme.RedHatMonoFamily
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.pow
 
@@ -78,9 +88,7 @@ internal fun applyScaledRadialDeadzone(
 }
 
 /**
- * Detects gesture cancellation using public Compose APIs (Compose 1.7 keeps
- * PointerEvent.motionEvent internal). On Android ACTION_CANCEL / palm rejection,
- * Compose drops change.pressed so every gesture's finally {} block releases inputs cleanly.
+ * Detects gesture cancellation using public Compose APIs.
  */
 private fun isPointerCanceled(event: PointerEvent, pointerId: PointerId): Boolean {
     return event.type == PointerEventType.Exit ||
@@ -88,8 +96,9 @@ private fun isPointerCanceled(event: PointerEvent, pointerId: PointerId): Boolea
 }
 
 /**
- * Multi-touch-safe analog thumbstick tracking its own PointerId so simultaneous
- * stick + ABXY + trigger touches never steal or cancel each other.
+ * Multi-touch-safe analog thumbstick with recessed matte-black gimbal well
+ * and spun-metal anodized joystick cap.
+ * Reads ONLY inside Canvas / graphicsLayer (Draw phase) -> ZERO recompositions during thumb motion.
  */
 @Composable
 fun AnalogStickPad(
@@ -97,7 +106,7 @@ fun AnalogStickPad(
     externalX: Float = 0f,
     externalY: Float = 0f,
     size: Dp = 132.dp,
-    accent: Color = FlipPadColors.FlipperOrange,
+    accent: Color = FlipPadColors.LedAmberCore,
     hapticsEnabled: Boolean = true,
     responseExponent: Float = 1.0f,
     innerDeadzone: Float = 0.08f,
@@ -108,7 +117,6 @@ fun AnalogStickPad(
     modifier: Modifier = Modifier,
 ) {
     val view: View = LocalView.current
-    // Read ONLY inside Canvas / graphicsLayer (Draw phase) so thumb moves cause ZERO recompositions
     val thumbXState = remember { mutableFloatStateOf(0f) }
     val thumbYState = remember { mutableFloatStateOf(0f) }
     val draggingState = remember { mutableStateOf(false) }
@@ -123,9 +131,21 @@ fun AnalogStickPad(
     val latestExternalX by rememberUpdatedState(externalX)
     val latestExternalY by rememberUpdatedState(externalY)
 
+    val capConicBrush = remember {
+        Brush.sweepGradient(
+            0.0f to FlipPadColors.SpunDark,
+            0.18f to FlipPadColors.SpunLobe,
+            0.35f to FlipPadColors.SpunDark,
+            0.55f to FlipPadColors.SpunLobeHi,
+            0.78f to FlipPadColors.SpunDark,
+            1.0f to FlipPadColors.SpunDark,
+        )
+    }
+
     Box(
         modifier = modifier
             .size(size)
+            .semantics { contentDescription = "$label analog stick" }
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -135,8 +155,7 @@ fun AnalogStickPad(
                     latestOnPress(true)
 
                     val geometricCenter = Offset(this.size.width / 2f, this.size.height / 2f)
-                    val maxRadius = (minOf(this.size.width, this.size.height) * 0.36f).coerceAtLeast(1f)
-                    // Soft floating origin when thumb lands near center prevents sudden initial snap
+                    val maxRadius = (minOf(this.size.width, this.size.height) * 0.35f).coerceAtLeast(1f)
                     val downDist = hypot(down.position.x - geometricCenter.x, down.position.y - geometricCenter.y)
                     val origin = if (downDist <= maxRadius * 0.45f) down.position else geometricCenter
 
@@ -198,39 +217,43 @@ fun AnalogStickPad(
 
             val center = Offset(this.size.width / 2f, this.size.height / 2f)
             val outerR = minOf(this.size.width, this.size.height) * 0.47f
-            val travelR = minOf(this.size.width, this.size.height) * 0.36f
-            val knobR = minOf(this.size.width, this.size.height) * 0.21f
+            val travelR = minOf(this.size.width, this.size.height) * 0.34f
+            val knobR = minOf(this.size.width, this.size.height) * 0.22f
 
-            // Outer housing
-            drawCircle(FlipPadColors.SurfaceCharcoal, outerR, center)
+            // Machined outer bezel ring on silver chassis
+            drawCircle(FlipPadColors.CeramicHi, outerR + 1.dp.toPx(), center)
+            // Recessed matte-black gimbal well
+            drawCircle(FlipPadColors.OledBg, outerR - 1.5.dp.toPx(), center)
             drawCircle(
-                color = if (dragging) accent else FlipPadColors.BorderStrong,
+                color = if (dragging) accent.copy(alpha = 0.85f) else FlipPadColors.ChassisChannel,
                 radius = outerR,
                 center = center,
-                style = Stroke(width = 1.5.dp.toPx()),
+                style = Stroke(width = if (dragging) 2.dp.toPx() else 1.5.dp.toPx()),
             )
-            // Deadzone ring & crosshair
+            // Gimbal crosshair & deadzone ring
             drawCircle(
-                color = FlipPadColors.BorderHairline,
-                radius = travelR * 0.55f,
+                color = FlipPadColors.OledDotOff,
+                radius = travelR * 0.56f,
                 center = center,
                 style = Stroke(width = 1.dp.toPx()),
             )
             drawLine(
-                color = FlipPadColors.BorderHairline,
+                color = FlipPadColors.OledDotOff,
                 start = Offset(center.x - outerR + 10.dp.toPx(), center.y),
                 end = Offset(center.x + outerR - 10.dp.toPx(), center.y),
                 strokeWidth = 1.dp.toPx(),
             )
             drawLine(
-                color = FlipPadColors.BorderHairline,
+                color = FlipPadColors.OledDotOff,
                 start = Offset(center.x, center.y - outerR + 10.dp.toPx()),
                 end = Offset(center.x, center.y + outerR - 10.dp.toPx()),
                 strokeWidth = 1.dp.toPx(),
             )
-            // Knob tether line
+
+            // Knob position & tether
             val knobCenter = Offset(center.x + drawX * travelR, center.y + drawY * travelR)
-            if (dragging || abs(drawX) > 0.03f || abs(drawY) > 0.03f) {
+            val deflected = dragging || abs(drawX) > 0.03f || abs(drawY) > 0.03f
+            if (deflected) {
                 drawLine(
                     color = accent.copy(alpha = 0.55f),
                     start = center,
@@ -239,32 +262,45 @@ fun AnalogStickPad(
                     cap = StrokeCap.Round,
                 )
             }
-            // Thumb knob
+
+            // Spun-metal joystick cap sheen rotates with deflection angle
+            val angleDeg = if (deflected) (atan2(drawY.toDouble(), drawX.toDouble()) * (180.0 / PI)).toFloat() else 0f
             drawCircle(
-                color = if (dragging) FlipPadColors.KeycapPressed else FlipPadColors.KeycapElevated,
+                color = Color.Black.copy(alpha = 0.48f),
+                radius = knobR,
+                center = Offset(knobCenter.x + 1.5.dp.toPx(), knobCenter.y + 3.dp.toPx()),
+            )
+            withTransform({ rotate(degrees = angleDeg, pivot = knobCenter) }) {
+                drawCircle(brush = capConicBrush, radius = knobR, center = knobCenter)
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.09f),
+                    radius = knobR * 0.72f,
+                    center = knobCenter,
+                    style = Stroke(1.dp.toPx()),
+                )
+            }
+            drawCircle(
+                color = if (dragging) accent else FlipPadColors.SteelBevelLo.copy(alpha = 0.5f),
                 radius = knobR,
                 center = knobCenter,
+                style = Stroke(width = 1.6.dp.toPx()),
             )
             drawCircle(
-                color = if (dragging) accent else FlipPadColors.FlipperDim,
-                radius = knobR,
-                center = knobCenter,
-                style = Stroke(width = 2.dp.toPx()),
-            )
-            drawCircle(
-                color = if (dragging) accent else FlipPadColors.TextMuted.copy(alpha = 0.5f),
-                radius = knobR * 0.3f,
+                color = if (dragging) accent else FlipPadColors.OledInkSecondary.copy(alpha = 0.55f),
+                radius = knobR * 0.24f,
                 center = knobCenter,
             )
         }
+
         Text(
             text = label,
-            color = FlipPadColors.TextMuted.copy(alpha = 0.7f),
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 9.sp,
+            color = FlipPadColors.OledInkSecondary,
+            fontFamily = RedHatMonoFamily,
+            fontWeight = FontWeight.Medium,
+            fontSize = 10.5.sp,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .padding(bottom = 4.dp)
                 .graphicsLayer {
                     val dragging = draggingState.value
                     val dx = if (dragging) thumbXState.floatValue else latestExternalX
@@ -272,17 +308,23 @@ fun AnalogStickPad(
                     alpha = if (!dragging && abs(dx) < 0.05f && abs(dy) < 0.05f) 1f else 0f
                 },
         )
+
         if (stickClickLabel != null && onStickClick != null) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(if (clickHeld) FlipPadColors.KeycapPressed else FlipPadColors.KeycapElevated)
+                    .size(width = 34.dp, height = 26.dp)
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(if (clickHeld) FlipPadColors.InkPrimary else FlipPadColors.CeramicHi)
                     .border(
                         width = 1.dp,
-                        color = if (clickHeld) accent else FlipPadColors.BorderStrong,
-                        shape = RoundedCornerShape(4.dp),
+                        color = if (clickHeld) accent else FlipPadColors.HairlineRule,
+                        shape = RoundedCornerShape(5.dp),
                     )
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = "$stickClickLabel stick click"
+                    }
                     .pointerInput(stickClickLabel) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
@@ -310,16 +352,15 @@ fun AnalogStickPad(
                                 latestOnStickClick?.invoke(false)
                             }
                         }
-                    }
-                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = stickClickLabel,
-                    color = if (clickHeld) accent else FlipPadColors.TextPrimary,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Black,
-                    fontSize = 8.sp,
+                    color = if (clickHeld) FlipPadColors.OledInk else FlipPadColors.InkPrimary,
+                    fontFamily = RedHatMonoFamily,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 10.5.sp,
                     maxLines = 1,
                     softWrap = false,
                 )
@@ -329,7 +370,7 @@ fun AnalogStickPad(
 }
 
 /**
- * 8-way multi-touch-safe D-Pad tracking its own PointerId.
+ * 8-way multi-touch-safe D-Pad styled as a dark machined anodized cross on the silver chassis.
  */
 @Composable
 fun DPadControl(
@@ -348,6 +389,7 @@ fun DPadControl(
     Box(
         modifier = modifier
             .size(size)
+            .semantics { contentDescription = "Directional pad" }
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -396,17 +438,25 @@ fun DPadControl(
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = this.size.width
             val h = this.size.height
-            val arm = w * 0.34f
+            val arm = w * 0.36f
             val armOffset = (w - arm) / 2f
-            val r = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+            val r = CornerRadius(6.dp.toPx(), 6.dp.toPx())
 
-            // Cross housing
-            drawRoundRect(FlipPadColors.KeycapElevated, Offset(armOffset, 2f), Size(arm, h - 4f), r)
-            drawRoundRect(FlipPadColors.KeycapElevated, Offset(2f, armOffset), Size(w - 4f, arm), r)
-            drawRoundRect(FlipPadColors.BorderStrong, Offset(armOffset, 2f), Size(arm, h - 4f), r, style = Stroke(1.dp.toPx()))
-            drawRoundRect(FlipPadColors.BorderStrong, Offset(2f, armOffset), Size(w - 4f, arm), r, style = Stroke(1.dp.toPx()))
-            // Mask inner overlap cleanly
-            drawRect(FlipPadColors.KeycapElevated, Offset(armOffset + 2f, armOffset + 2f), Size(arm - 4f, arm - 4f))
+            // Offset contact shadow
+            drawRoundRect(Color.Black.copy(alpha = 0.22f), Offset(armOffset + 1f, 5f), Size(arm, h - 4f), r)
+            drawRoundRect(Color.Black.copy(alpha = 0.22f), Offset(3f, armOffset + 4f), Size(w - 4f, arm), r)
+
+            // Machined dark steel cross
+            drawRoundRect(FlipPadColors.KnobChamfer, Offset(armOffset, 2f), Size(arm, h - 4f), r)
+            drawRoundRect(FlipPadColors.KnobChamfer, Offset(2f, armOffset), Size(w - 4f, arm), r)
+            drawRoundRect(FlipPadColors.SteelOuter, Offset(armOffset, 2f), Size(arm, h - 4f), r, style = Stroke(1.2.dp.toPx()))
+            drawRoundRect(FlipPadColors.SteelOuter, Offset(2f, armOffset), Size(w - 4f, arm), r, style = Stroke(1.2.dp.toPx()))
+            drawRect(FlipPadColors.KnobChamfer, Offset(armOffset + 2f, armOffset + 2f), Size(arm - 4f, arm - 4f))
+
+            if (curDy < 0) drawRoundRect(FlipPadColors.AmberFillCeramic, Offset(armOffset + 3f, 5f), Size(arm - 6f, h * 0.32f), r)
+            if (curDy > 0) drawRoundRect(FlipPadColors.AmberFillCeramic, Offset(armOffset + 3f, h * 0.68f - 5f), Size(arm - 6f, h * 0.32f), r)
+            if (curDx < 0) drawRoundRect(FlipPadColors.AmberFillCeramic, Offset(5f, armOffset + 3f), Size(w * 0.32f, arm - 6f), r)
+            if (curDx > 0) drawRoundRect(FlipPadColors.AmberFillCeramic, Offset(w * 0.68f - 5f, armOffset + 3f), Size(w * 0.32f, arm - 6f), r)
 
             fun drawArrow(active: Boolean, tip: Offset, p1: Offset, p2: Offset) {
                 arrowPath.reset()
@@ -414,24 +464,17 @@ fun DPadControl(
                 arrowPath.lineTo(p1.x, p1.y)
                 arrowPath.lineTo(p2.x, p2.y)
                 arrowPath.close()
-                drawPath(arrowPath, if (active) FlipPadColors.FlipperOrange else FlipPadColors.TextMuted)
+                drawPath(arrowPath, if (active) Color.White else FlipPadColors.OledInkSecondary)
             }
-
-            // Up highlight & glyph
-            if (curDy < 0) drawRoundRect(FlipPadColors.KeycapPressed, Offset(armOffset + 2f, 4f), Size(arm - 4f, h * 0.33f), r)
-            if (curDy > 0) drawRoundRect(FlipPadColors.KeycapPressed, Offset(armOffset + 2f, h * 0.67f - 4f), Size(arm - 4f, h * 0.33f), r)
-            if (curDx < 0) drawRoundRect(FlipPadColors.KeycapPressed, Offset(4f, armOffset + 2f), Size(w * 0.33f, arm - 4f), r)
-            if (curDx > 0) drawRoundRect(FlipPadColors.KeycapPressed, Offset(w * 0.67f - 4f, armOffset + 2f), Size(w * 0.33f, arm - 4f), r)
 
             val cx = w / 2f
             val cy = h / 2f
-            val tri = w * 0.065f
+            val tri = w * 0.068f
             drawArrow(curDy < 0, Offset(cx, h * 0.14f), Offset(cx - tri, h * 0.25f), Offset(cx + tri, h * 0.25f))
             drawArrow(curDy > 0, Offset(cx, h * 0.86f), Offset(cx - tri, h * 0.75f), Offset(cx + tri, h * 0.75f))
             drawArrow(curDx < 0, Offset(w * 0.14f, cy), Offset(w * 0.25f, cy - tri), Offset(w * 0.25f, cy + tri))
             drawArrow(curDx > 0, Offset(w * 0.86f, cy), Offset(w * 0.75f, cy - tri), Offset(w * 0.75f, cy + tri))
-            // Center dot
-            drawCircle(FlipPadColors.BorderHairline, w * 0.06f, Offset(cx, cy))
+            drawCircle(FlipPadColors.OledVoid, w * 0.07f, Offset(cx, cy))
         }
     }
 }
@@ -445,12 +488,12 @@ enum class FaceGlyphKind {
 }
 
 /**
- * Hold-safe multi-touch button (tracks exact PointerId press & release so simultaneous buttons work!).
+ * Hold-safe multi-touch milled ceramic button (`PointerId`-isolated for simultaneous holds).
  */
 @Composable
 fun HoldTouchButton(
     label: String,
-    accent: Color = FlipPadColors.FlipperOrange,
+    accent: Color = FlipPadColors.AmberInkCeramic,
     glyphKind: FaceGlyphKind = FaceGlyphKind.TEXT,
     circular: Boolean = false,
     hapticsEnabled: Boolean = true,
@@ -461,13 +504,27 @@ fun HoldTouchButton(
     var pressed by remember { mutableStateOf(false) }
     val latestOnPress by rememberUpdatedState(onPressChange)
     val latestHaptics by rememberUpdatedState(hapticsEnabled)
-    val shape = if (circular) RoundedCornerShape(50) else RoundedCornerShape(4.dp)
+    val shape = if (circular) CircleShape else RoundedCornerShape(7.dp)
 
     Box(
         modifier = modifier
+            .semantics {
+                role = Role.Button
+                contentDescription = label
+            }
+            .graphicsLayer {
+                translationY = if (pressed) 1.5.dp.toPx() else 0f
+                val s = if (pressed) 0.96f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .clip(shape)
-            .background(if (pressed) FlipPadColors.KeycapPressed else FlipPadColors.KeycapElevated)
-            .border(if (pressed) 1.5.dp else 1.dp, if (pressed) accent else FlipPadColors.BorderStrong, shape)
+            .background(if (pressed) FlipPadColors.InkPrimary else FlipPadColors.CeramicHi)
+            .border(
+                width = if (pressed) 1.5.dp else 1.dp,
+                color = if (pressed) accent else FlipPadColors.HairlineRule,
+                shape = shape,
+            )
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -498,21 +555,21 @@ fun HoldTouchButton(
             },
         contentAlignment = Alignment.Center,
     ) {
-        val fg = if (pressed) accent else FlipPadColors.TextPrimary
+        val fg = if (pressed) FlipPadColors.OledInk else FlipPadColors.InkPrimary
         when (glyphKind) {
             FaceGlyphKind.TEXT -> Text(
                 text = label,
                 color = fg,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Black,
-                fontSize = if (label.length <= 2) 14.sp else 10.sp,
+                fontFamily = HankenGroteskFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = if (label.length <= 2) 14.sp else 11.sp,
                 maxLines = 1,
                 softWrap = false,
             )
             FaceGlyphKind.PS_CROSS -> Canvas(Modifier.size(16.dp)) {
-                val stroke = Stroke(2.4.dp.toPx(), cap = StrokeCap.Round)
-                drawLine(fg, Offset(2f, 2f), Offset(size.width - 2f, size.height - 2f), stroke.width, stroke.cap)
-                drawLine(fg, Offset(size.width - 2f, 2f), Offset(2f, size.height - 2f), stroke.width, stroke.cap)
+                val sw = 2.4.dp.toPx()
+                drawLine(fg, Offset(2f, 2f), Offset(size.width - 2f, size.height - 2f), sw, StrokeCap.Round)
+                drawLine(fg, Offset(size.width - 2f, 2f), Offset(2f, size.height - 2f), sw, StrokeCap.Round)
             }
             FaceGlyphKind.PS_CIRCLE -> Canvas(Modifier.size(16.dp)) {
                 drawCircle(fg, size.minDimension * 0.42f, style = Stroke(2.4.dp.toPx()))
@@ -534,12 +591,12 @@ fun HoldTouchButton(
 }
 
 /**
- * Pressure/analog trigger strip (L2 / R2): vertical or horizontal drag sets 0..1 pressure continuously.
+ * Machined trigger strip (L2 / R2 / BRK / GAS) with internal OLED dot-bar fill gauge.
  */
 @Composable
 fun AnalogTriggerPad(
     label: String,
-    accent: Color = FlipPadColors.FlipperOrange,
+    accent: Color = FlipPadColors.LedAmberCore,
     hapticsEnabled: Boolean = true,
     onValueChange: (Float) -> Unit,
     modifier: Modifier = Modifier,
@@ -553,10 +610,18 @@ fun AnalogTriggerPad(
 
     Box(
         modifier = modifier
-            .height(32.dp)
-            .clip(RoundedCornerShape(3.dp))
-            .background(FlipPadColors.KeycapElevated)
-            .border(1.dp, if (value > 0.05f) accent else FlipPadColors.BorderStrong, RoundedCornerShape(3.dp))
+            .height(34.dp)
+            .semantics {
+                role = Role.Button
+                contentDescription = "$label analog trigger"
+            }
+            .clip(RoundedCornerShape(7.dp))
+            .background(FlipPadColors.OledBg)
+            .border(
+                1.dp,
+                if (value > 0.05f) accent else FlipPadColors.ChassisChannel,
+                RoundedCornerShape(7.dp),
+            )
             .pointerInput(dragSlopPx) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -574,7 +639,6 @@ fun AnalogTriggerPad(
                                 movedAnalog = true
                                 prevX = pos.x
                             }
-                            // Instant full-pressure tap AND continuous handoff at threshold (zero 1.0 -> 0.15 snap)
                             1.0f
                         } else {
                             val dx = pos.x - prevX
@@ -613,23 +677,33 @@ fun AnalogTriggerPad(
     ) {
         if (value > 0.01f) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                drawRect(
-                    color = accent.copy(alpha = 0.28f),
-                    size = Size(size.width * value, size.height),
-                )
+                val segs = 12
+                val gap = 2.dp.toPx()
+                val segW = (size.width - gap * (segs + 1)) / segs
+                val lit = (value * segs).toInt().coerceIn(0, segs)
+                for (i in 0 until lit) {
+                    val c = if (i >= segs - 2) accent else FlipPadColors.OledDotLit
+                    drawRoundRect(
+                        color = c.copy(alpha = 0.28f),
+                        topLeft = Offset(gap + i * (segW + gap), 3.dp.toPx()),
+                        size = Size(segW, size.height - 6.dp.toPx()),
+                        cornerRadius = CornerRadius(1.5.dp.toPx(), 1.5.dp.toPx()),
+                    )
+                }
                 drawRect(
                     color = accent,
-                    topLeft = Offset(0f, size.height - 3.dp.toPx()),
-                    size = Size(size.width * value, 3.dp.toPx()),
+                    topLeft = Offset(0f, size.height - 2.5.dp.toPx()),
+                    size = Size(size.width * value, 2.5.dp.toPx()),
                 )
             }
         }
         Text(
             text = if (value > 0.05f) "$label ${(value * 100).toInt()}%" else label,
-            color = if (value > 0.05f) accent else FlipPadColors.TextPrimary,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 10.sp,
+            color = if (value > 0.05f) FlipPadColors.OledInk else FlipPadColors.OledInkSecondary,
+            fontFamily = RedHatMonoFamily,
+            fontWeight = FontWeight.Medium,
+            fontSize = 10.5.sp,
+            style = TextStyle(fontFeatureSettings = "tnum"),
             maxLines = 1,
             softWrap = false,
         )
@@ -637,8 +711,7 @@ fun AnalogTriggerPad(
 }
 
 /**
- * Signature Steam Deck / Steam Controller grooved concentric-ring trackpad.
- * Multi-touch PointerId-isolated, supporting MOUSE_LOOK, SCROLL, RIGHT_STICK, and DPAD modes.
+ * Mini recessed OLED concentric-groove trackpad (Steam Deck style in `meris lvx` glass cavity).
  */
 @Composable
 fun SteamTrackpad(
@@ -646,7 +719,7 @@ fun SteamTrackpad(
     mode: TrackpadMode,
     sensitivity: Float = 1.4f,
     scrollSensitivity: Float = 1.0f,
-    accent: Color = FlipPadColors.FlipperOrange,
+    accent: Color = FlipPadColors.LedAmberCore,
     size: Dp = 108.dp,
     hapticsEnabled: Boolean = true,
     onMouseDelta: (dx: Int, dy: Int, wheel: Int, pan: Int) -> Unit,
@@ -678,6 +751,7 @@ fun SteamTrackpad(
     Box(
         modifier = modifier
             .size(size)
+            .semantics { contentDescription = "$label trackpad" }
             .pointerInput(Unit) {
                 var lastTapUpAt = 0L
                 awaitEachGesture {
@@ -723,9 +797,7 @@ fun SteamTrackpad(
 
                     var canceled = false
                     try {
-                        if (activeMode == TrackpadMode.DPAD) {
-                            emitDpad(down.position)
-                        }
+                        if (activeMode == TrackpadMode.DPAD) emitDpad(down.position)
 
                         while (true) {
                             val event = awaitPointerEvent()
@@ -751,9 +823,7 @@ fun SteamTrackpad(
                                 TrackpadMode.MOUSE_LOOK -> {
                                     val dx = xAcc.apply(rawDx, latestSens * 1.45f)
                                     val dy = yAcc.apply(rawDy, latestSens * 1.45f)
-                                    if (dx != 0 || dy != 0) {
-                                        latestOnMouse(dx, dy, 0, 0)
-                                    }
+                                    if (dx != 0 || dy != 0) latestOnMouse(dx, dy, 0, 0)
                                 }
                                 TrackpadMode.SCROLL -> {
                                     val wheel = wAcc.apply(-rawDy, latestScrollSens * 0.09f)
@@ -769,9 +839,7 @@ fun SteamTrackpad(
                                     val (vx, vy) = applyScaledRadialDeadzone(rawVx, rawVy, 0.06f, 0.04f, 1.55f)
                                     latestOnStick(vx, vy)
                                 }
-                                TrackpadMode.DPAD -> {
-                                    emitDpad(pos)
-                                }
+                                TrackpadMode.DPAD -> emitDpad(pos)
                             }
                         }
                     } finally {
@@ -808,11 +876,11 @@ fun SteamTrackpad(
             val center = Offset(this.size.width / 2f, this.size.height / 2f)
             val outerR = minOf(this.size.width, this.size.height) * 0.48f
 
-            // Recessed Steam dish housing
-            drawCircle(FlipPadColors.TrackpadDish, outerR, center)
+            // Outer ceramic collar + recessed OLED cavity
+            drawCircle(FlipPadColors.CeramicHi, outerR + 1.dp.toPx(), center)
+            drawCircle(FlipPadColors.OledBg, outerR - 1.dp.toPx(), center)
 
-            // Iconic concentric haptic grooves (zero per-frame list allocation)
-            val ringColor = if (touching) accent.copy(alpha = 0.24f) else FlipPadColors.TrackpadGroove
+            val ringColor = if (touching) accent.copy(alpha = 0.25f) else FlipPadColors.OledDotOff
             for (i in TRACKPAD_RING_FACTORS.indices) {
                 drawCircle(
                     color = ringColor,
@@ -822,74 +890,60 @@ fun SteamTrackpad(
                 )
             }
 
-            // Cardinal cross ticks
-            val tickColor = if (touching) accent.copy(alpha = 0.5f) else FlipPadColors.BorderStrong
+            val tickColor = if (touching) FlipPadColors.OledInk else FlipPadColors.OledStroke
             val tLen = outerR * 0.14f
-            drawLine(tickColor, Offset(center.x, center.y - outerR + 3f), Offset(center.x, center.y - outerR + tLen), 1.5.dp.toPx())
-            drawLine(tickColor, Offset(center.x, center.y + outerR - 3f), Offset(center.x, center.y + outerR - tLen), 1.5.dp.toPx())
-            drawLine(tickColor, Offset(center.x - outerR + 3f, center.y), Offset(center.x - outerR + tLen, center.y), 1.5.dp.toPx())
-            drawLine(tickColor, Offset(center.x + outerR - 3f, center.y), Offset(center.x + outerR - tLen, center.y), 1.5.dp.toPx())
+            drawLine(tickColor, Offset(center.x, center.y - outerR + 3f), Offset(center.x, center.y - outerR + tLen), 1.4.dp.toPx())
+            drawLine(tickColor, Offset(center.x, center.y + outerR - 3f), Offset(center.x, center.y + outerR - tLen), 1.4.dp.toPx())
+            drawLine(tickColor, Offset(center.x - outerR + 3f, center.y), Offset(center.x - outerR + tLen, center.y), 1.4.dp.toPx())
+            drawLine(tickColor, Offset(center.x + outerR - 3f, center.y), Offset(center.x + outerR - tLen, center.y), 1.4.dp.toPx())
 
-            // Active DPAD wedge highlight
             if (mode == TrackpadMode.DPAD) {
-                val activeDot = 6.dp.toPx()
+                val activeDot = 5.5.dp.toPx()
                 if (dpadY < 0) drawCircle(accent, activeDot, Offset(center.x, center.y - outerR * 0.55f))
                 if (dpadY > 0) drawCircle(accent, activeDot, Offset(center.x, center.y + outerR * 0.55f))
                 if (dpadX < 0) drawCircle(accent, activeDot, Offset(center.x - outerR * 0.55f, center.y))
                 if (dpadX > 0) drawCircle(accent, activeDot, Offset(center.x + outerR * 0.55f, center.y))
             }
 
-            // Radial glow following finger
             if (touching && touchPos != Offset.Unspecified) {
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(accent.copy(alpha = 0.42f), Color.Transparent),
+                        colors = listOf(accent.copy(alpha = 0.35f), Color.Transparent),
                         center = touchPos,
-                        radius = outerR * 0.65f,
+                        radius = outerR * 0.6f,
                     ),
                     radius = outerR * 0.96f,
                     center = center,
                 )
-                drawCircle(accent, 4.dp.toPx(), touchPos)
-                drawCircle(accent.copy(alpha = 0.7f), 11.dp.toPx(), touchPos, style = Stroke(1.3.dp.toPx()))
+                drawCircle(FlipPadColors.OledInk, 3.5.dp.toPx(), touchPos)
+                drawCircle(accent, 10.dp.toPx(), touchPos, style = Stroke(1.3.dp.toPx()))
             }
 
-            // Crisp outer bezel rim
             drawCircle(
-                color = if (touching) accent else FlipPadColors.BorderStrong,
+                color = if (touching) accent else FlipPadColors.ChassisChannel,
                 radius = outerR,
                 center = center,
-                style = Stroke(width = if (touching) 2.dp.toPx() else 1.4.dp.toPx()),
+                style = Stroke(width = 1.5.dp.toPx()),
             )
         }
 
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 10.dp),
+                .padding(bottom = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(0.dp),
         ) {
             Text(
                 text = when (mode) {
                     TrackpadMode.MOUSE_LOOK -> "MOUSE"
                     TrackpadMode.SCROLL -> "SCROLL"
-                    TrackpadMode.RIGHT_STICK -> "R-STICK"
+                    TrackpadMode.RIGHT_STICK -> "R-STK"
                     TrackpadMode.DPAD -> "D-PAD"
                 },
-                color = if (touching) accent else FlipPadColors.FlipperAmber.copy(alpha = 0.78f),
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Black,
-                fontSize = 8.sp,
-                letterSpacing = 0.5.sp,
-                maxLines = 1,
-                softWrap = false,
-            )
-            Text(
-                text = label,
-                color = FlipPadColors.TextMuted.copy(alpha = 0.65f),
-                fontFamily = FontFamily.Monospace,
-                fontSize = 7.sp,
+                color = if (touching) FlipPadColors.OledAmber else FlipPadColors.OledInkSecondary,
+                fontFamily = RedHatMonoFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 10.5.sp,
                 maxLines = 1,
                 softWrap = false,
             )
@@ -898,14 +952,14 @@ fun SteamTrackpad(
 }
 
 /**
- * Rear grip paddle button (L4 / L5 / R4 / R5) styled like Steam Deck back paddles.
+ * Rear grip paddle bar (L4 / L5 / R4 / R5) rendered as machined anodized steel.
  */
 @Composable
 fun GripPaddleButton(
     label: String,
     remapBadge: String? = null,
     isRightSide: Boolean = false,
-    accent: Color = FlipPadColors.FlipperOrange,
+    accent: Color = FlipPadColors.LedAmberCore,
     hapticsEnabled: Boolean = true,
     onPressChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
@@ -916,16 +970,26 @@ fun GripPaddleButton(
     val latestHaptics by rememberUpdatedState(hapticsEnabled)
 
     val shape = if (isRightSide) {
-        RoundedCornerShape(topStart = 10.dp, bottomStart = 4.dp, topEnd = 3.dp, bottomEnd = 3.dp)
+        RoundedCornerShape(topStart = 10.dp, bottomStart = 5.dp, topEnd = 4.dp, bottomEnd = 4.dp)
     } else {
-        RoundedCornerShape(topEnd = 10.dp, bottomEnd = 4.dp, topStart = 3.dp, bottomStart = 3.dp)
+        RoundedCornerShape(topEnd = 10.dp, bottomEnd = 5.dp, topStart = 4.dp, bottomStart = 4.dp)
     }
 
     Box(
         modifier = modifier
+            .semantics {
+                role = Role.Button
+                contentDescription = "$label grip paddle"
+            }
+            .graphicsLayer {
+                translationY = if (pressed) 1.dp.toPx() else 0f
+                val s = if (pressed) 0.96f else 1f
+                scaleX = s
+                scaleY = s
+            }
             .clip(shape)
-            .background(if (pressed) FlipPadColors.KeycapPressed else FlipPadColors.KeycapElevated)
-            .border(if (pressed) 1.5.dp else 1.dp, if (pressed) accent else FlipPadColors.BorderStrong, shape)
+            .background(if (pressed) FlipPadColors.InkPrimary else FlipPadColors.KnobChamfer)
+            .border(1.dp, if (pressed) accent else FlipPadColors.SteelOuter, shape)
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -956,30 +1020,29 @@ fun GripPaddleButton(
             },
         contentAlignment = Alignment.Center,
     ) {
-        // Accent grip edge bar
         Box(
             modifier = Modifier
-                .align(if (isRightSide) Alignment.CenterEnd else Alignment.CenterStart)
-                .size(width = 3.dp, height = 18.dp)
-                .background(if (pressed) accent else FlipPadColors.FlipperDim),
+                .align(if (isRightSide) Alignment.TopEnd else Alignment.TopStart)
+                .padding(top = 4.dp, start = 5.dp, end = 5.dp)
+                .size(5.dp)
+                .background(if (pressed) accent else FlipPadColors.LedOff.copy(alpha = 0.45f), CircleShape),
         )
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 text = label,
-                color = if (pressed) accent else FlipPadColors.TextPrimary,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Black,
-                fontSize = 10.sp,
+                color = FlipPadColors.OledInk,
+                fontFamily = RedHatMonoFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 10.5.sp,
                 maxLines = 1,
                 softWrap = false,
             )
             if (!remapBadge.isNullOrBlank()) {
                 Text(
-                    text = remapBadge.take(5).uppercase(),
-                    color = if (pressed) FlipPadColors.FlipperAmber else FlipPadColors.TextMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 7.sp,
+                    text = remapBadge.take(4).uppercase(),
+                    color = if (pressed) FlipPadColors.OledAmber else FlipPadColors.OledMicro,
+                    fontFamily = RedHatMonoFamily,
+                    fontSize = 10.5.sp,
                     maxLines = 1,
                     softWrap = false,
                 )
@@ -989,11 +1052,11 @@ fun GripPaddleButton(
 }
 
 /**
- * Iconic glowing circular STEAM / HOME hardware button with original geometric crank-link glyph.
+ * Circular spun-metal HOME / STEAM emblem button with engraved geometric crank-link glyph.
  */
 @Composable
 fun SteamEmblemButton(
-    accent: Color = FlipPadColors.FlipperOrange,
+    accent: Color = FlipPadColors.LedAmberCore,
     hapticsEnabled: Boolean = true,
     onPressChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
@@ -1005,9 +1068,18 @@ fun SteamEmblemButton(
 
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(50))
-            .background(if (pressed) accent.copy(alpha = 0.28f) else FlipPadColors.SurfaceCharcoal)
-            .border(if (pressed) 2.dp else 1.5.dp, if (pressed) accent else FlipPadColors.FlipperDim, RoundedCornerShape(50))
+            .semantics {
+                role = Role.Button
+                contentDescription = "Home emblem"
+            }
+            .graphicsLayer {
+                val s = if (pressed) 0.94f else 1f
+                scaleX = s
+                scaleY = s
+            }
+            .clip(CircleShape)
+            .background(FlipPadColors.SpunDark)
+            .border(if (pressed) 2.dp else 1.4.dp, if (pressed) accent else FlipPadColors.SteelBevelLo, CircleShape)
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -1038,22 +1110,22 @@ fun SteamEmblemButton(
             },
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(modifier = Modifier.size(22.dp)) {
-            val fg = if (pressed) FlipPadColors.TextPrimary else accent
+        Canvas(modifier = Modifier.size(20.dp)) {
+            val fg = if (pressed) accent else FlipPadColors.OledInk
             val hub = Offset(size.width * 0.68f, size.height * 0.34f)
             val knee = Offset(size.width * 0.44f, size.height * 0.68f)
             val socket = Offset(size.width * 0.16f, size.height * 0.56f)
-            drawLine(fg, socket, knee, 2.5.dp.toPx(), StrokeCap.Round)
-            drawLine(fg, knee, hub, 3.dp.toPx(), StrokeCap.Round)
-            drawCircle(fg, size.minDimension * 0.22f, hub, style = Stroke(2.dp.toPx()))
+            drawLine(fg, socket, knee, 2.3.dp.toPx(), StrokeCap.Round)
+            drawLine(fg, knee, hub, 2.7.dp.toPx(), StrokeCap.Round)
+            drawCircle(fg, size.minDimension * 0.22f, hub, style = Stroke(1.9.dp.toPx()))
             drawCircle(fg, size.minDimension * 0.08f, hub)
-            drawCircle(fg, size.minDimension * 0.12f, knee)
+            drawCircle(fg, size.minDimension * 0.11f, knee)
         }
     }
 }
 
 /**
- * Compact pill `•••` Quick Menu button matching Steam Deck quick-access button.
+ * Compact ceramic `•••` Quick Menu button.
  */
 @Composable
 fun QuickMenuButton(
@@ -1065,11 +1137,12 @@ fun QuickMenuButton(
     TactileButton(
         label = "•••",
         active = active,
-        accent = FlipPadColors.FlipperOrange,
+        accent = FlipPadColors.AmberInkCeramic,
         onClick = onClick,
         hapticsEnabled = hapticsEnabled,
-        height = 28.dp,
+        height = 30.dp,
         fontSize = 11.sp,
+        contentDescriptionOverride = "Quick menu",
         modifier = modifier,
     )
 }
