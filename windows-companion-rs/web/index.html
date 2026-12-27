@@ -8,13 +8,13 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="FlipPad" />
-  <link rel="manifest" href="/manifest.json?v=1.0.8" />
-  <link rel="icon" href="/favicon.ico?v=1.0.8" sizes="any" />
-  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.8" />
-  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.8" />
-  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.8" />
+  <link rel="manifest" href="/manifest.json?v=1.0.9" />
+  <link rel="icon" href="/favicon.ico?v=1.0.9" sizes="any" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.9" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.9" />
+  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.9" />
   <title>FlipPad</title>
-  <link rel="stylesheet" href="/style.css?v=1.0.8" />
+  <link rel="stylesheet" href="/style.css?v=1.0.9" />
 </head>
 <body>
   <div class="app" id="appRoot">
@@ -95,21 +95,19 @@
         <section class="panel active" id="panel-pad" aria-label="Touchpad">
           <div class="pad-row">
             <div class="touchpad" id="touchpad">
-              <span class="cb tl" aria-hidden="true"></span>
-              <span class="cb tr" aria-hidden="true"></span>
-              <span class="cb bl" aria-hidden="true"></span>
-              <span class="cb br" aria-hidden="true"></span>
-
               <canvas class="pad-vu pad-vu-l" id="padVuL" width="18" height="128" aria-hidden="true"></canvas>
               <canvas class="pad-vu pad-vu-r" id="padVuR" width="18" height="128" aria-hidden="true"></canvas>
 
               <div class="pad-hud">
                 <span class="micro-badge" id="gestureBadge">READY</span>
                 <span class="micro-badge cyan hidden" id="pointerBadge">0F</span>
+                <button type="button" class="key-gyro-chip" id="keyGyroToggleBtn" aria-pressed="false" aria-label="Toggle gyro air mouse">
+                  <span class="key-gyro-dot" aria-hidden="true"></span>
+                  <span id="keyGyroLabel">GYRO OFF</span>
+                </button>
               </div>
 
               <div class="pad-center-hint" id="padHint">
-                <div class="pad-hint-title">multi-touch pad</div>
                 <div class="pad-hint-sub">1F move/tap &bull; 2F scroll/RMB/pinch</div>
                 <div class="pad-hint-sub">3F Win swipe &bull; double-tap + hold = drag lock</div>
               </div>
@@ -376,14 +374,41 @@
 
         <!-- 3. KEY TAB -->
         <section class="panel" id="panel-key" aria-label="Keyboard">
-          <div class="seg-tabs" role="tablist" aria-label="Keyboard mode">
-            <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-kmode="65">65%</button>
-            <button type="button" class="seg-tab" role="tab" aria-selected="false" data-kmode="ime">IME</button>
-            <button type="button" class="seg-tab" role="tab" aria-selected="false" data-kmode="num">NUM</button>
+          <!-- Portrait shared touchpad mount: the single #touchpad node from #panel-pad is reparented here -->
+          <div class="key-pad-module" id="keyPadModule">
+            <div class="key-pad-dock" id="keyPadDock"></div>
+            <div class="key-pad-clicks" id="keyPadClicks">
+              <button type="button" class="hold-btn key-split-btn" data-btn="1" id="keyLmbBtn" aria-label="Left mouse button">
+                <span class="ksc-short">L</span>
+                <span class="ksc-lbl">LEFT</span>
+              </button>
+              <span class="key-split-sep" aria-hidden="true"></span>
+              <button type="button" class="hold-btn key-split-btn" data-btn="2" id="keyRmbBtn" aria-label="Right mouse button">
+                <span class="ksc-short">R</span>
+                <span class="ksc-lbl">RIGHT</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="kb-top-strip">
+            <div class="seg-tabs" role="tablist" aria-label="Keyboard mode">
+              <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-kmode="65">65%</button>
+              <button type="button" class="seg-tab" role="tab" aria-selected="false" data-kmode="ime">IME</button>
+              <button type="button" class="seg-tab" role="tab" aria-selected="false" data-kmode="num">NUM</button>
+            </div>
+            <button type="button" class="hw-btn kb-rot-btn" id="kbFullBtn" aria-label="Rotate keyboard fullscreen" title="Rotate fullscreen keyboard">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="7" y="4" width="10" height="16" rx="2"/>
+                <path d="M2 12a10 10 0 0 1 3-7"/>
+                <path d="M5 2v3H2"/>
+                <path d="M22 12a10 10 0 0 1-3 7"/>
+                <path d="M19 22v-3h3"/>
+              </svg>
+            </button>
           </div>
 
           <div class="kview active" id="kview-65">
-            <div class="kb-plate">
+            <div class="kb-plate kb-plate-port">
               <div class="kb-row">
                 <button type="button" class="kbtn accent-soft" data-hid="41">ESC</button>
                 <button type="button" class="kbtn" data-hid="43">TAB</button>
@@ -414,6 +439,31 @@
                 <button type="button" class="kbtn" data-hid="81" aria-label="Down">&darr;</button>
                 <button type="button" class="kbtn" data-hid="79" aria-label="Right">&rarr;</button>
               </div>
+            </div>
+            <div class="kb-plate kb-plate-land" id="kbLandPlate" aria-label="Landscape 65 percent mechanical keyboard">
+              <div class="kb-land-bar">
+                <button type="button" class="kbtn accent-soft kb-land-esc" data-hid="41">ESC</button>
+                <div class="kb-land-pills">
+                  <button type="button" class="kb-land-pill active" data-lkmode="65">65%</button>
+                  <button type="button" class="kb-land-pill" data-lkmode="ime">IME</button>
+                  <button type="button" class="kb-land-pill" data-lkmode="num">NUM</button>
+                </div>
+                <button type="button" class="kbtn toggle kb-land-util" id="toggleLandFRow" aria-pressed="false">F1–12</button>
+                <span class="kb-land-title">65% mechanical</span>
+                <button type="button" class="kbtn kb-land-rot" id="kbLandExitBtn" aria-label="Exit fullscreen landscape keyboard" title="Exit fullscreen">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="4" y="7" width="16" height="10" rx="2"/>
+                    <path d="M9 3l3 2-3 2"/>
+                    <path d="M15 21l-3-2 3-2"/>
+                  </svg>
+                </button>
+              </div>
+              <div class="kb-row kb-land-frow hidden" id="kbLandFRow"></div>
+              <div class="kb-row" id="kbLandR1"></div>
+              <div class="kb-row" id="kbLandR2"></div>
+              <div class="kb-row" id="kbLandR3"></div>
+              <div class="kb-row" id="kbLandR4"></div>
+              <div class="kb-row" id="kbLandR5"></div>
             </div>
           </div>
 
@@ -819,7 +869,7 @@
         </button>
       </nav>
     </div>
-    <div class="chassis-engraved" aria-hidden="true">flippad [v1.0.8]</div>
+    <div class="chassis-engraved" aria-hidden="true">flippad [v1.0.9]</div>
   </div>
 
   <!-- OLED Dim Scrim -->
@@ -839,6 +889,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=1.0.8"></script>
+  <script src="/app.js?v=1.0.9"></script>
 </body>
 </html>

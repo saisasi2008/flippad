@@ -219,7 +219,7 @@ class FlipPadViewModel(
             val dtSec = motionEngine.lastGyroDtSec().coerceIn(0.002f, 0.05f)
 
             val tab = _selectedTab.value
-            val isPadAirMouse = tab == FlipPadTab.PAD
+            val isPadAirMouse = tab == FlipPadTab.PAD || tab == FlipPadTab.KEY
             val isGameActive = tab == FlipPadTab.GAME && !_gamepadEditMode.value
             val gameMode = cur.gamepadGyroMode
             if (isGameActive && !isGamepadGyroGateOpen(cur.gyroActivationMode)) {
@@ -457,7 +457,7 @@ class FlipPadViewModel(
         val cur = prefs.currentSettings()
         if (!cur.gyroClickFreeze || !_airMouseActive.value || _clutchActive.value) return
         val tab = _selectedTab.value
-        val isAim = tab == FlipPadTab.PAD ||
+        val isAim = tab == FlipPadTab.PAD || tab == FlipPadTab.KEY ||
             (tab == FlipPadTab.GAME && !_gamepadEditMode.value && cur.gamepadGyroMode == GamepadGyroMode.AIR_MOUSE)
         if (!isAim || status.value.state != LinkState.CONNECTED || cur.oledDimMode) return
         val packed = motionEngine.onClickStart()
@@ -544,7 +544,10 @@ class FlipPadViewModel(
             _clutchActive.value = false
             zeroRightStickIfActive()
             // Keep air-mouse and tilt-steering roles strictly separate across tab switches
-            if (prevTab == FlipPadTab.PAD && tab != FlipPadTab.PAD) {
+            // Keep air-mouse active across PAD <-> KEY while isolating GAME tilt steering
+            if ((prevTab == FlipPadTab.PAD || prevTab == FlipPadTab.KEY) &&
+                tab != FlipPadTab.PAD && tab != FlipPadTab.KEY
+            ) {
                 _airMouseActive.value = false
                 resetGyroAccumulators()
             }
@@ -569,12 +572,17 @@ class FlipPadViewModel(
                 }
             }
         }
-        if ((prevTab == FlipPadTab.PAD || prevTab == FlipPadTab.GAME) && prevTab != tab && mouseButtons != 0) {
+        if ((prevTab == FlipPadTab.PAD || prevTab == FlipPadTab.GAME || prevTab == FlipPadTab.KEY) &&
+            tab != FlipPadTab.PAD && tab != FlipPadTab.GAME && tab != FlipPadTab.KEY &&
+            mouseButtons != 0
+        ) {
             mouseButtons = 0
             hub.sendMouse(MouseState())
         }
-        if (tab != FlipPadTab.GAME) {
+        if (tab != FlipPadTab.GAME && tab != FlipPadTab.KEY) {
             if (_landscapeLocked.value) _landscapeLocked.value = false
+        }
+        if (tab != FlipPadTab.GAME) {
             if (_gamepadEditMode.value) {
                 _gamepadEditMode.value = false
                 _selectedControlId.value = null
@@ -926,7 +934,7 @@ class FlipPadViewModel(
         }
 
         val needAirMouse = activeAllowed && _airMouseActive.value && motionEngine.airMouseAvailable &&
-            (tab == FlipPadTab.PAD || (tab == FlipPadTab.GAME && (gameMode == GamepadGyroMode.AIR_MOUSE || gameMode == GamepadGyroMode.RIGHT_STICK)))
+            (tab == FlipPadTab.PAD || tab == FlipPadTab.KEY || (tab == FlipPadTab.GAME && (gameMode == GamepadGyroMode.AIR_MOUSE || gameMode == GamepadGyroMode.RIGHT_STICK)))
         val needTilt = activeAllowed && _tiltSteeringActive.value && motionEngine.tiltSteeringAvailable &&
             tab == FlipPadTab.GAME && gameMode == GamepadGyroMode.TILT_STEER
         // Avoid waking full aim-gyro pipeline when DSU is enabled solely alongside TILT_STEER.

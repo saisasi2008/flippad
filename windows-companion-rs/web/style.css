@@ -856,6 +856,121 @@ textarea:focus-visible,
   color: var(--cyan-oled);
   border-color: rgba(103, 212, 245, 0.52);
 }
+.key-gyro-chip {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid rgba(242, 242, 238, 0.3);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--oled-ink-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  pointer-events: auto;
+  white-space: nowrap;
+}
+.key-gyro-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: rgba(155, 158, 157, 0.65);
+  flex-shrink: 0;
+}
+.key-gyro-chip[aria-pressed="true"] {
+  border-color: rgba(255, 132, 77, 0.85);
+  background: rgba(255, 90, 26, 0.16);
+  color: var(--oled-amber);
+}
+.key-gyro-chip[aria-pressed="true"] .key-gyro-dot {
+  background: var(--amber-led);
+  box-shadow: 0 0 6px rgba(255, 90, 26, 0.72);
+}
+
+/* Portrait KEY shared touchpad dock (single #touchpad reparented here — zero duplicate pad code) */
+.key-pad-module {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 150px;
+  border-radius: var(--r-oled);
+  background: var(--oled-void);
+  box-shadow: var(--oled-recess);
+  overflow: hidden;
+}
+.key-pad-dock {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+}
+.key-pad-dock .touchpad {
+  flex: 1;
+  min-height: 0;
+  border-radius: var(--r-oled) var(--r-oled) 0 0;
+  box-shadow: none;
+}
+.key-pad-dock .pad-hud {
+  top: 10px;
+  left: 12px;
+  right: 12px;
+}
+.key-pad-dock #pointerBadge,
+.key-pad-dock .pad-center-hint {
+  display: none;
+}
+.key-pad-dock .key-gyro-chip {
+  display: inline-flex;
+}
+.key-pad-clicks {
+  display: flex;
+  align-items: stretch;
+  height: 40px;
+  flex-shrink: 0;
+  background: rgba(0, 0, 0, 0.28);
+  border-top: 1px solid rgba(242, 242, 238, 0.22);
+}
+#keyPadClicks .hold-btn.key-split-btn {
+  flex: 1;
+  height: 100%;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  letter-spacing: 0.04em;
+  transition: background 90ms ease, color 90ms ease;
+}
+#keyPadClicks .hold-btn.key-split-btn .ksc-short {
+  color: var(--oled-ink);
+  font-weight: 600;
+  font-size: 11.5px;
+}
+#keyPadClicks .hold-btn.key-split-btn .ksc-lbl {
+  color: var(--oled-micro);
+  font-weight: 400;
+  font-size: 11px;
+}
+#keyPadClicks .hold-btn.key-split-btn.pressed {
+  transform: none;
+  background: rgba(255, 90, 26, 0.22);
+  box-shadow: none;
+}
+#keyPadClicks .hold-btn.key-split-btn.pressed .ksc-short,
+#keyPadClicks .hold-btn.key-split-btn.pressed .ksc-lbl {
+  color: var(--oled-amber);
+}
+.key-split-sep {
+  width: 1px;
+  background: rgba(242, 242, 238, 0.22);
+  flex-shrink: 0;
+}
 
 .pad-center-hint {
   position: absolute;
@@ -883,16 +998,45 @@ textarea:focus-visible,
   color: var(--oled-micro);
 }
 
-.reticle-layer { position: absolute; inset: 0; pointer-events: none; }
+.reticle-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
 .touch-reticle {
   position: absolute;
-  width: 44px;
-  height: 44px;
-  margin-left: -22px;
-  margin-top: -22px;
+  width: 34px;
+  height: 34px;
+  margin-left: -17px;
+  margin-top: -17px;
   border-radius: 50%;
-  border: 1.5px solid var(--oled-ink);
-  background: rgba(242, 242, 238, 0.08);
+  border: 1.2px solid rgba(242, 242, 238, 0.86);
+  background: radial-gradient(circle, rgba(255, 90, 26, 0.32) 0%, rgba(255, 90, 26, 0.08) 38%, transparent 72%);
+  animation: reticleEnter 140ms var(--ease-out-mech) both;
+}
+.touch-reticle::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  margin-top: -4px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 32% 32%, #ffbf75 0%, #ff5a1a 46%, #b83800 100%);
+  box-shadow: 0 0 6px rgba(255, 90, 26, 0.6);
+}
+.touch-reticle::after {
+  content: '';
+  position: absolute;
+  inset: -6px;
+  border-radius: 50%;
+  background:
+    linear-gradient(rgba(242, 242, 238, 0.55), rgba(242, 242, 238, 0.55)) center top / 1px 6px no-repeat,
+    linear-gradient(rgba(242, 242, 238, 0.55), rgba(242, 242, 238, 0.55)) center bottom / 1px 6px no-repeat,
+    linear-gradient(rgba(242, 242, 238, 0.55), rgba(242, 242, 238, 0.55)) left center / 6px 1px no-repeat,
+    linear-gradient(rgba(242, 242, 238, 0.55), rgba(242, 242, 238, 0.55)) right center / 6px 1px no-repeat;
+}
+@keyframes reticleEnter {
+  from { transform: scale(0.45); opacity: 0.4; }
+  to { transform: scale(1); opacity: 1; }
 }
 
 /* Knurled Anodized Scroll Groove */
@@ -1387,6 +1531,20 @@ textarea:focus-visible,
 }
 
 /* 3. KEY TAB — Recessed Matte-Black Switch Plate + Milled PBT Ceramic Keycaps */
+.kb-top-strip {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.kb-top-strip .seg-tabs { flex: 1; }
+.kb-rot-btn {
+  width: 48px;
+  min-height: 48px;
+  padding: 0;
+  border-radius: var(--r-panel);
+  flex-shrink: 0;
+}
 .seg-tabs {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -1414,7 +1572,7 @@ textarea:focus-visible,
   color: var(--oled-ink);
 }
 
-.kview { display: none; flex-direction: column; gap: 6px; flex: 1; min-height: 0; overflow-y: auto; }
+.kview { display: none; flex-direction: column; gap: 6px; flex: 0 0 auto; min-height: 0; overflow-y: auto; }
 .kview.active { display: flex; }
 
 .kb-plate {
@@ -1424,7 +1582,75 @@ textarea:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 4px;
+  flex: 0 0 auto;
+  min-height: 0;
 }
+.kb-plate-land { display: none; }
+.kb-plate-port .kb-row { flex: 0 0 auto; min-height: 0; }
+.kb-plate-port .kbtn { height: 40px; min-height: 40px; }
+.kb-land-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 36px;
+  padding: 3px 5px;
+  border-radius: 7px;
+  background: linear-gradient(180deg, var(--oled-sheen) 0%, var(--oled-bg) 38%, var(--oled-void) 100%);
+  box-shadow: var(--oled-recess);
+  flex-shrink: 0;
+}
+.kb-land-esc { flex: 0 0 54px; width: 54px; max-width: 54px; height: 100%; font-size: 11px; }
+.kb-land-util { flex: 0 0 auto; width: auto; max-width: 74px; height: 100%; padding: 0 10px; font-size: 11px; }
+.kb-land-rot { flex: 0 0 38px; width: 38px; max-width: 38px; height: 100%; padding: 0; background: #232528; color: #f2f2ee; box-shadow: inset 0 0 0 1px var(--oled-stroke); }
+.kb-land-pills {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 2px;
+  height: 100%;
+  padding: 2px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  flex-shrink: 0;
+}
+.kb-land-pill {
+  border: none;
+  border-radius: 4px;
+  padding: 0 10px;
+  background: transparent;
+  color: #d6d8d4;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.kb-land-pill.active { background: var(--oled-ink); color: var(--oled-bg); }
+.kb-land-title {
+  margin-left: auto;
+  margin-right: 4px;
+  font-family: var(--font-sans);
+  font-weight: 300;
+  font-size: 13px;
+  color: var(--oled-micro);
+  white-space: nowrap;
+}
+.kb-plate-land .kb-row { flex: 1; min-height: 0; gap: 3px; }
+.kb-plate-land .kb-land-frow { flex: 0.78; }
+.kbtn.kb-land-rot {
+  flex: 0 0 38px;
+  max-width: 38px;
+  background: #232528;
+  color: #f2f2ee;
+  box-shadow: inset 0 0 0 1px rgba(242, 242, 238, 0.25);
+}
+.kb-plate-land .kbtn { height: 100%; min-height: 0; font-size: 13px; padding: 0 2px; }
+.kb-plate-land .kbtn.mod, .kb-plate-land .kbtn.dark-cap { font-size: 11px; }
+.kbtn.dark-cap {
+  background: linear-gradient(180deg, #2d3035 0%, #222428 100%);
+  color: var(--oled-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 -2px 0 rgba(0, 0, 0, 0.45);
+}
+.kbtn.dark-cap:active, .kbtn.dark-cap.pressed { background: #191b1e; }
 
 .kb-row { display: flex; gap: 3px; width: 100%; }
 .kb-scroll-row { display: flex; gap: 3px; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
@@ -1918,7 +2144,7 @@ textarea:focus-visible,
   .oled-mode-title { display: none; }
 }
 
-/* Landscape compact racing layout */
+/* Landscape compact racing & full-bleed 65% mechanical keyboard layout */
 @media (orientation: landscape) and (max-height: 520px) {
   .topbar { min-height: 40px; padding: 2px 8px; }
   .pad-vu { height: min(84px, calc(100% - 56px)); }
@@ -1939,6 +2165,21 @@ textarea:focus-visible,
   .dpad { grid-template-columns: repeat(3, 28px); grid-template-rows: repeat(3, 28px); }
   .abxy { grid-template-columns: repeat(3, 30px); grid-template-rows: repeat(3, 30px); }
   .game-note { display: none; }
+
+  /* Full-screen physical 65% keyboard in landscape */
+  #panel-key .key-pad-module { display: none; }
+  #panel-key .kb-top-strip { display: none; }
+  #panel-key .kb-plate-port { display: none; }
+  #panel-key .kb-plate-land { display: flex; flex: 1; height: 100%; }
+  #panel-key .kview { flex: 1; overflow: hidden; }
+  #panel-key .numpad-grid { flex: 1; height: 100%; }
+  #panel-key .kbtn.num { height: 100%; }
+
+  /* When fullscreen toggled on KEY, hide shell bars completely for edge-to-edge typing */
+  html.kb-fullscreen .app { max-width: none; padding: 4px; border-radius: 0; gap: 0; }
+  html.kb-fullscreen .topbar,
+  html.kb-fullscreen .tabbar,
+  html.kb-fullscreen .chassis-engraved { display: none; }
 }
 @media (orientation: landscape) and (max-height: 360px) {
   #panel-game { overflow-y: auto; }
@@ -1948,7 +2189,8 @@ textarea:focus-visible,
 /* Reduced motion */
 @media (prefers-reduced-motion: reduce) {
   .panel,
-  .modal-card {
+  .modal-card,
+  .touch-reticle {
     animation: none !important;
   }
   .oled-mode-title,

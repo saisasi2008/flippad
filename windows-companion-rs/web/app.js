@@ -1578,7 +1578,7 @@
           clearAlert();
           setStatus('ok', 'WEB');
           $('authBanner')?.classList.add('hidden');
-          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.8'})`;
+          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.9'})`;
           if ($('pairStatus')) $('pairStatus').textContent = status;
           logDiag('WS', status);
           send({ t: 'telemetry' });
@@ -1696,7 +1696,7 @@
       const info = await res.json();
       activeHostInfo = info;
       if ($('infoHost')) $('infoHost').textContent = info.hostName || '-';
-      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.8'}`;
+      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.9'}`;
       if ($('infoLan')) $('infoLan').textContent = (info.lanIps && info.lanIps.length) ? info.lanIps.join(', ') : '-';
       if ($('infoTs')) $('infoTs').textContent = info.tailscaleIp || 'Not detected';
       if ($('infoGamepad')) $('infoGamepad').textContent = info.vigem ? `ViGEmBus (${info.gamepadMode})` : `Keyboard (${info.gamepadMode})`;
@@ -1795,9 +1795,29 @@
       oledSwapTimer = null;
     }, 45);
   }
+  function syncTouchpadHost(tabName) {
+    const tp = $('touchpad');
+    const dock = $('keyPadDock');
+    const padRow = document.querySelector('#panel-pad .pad-row');
+    const strip = $('scrollStrip');
+    if (!tp || !dock || !padRow) return;
+    if (tabName === 'key') {
+      if (tp.parentElement !== dock) dock.appendChild(tp);
+    } else if (tp.parentElement !== padRow) {
+      padRow.insertBefore(tp, strip || null);
+    }
+  }
+  function syncKeyGyroUi(active) {
+    const btn = $('keyGyroToggleBtn');
+    const lbl = $('keyGyroLabel');
+    if (btn) btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    if (lbl) lbl.textContent = active ? 'GYRO ON' : 'GYRO OFF';
+  }
   function switchTab(name) {
     releaseAllInputs();
+    if (name !== 'key') document.documentElement.classList.remove('kb-fullscreen');
     if (name !== 'settings') lastActiveTab = name;
+    syncTouchpadHost(name);
     document.querySelectorAll('.tab').forEach((t) => {
       const on = t.dataset.tab === name;
       t.classList.toggle('active', on);
@@ -2690,6 +2710,7 @@
     if ($('padUtilRow')) $('padUtilRow').classList.remove('gyro-on');
     if ($('padGyroBtn')) $('padGyroBtn').setAttribute('aria-pressed', 'false');
     if ($('padGyroLabel')) $('padGyroLabel').textContent = 'GYRO AIR';
+    syncKeyGyroUi(false);
     if ($('padGyroLed')) $('padGyroLed').classList.add('hidden');
     if ($('padClutchBtn')) {
       $('padClutchBtn').classList.add('hidden');
@@ -3291,6 +3312,7 @@
       $('padUtilRow')?.classList.add('gyro-on');
       $('padGyroBtn')?.setAttribute('aria-pressed', 'true');
       if ($('padGyroLabel')) $('padGyroLabel').textContent = 'AIR ON';
+      syncKeyGyroUi(true);
       $('padGyroLed')?.classList.remove('hidden');
       $('padClutchBtn')?.classList.remove('hidden');
       $('padGyroCalBtn')?.classList.remove('hidden');
@@ -3575,6 +3597,12 @@
       }
       beginGyroAir('mouse');
     });
+  });
+
+  $('keyGyroToggleBtn')?.addEventListener('pointerdown', (e) => { e.stopPropagation(); });
+  $('keyGyroToggleBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    $('padGyroBtn')?.click();
   });
 
   $('padGyroCalBtn')?.addEventListener('click', () => {
@@ -4016,18 +4044,20 @@
     tick(false);
   });
 
-  $('gameFullBtn')?.addEventListener('click', async () => {
+  const toggleLandscapeFullscreen = async (isKeyboard) => {
     try {
       const root = document.documentElement;
       const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
       if (!fsEl) {
+        if (isKeyboard) root.classList.add('kb-fullscreen');
         const req = root.requestFullscreen || root.webkitRequestFullscreen;
-        if (!req) { showToast('Fullscreen not supported on this browser.'); return; }
+        if (!req) { showToast('Rotate phone sideways for fullscreen keyboard.'); return; }
         await req.call(root);
         if (screen.orientation && typeof screen.orientation.lock === 'function') {
           screen.orientation.lock('landscape').catch(() => {});
         }
       } else {
+        root.classList.remove('kb-fullscreen');
         const exit = document.exitFullscreen || document.webkitExitFullscreen;
         if (exit) await exit.call(document);
         if (screen.orientation && typeof screen.orientation.unlock === 'function') {
@@ -4035,9 +4065,16 @@
         }
       }
     } catch {
-      showToast('Fullscreen not supported on this browser.');
+      showToast('Rotate phone sideways for fullscreen keyboard.');
     }
+  };
+  document.addEventListener('fullscreenchange', () => {
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if (!fsEl) document.documentElement.classList.remove('kb-fullscreen');
   });
+  $('gameFullBtn')?.addEventListener('click', () => toggleLandscapeFullscreen(false));
+  $('kbFullBtn')?.addEventListener('click', () => toggleLandscapeFullscreen(true));
+  $('kbLandExitBtn')?.addEventListener('click', () => toggleLandscapeFullscreen(true));
 
   $('steamEditBtn')?.addEventListener('click', () => {
     editMode = !editMode;
@@ -4493,6 +4530,90 @@
   $('toggleSymRow')?.addEventListener('click', () => {
     const on = !$('kbSymRow').classList.toggle('hidden');
     $('toggleSymRow').setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+
+  // Full-bleed landscape 65% mechanical keyboard rows (placed after static querySelectorAll listeners to avoid double taps)
+  function buildLandRow(container, specs) {
+    if (!container) return;
+    container.replaceChildren();
+    for (const s of specs) {
+      const btn = el('button', 'kbtn');
+      btn.type = 'button';
+      btn.style.flex = String(s.w || 1);
+      if (s.dark) btn.classList.add('dark-cap');
+      if (s.accent) btn.classList.add('accent');
+      if (s.mod) {
+        btn.classList.add('mod');
+        btn.dataset.mod = String(s.mod);
+        btn.setAttribute('aria-pressed', (latchedMod & s.mod) !== 0 ? 'true' : 'false');
+        btn.textContent = s.label;
+        btn.addEventListener('click', () => {
+          latchedMod ^= s.mod;
+          syncModButtons();
+          tick(true);
+        });
+      } else {
+        btn.dataset.hid = String(s.hid);
+        if (s.shift && s.shift !== s.label) {
+          btn.dataset.base = s.label;
+          btn.dataset.shift = s.shift;
+          btn.appendChild(el('span', 'main', s.label));
+        } else {
+          btn.textContent = s.label;
+        }
+        if (s.aria) btn.setAttribute('aria-label', s.aria);
+        btn.addEventListener('click', () => tapHidKey(s.hid, 0));
+      }
+      container.appendChild(btn);
+    }
+  }
+  const lk = (label, shift, hid, w = 1) => ({ label, shift, hid, w });
+  const lm = (label, hid, w = 1, dark = true, accent = false, aria = '') => ({ label, hid, w, dark, accent, aria });
+  const lmod = (label, mod, w = 1) => ({ label, mod, w, dark: true });
+  buildLandRow($('kbLandFRow'), fKeys.map(([l, , h]) => lm(l, h, 1, true)));
+  buildLandRow($('kbLandR1'), [
+    lk('`', '~', 0x35, 0.92), lk('1', '!', 0x1E), lk('2', '@', 0x1F), lk('3', '#', 0x20),
+    lk('4', '$', 0x21), lk('5', '%', 0x22), lk('6', '^', 0x23), lk('7', '&', 0x24),
+    lk('8', '*', 0x25), lk('9', '(', 0x26), lk('0', ')', 0x27),
+    lk('-', '_', 0x2D), lk('=', '+', 0x2E), lm('BKSP', 0x2A, 1.68),
+  ]);
+  buildLandRow($('kbLandR2'), [
+    lm('TAB', 0x2B, 1.38), lk('q', 'Q', 0x14), lk('w', 'W', 0x1A), lk('e', 'E', 0x08),
+    lk('r', 'R', 0x15), lk('t', 'T', 0x17), lk('y', 'Y', 0x1C), lk('u', 'U', 0x18),
+    lk('i', 'I', 0x0C), lk('o', 'O', 0x12), lk('p', 'P', 0x13),
+    lk('[', '{', 0x2F), lk(']', '}', 0x30), lk('\\', '|', 0x31, 1.22),
+  ]);
+  buildLandRow($('kbLandR3'), [
+    lm('CAPS', 0x39, 1.56), lk('a', 'A', 0x04), lk('s', 'S', 0x16), lk('d', 'D', 0x07),
+    lk('f', 'F', 0x09), lk('g', 'G', 0x0A), lk('h', 'H', 0x0B), lk('j', 'J', 0x0D),
+    lk('k', 'K', 0x0E), lk('l', 'L', 0x0F), lk(';', ':', 0x33), lk("'", '"', 0x34),
+    lm('RET', 0x28, 1.86, false, true),
+  ]);
+  buildLandRow($('kbLandR4'), [
+    lmod('SHF', 2, 1.9), lk('z', 'Z', 0x1D), lk('x', 'X', 0x1B), lk('c', 'C', 0x06),
+    lk('v', 'V', 0x19), lk('b', 'B', 0x05), lk('n', 'N', 0x11), lk('m', 'M', 0x10),
+    lk(',', '<', 0x36), lk('.', '>', 0x37), lk('/', '?', 0x38),
+    lm('DEL', 0x4C, 1.1), lm('▲', 0x52, 1, true, false, 'Arrow up'), lm('PGDN', 0x4E, 1),
+  ]);
+  buildLandRow($('kbLandR5'), [
+    lmod('CTL', 1, 1.15), lmod('WIN', 8, 1.05), lmod('ALT', 4, 1.05),
+    lm('SPACE', 0x2C, 4.75, false), lmod('RALT', 64, 1.05),
+    lm('HOME', 0x4A, 1), lm('END', 0x4D, 0.95),
+    lm('◄', 0x50, 1, true, false, 'Arrow left'), lm('▼', 0x51, 1, true, false, 'Arrow down'),
+    lm('►', 0x4F, 1, true, false, 'Arrow right'),
+  ]);
+  $('toggleLandFRow')?.addEventListener('click', () => {
+    const on = !$('kbLandFRow').classList.toggle('hidden');
+    $('toggleLandFRow').setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  document.querySelectorAll('.kb-land-pill[data-lkmode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const m = btn.dataset.lkmode;
+      document.querySelector(`.seg-tab[data-kmode="${m}"]`)?.click();
+      document.querySelectorAll('.kb-land-pill[data-lkmode]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.lkmode === m);
+      });
+    });
   });
 
   // IME Stream Mode
@@ -5498,6 +5619,6 @@
   }
 
   // ===== Boot =====
-  logDiag('INIT', 'FlipPad Web Controller v1.0.8 ready');
+  logDiag('INIT', 'FlipPad Web Controller v1.0.9 ready');
   refreshInfo().finally(() => connect(false));
 })();

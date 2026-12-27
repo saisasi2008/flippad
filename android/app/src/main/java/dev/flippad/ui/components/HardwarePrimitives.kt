@@ -43,7 +43,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryStd
-import androidx.compose.material.icons.rounded.BrightnessLow
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Link
@@ -1255,6 +1255,8 @@ fun TactileButton(
     iconTint: Color? = null,
     darkCap: Boolean = false,
     enamelFill: Boolean = false,
+    horizontalPadding: Dp = 6.dp,
+    useExplicitHeight: Boolean = true,
     contentDescriptionOverride: String? = null,
 ) {
     val view = LocalView.current
@@ -1296,7 +1298,7 @@ fun TactileButton(
 
     Box(
         modifier = modifier
-            .height(height)
+            .then(if (useExplicitHeight) Modifier.height(height) else Modifier)
             .semantics {
                 role = Role.Button
                 if (contentDescriptionOverride != null) {
@@ -1342,7 +1344,7 @@ fun TactileButton(
                 view.flippadTick(hapticsEnabled)
                 onClick()
             }
-            .padding(horizontal = 6.dp),
+            .padding(horizontal = horizontalPadding),
         contentAlignment = Alignment.Center,
     ) {
         if (effectiveLedColor != null) {
@@ -1608,7 +1610,7 @@ fun TopHardwareBar(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.BrightnessLow,
+                        imageVector = Icons.Rounded.DarkMode,
                         contentDescription = "OLED dim toggle",
                         tint = if (oledDimActive) FlipPadColors.OledAmber else FlipPadColors.OledInkSecondary,
                         modifier = Modifier.size(18.dp),

@@ -15,7 +15,7 @@ use sha1::{Digest as _, Sha1};
 use subtle::ConstantTimeEq as _;
 
 pub const PROTO_VERSION: u32 = 1;
-pub const SERVER_VERSION: &str = "1.0.8";
+pub const SERVER_VERSION: &str = "1.0.9";
 pub const DEFAULT_PORT: u16 = 37_284;
 pub const DEFAULT_WEB_PORT: u16 = 37_285;
 pub const DEFAULT_HTTPS_PORT: u16 = 37_286;

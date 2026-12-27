@@ -1,8 +1,8 @@
 [package]
 name = "flippad-companion"
-# Keep aligned with protocol::SERVER_VERSION ("1.0.8").
+# Keep aligned with protocol::SERVER_VERSION ("1.0.9").
 # The Inno Setup installer can override the setup version via -DMyAppVersion.
-version = "1.0.8"
+version = "1.0.9"
 edition = "2024"
 description = "FlipPad Windows Companion server and tray host (pure Rust)"
 license = "MIT"

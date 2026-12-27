@@ -185,7 +185,10 @@ fun FlipPadRoot(
         else -> 0f
     }
 
-    val hideChrome = isLandscape && selectedTab == FlipPadTab.GAME && landscapeLocked && !settingsOpen
+    val hideChrome = isLandscape &&
+        (selectedTab == FlipPadTab.GAME || selectedTab == FlipPadTab.KEY) &&
+        landscapeLocked &&
+        !settingsOpen
 
     Box(modifier = Modifier.fillMaxSize()) {
         AnodizedChassisFrame(
@@ -431,6 +434,21 @@ fun FlipPadRoot(
                                 FlipPadTab.KEY -> KeyboardScreen(
                                     imeQuickBarKeys = settings.imeQuickBarKeys,
                                     hapticsEnabled = settings.hapticsEnabled,
+                                    landscapeLocked = landscapeLocked,
+                                    onToggleLandscapeLock = viewModel::toggleLandscapeLock,
+                                    pointerSensitivity = settings.pointerSensitivity,
+                                    scrollSensitivity = settings.scrollSensitivity,
+                                    gyroActive = airMouseActive,
+                                    gyroAvailable = viewModel.motionEngine.airMouseAvailable,
+                                    tiltSteeringAvailable = viewModel.motionEngine.tiltSteeringAvailable,
+                                    sensorHealth = sensorHealth,
+                                    sensorKind = viewModel.motionEngine.sensorKind,
+                                    onToggleGyro = viewModel::toggleGyro,
+                                    onMouseDelta = viewModel::sendMouseDelta,
+                                    onMouseButtonChange = viewModel::setMouseButton,
+                                    onMouseQuickClick = viewModel::quickClick,
+                                    onMouseZoomStep = viewModel::zoomWheel,
+                                    onThreeFingerGesture = viewModel::handleThreeFingerGesture,
                                     onKeyTap = viewModel::tapKey,
                                     onSendText = viewModel::sendText,
                                     onQuickChip = viewModel::sendQuickChip,

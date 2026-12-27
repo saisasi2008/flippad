@@ -41,6 +41,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,7 +50,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -63,7 +63,6 @@ import dev.flippad.domain.PointerMath
 import dev.flippad.sensors.MotionEngine
 import dev.flippad.ui.components.CeramicPanel
 import dev.flippad.ui.components.ChannelSpacer
-import dev.flippad.ui.components.CornerBracketOverlay
 import dev.flippad.ui.components.DotMatrixVuColumn
 import dev.flippad.ui.components.HoldTouchButton
 import dev.flippad.ui.components.OledBracketBox
@@ -74,6 +73,7 @@ import dev.flippad.ui.components.TactileButton
 import dev.flippad.ui.components.flippadTick
 import dev.flippad.ui.theme.FlipPadColors
 import dev.flippad.ui.theme.HankenGroteskFamily
+import dev.flippad.ui.theme.LocalReducedMotion
 import dev.flippad.ui.theme.RedHatMonoFamily
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -81,8 +81,12 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.hypot
 
+/**
+ * Shared live multi-touch OLED touchpad surface reused by BOTH `TouchpadScreen` (PAD tab)
+ * and `KeyboardScreen` (portrait KEY tab) — zero duplicate gesture, reticle, or VU code.
+ */
 @Composable
-fun TouchpadScreen(
+fun TouchpadSurface(
     pointerSensitivity: Float,
     scrollSensitivity: Float,
     gyroActive: Boolean,
@@ -93,24 +97,36 @@ fun TouchpadScreen(
     onQuickClick: (buttonMask: Int) -> Unit,
     onZoomStep: (wheelDelta: Int) -> Unit,
     onThreeFingerGesture: (direction: String) -> Unit = {},
-    onToggleGyro: () -> Unit,
-    onCalibrateGyro: () -> Unit,
     modifier: Modifier = Modifier,
     clutchActive: Boolean = false,
-    onClutchChange: (Boolean) -> Unit = {},
     tiltSteeringAvailable: Boolean = false,
     sensorHealth: MotionEngine.SensorHealth = MotionEngine.SensorHealth.OK,
     sensorKind: MotionEngine.SensorKind = MotionEngine.SensorKind.GYROSCOPE,
+    heldButtons: Int = 0,
+    onHeldButtonsChange: (Int) -> Unit = {},
+    showBottomHint: Boolean = true,
+    onVelXChange: (Float) -> Unit = {},
+    onVelYChange: (Float) -> Unit = {},
+    onDragHoldChange: (Boolean) -> Unit = {},
+    externalVelX: Float = 0f,
+    externalVelY: Float = 0f,
+    externalStatusLabel: String? = null,
+    topRightOverlay: (@Composable () -> Unit)? = null,
+    bottomBarContent: (@Composable () -> Unit)? = null,
 ) {
     val view: View = LocalView.current
     val coroutineScope = rememberCoroutineScope()
     var momentumJob by remember { mutableStateOf<Job?>(null) }
     var gestureLabel by remember { mutableStateOf("READY") }
     var dragHoldActive by remember { mutableStateOf(false) }
-    var scrollThumbY by remember { mutableFloatStateOf(-1f) }
     var activePointers by remember { mutableIntStateOf(0) }
     val touchPoints = remember { mutableStateListOf<Offset>() }
-    var heldButtons by remember { mutableIntStateOf(0) }
+    val trailDots = remember { mutableStateListOf<Pair<Offset, Long>>() }
+    val tapPulses = remember { mutableStateListOf<Triple<Offset, Long, Boolean>>() }
+    var animNowNanos by remember { mutableStateOf(0L) }
+    var touchDownNanos by remember { mutableStateOf(0L) }
+    var wasTouching by remember { mutableStateOf(false) }
+    val reducedMotion = LocalReducedMotion.current
     var velLevelX by remember { mutableFloatStateOf(0f) }
     var velLevelY by remember { mutableFloatStateOf(0f) }
     val density = LocalDensity.current
@@ -144,32 +160,49 @@ fun TouchpadScreen(
     }
 
     LaunchedEffect(gyroActive, clutchActive, sensorHealth, gyroAvailable, tiltSteeringAvailable) {
-        if (activePointers == 0 && !dragHoldActive && scrollThumbY < 0f) {
+        if (activePointers == 0 && !dragHoldActive) {
             gestureLabel = idleStatusLabel()
         }
     }
 
-    // Decay VU impulses back to 0 cleanly when touch ends so the VU loop goes idle
-    LaunchedEffect(activePointers, scrollThumbY) {
-        if (activePointers == 0 && scrollThumbY < 0f) {
-            velLevelX = 0f
-            velLevelY = 0f
+    val hasActiveTouchAnim = !reducedMotion &&
+        (touchPoints.isNotEmpty() || trailDots.isNotEmpty() || tapPulses.isNotEmpty())
+    LaunchedEffect(hasActiveTouchAnim) {
+        if (!hasActiveTouchAnim) {
+            animNowNanos = 0L
+            return@LaunchedEffect
+        }
+        while (true) {
+            val now = withFrameNanos { it }
+            animNowNanos = now
+            trailDots.removeAll { (now - it.second) > 240_000_000L }
+            tapPulses.removeAll { (now - it.second) > 280_000_000L }
+            if (touchPoints.isEmpty() && trailDots.isEmpty() && tapPulses.isEmpty()) break
         }
     }
+
+    LaunchedEffect(activePointers) {
+        if (activePointers == 0) {
+            velLevelX = 0f
+            velLevelY = 0f
+            onVelXChange(0f)
+            onVelYChange(0f)
+        }
+    }
+
+    LaunchedEffect(velLevelX) { onVelXChange(velLevelX) }
+    LaunchedEffect(velLevelY) { onVelYChange(velLevelY) }
+    LaunchedEffect(dragHoldActive) { onDragHoldChange(dragHoldActive) }
 
     DisposableEffect(Unit) {
         onDispose {
             momentumJob?.cancel()
             momentumJob = null
-            if (dragHoldActive || heldButtons != 0) {
+            if (dragHoldActive) {
                 dragHoldActive = false
-                heldButtons = 0
                 latestOnBtnChange(MouseButtons.LEFT, false)
-                latestOnBtnChange(MouseButtons.RIGHT, false)
-                latestOnBtnChange(MouseButtons.MIDDLE, false)
-                latestOnBtnChange(MouseButtons.BACK, false)
-                latestOnBtnChange(MouseButtons.FORWARD, false)
             }
+            onHeldButtonsChange(0)
         }
     }
 
@@ -178,24 +211,18 @@ fun TouchpadScreen(
     val scrollYAcc = remember { PointerMath.FractionalAccumulator() }
     val scrollXAcc = remember { PointerMath.FractionalAccumulator() }
     val pinchAcc = remember { PointerMath.FractionalAccumulator() }
-    val edgeScrollAcc = remember { PointerMath.FractionalAccumulator() }
 
-    Column(
-        modifier = modifier.fillMaxSize(),
+    OledCavity(
+        modifier = modifier,
+        cornerRadius = 12.dp,
+        borderColor = if (dragHoldActive) FlipPadColors.LedAmberCore else FlipPadColors.OledVoid,
+        contentPadding = PaddingValues(0.dp),
     ) {
-        // Primary Trackpad OLED Cavity + Knurled Aluminum Scroll Groove
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .background(FlipPadColors.ChassisChannel)
-                .padding(bottom = 0.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            OledCavity(
+        Column(modifier = Modifier.fillMaxSize()) {
+            Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxHeight()
+                    .fillMaxWidth()
                     .pointerInput(Unit) {
                         var lastSingleTapUpTime = 0L
                         var lastSingleTapPos = Offset.Zero
@@ -248,7 +275,21 @@ fun TouchpadScreen(
                                     val pressed = event.changes.filter { it.pressed }
                                     activePointers = pressed.size
                                     touchPoints.clear()
-                                    pressed.forEach { touchPoints.add(it.position) }
+                                    val sampleNow = System.nanoTime()
+                                    if (!wasTouching && pressed.isNotEmpty()) {
+                                        touchDownNanos = sampleNow
+                                        wasTouching = true
+                                    }
+                                    pressed.forEach {
+                                        touchPoints.add(it.position)
+                                        if (!reducedMotion && pressed.size == 1) {
+                                            val lastDot = trailDots.lastOrNull()
+                                            if (lastDot == null || hypot(it.position.x - lastDot.first.x, it.position.y - lastDot.first.y) >= 8f) {
+                                                if (trailDots.size >= 14) trailDots.removeAt(0)
+                                                trailDots.add(it.position to sampleNow)
+                                            }
+                                        }
+                                    }
 
                                     if (pressed.isEmpty()) {
                                         gestureCompleted = true
@@ -380,6 +421,13 @@ fun TouchpadScreen(
                                     pressed.forEach { it.consume() }
                                 }
                             } finally {
+                                if (!reducedMotion && touchPoints.isNotEmpty()) {
+                                    val liftNow = System.nanoTime()
+                                    val lastPt = touchPoints.first()
+                                    if (tapPulses.size >= 4) tapPulses.removeAt(0)
+                                    tapPulses.add(Triple(lastPt, liftNow, isDoubleTapDrag))
+                                }
+                                wasTouching = false
                                 activePointers = 0
                                 touchPoints.clear()
                                 velLevelX = 0f
@@ -438,9 +486,6 @@ fun TouchpadScreen(
                             }
                         }
                     },
-                cornerRadius = 12.dp,
-                borderColor = if (dragHoldActive) FlipPadColors.LedAmberCore else FlipPadColors.OledVoid,
-                contentPadding = PaddingValues(0.dp),
             ) {
                 // Subtle reticle grid & touch rings inside OLED glass cavity
                 Canvas(modifier = Modifier.fillMaxSize()) {
@@ -457,28 +502,86 @@ fun TouchpadScreen(
                         y += step
                     }
 
-                    val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
-                    val crossColor = FlipPadColors.OledStroke.copy(alpha = 0.45f)
-                    drawLine(crossColor, Offset(size.width / 2f, 24f), Offset(size.width / 2f, size.height - 24f), 1.1f, pathEffect = dash)
-                    drawLine(crossColor, Offset(24f, size.height / 2f), Offset(size.width - 24f, size.height / 2f), 1.1f, pathEffect = dash)
-                    drawCircle(crossColor, 10.dp.toPx(), Offset(size.width / 2f, size.height / 2f), style = Stroke(1.1f))
+                    // OLED phosphor trail dots (fades crisp white -> 0 over 240ms)
+                    val nowNs = if (animNowNanos > 0L) animNowNanos else System.nanoTime()
+                    if (!reducedMotion) {
+                        trailDots.forEach { (pt, tsNs) ->
+                            val age = ((nowNs - tsNs).coerceAtLeast(0L) / 240_000_000f).coerceIn(0f, 1f)
+                            val inv = 1f - age
+                            val r = (1.1f + 2.0f * inv).dp.toPx()
+                            val dotColor = if (dragHoldActive) {
+                                FlipPadColors.OledAmber.copy(alpha = 0.55f * inv * inv)
+                            } else {
+                                FlipPadColors.OledInk.copy(alpha = 0.52f * inv * inv)
+                            }
+                            drawCircle(dotColor, r, pt)
+                        }
 
+                        // Expanding hairline lift/tap pulse rings (280ms crisp shutter)
+                        tapPulses.forEach { (pt, tsNs, isAmber) ->
+                            val age = ((nowNs - tsNs).coerceAtLeast(0L) / 280_000_000f).coerceIn(0f, 1f)
+                            val ease = 1f - (1f - age) * (1f - age) * (1f - age)
+                            val ringR = (14f + 22f * ease).dp.toPx()
+                            val ringColor = if (isAmber) FlipPadColors.OledAmber else FlipPadColors.OledInk
+                            drawCircle(
+                                color = ringColor.copy(alpha = 0.68f * (1f - ease)),
+                                radius = ringR,
+                                center = pt,
+                                style = Stroke(1.1.dp.toPx()),
+                            )
+                        }
+                    }
+
+                    // Active Meris-LVX instrument viewfinder reticle + domed amber LED contact dot
+                    val enterT = if (reducedMotion) 1f else {
+                        val raw = ((nowNs - touchDownNanos).coerceAtLeast(0L) / 140_000_000f).coerceIn(0f, 1f)
+                        1f - (1f - raw) * (1f - raw) * (1f - raw)
+                    }
                     touchPoints.forEach { pt ->
-                        drawCircle(FlipPadColors.LedAmberCore.copy(alpha = 0.16f), 32.dp.toPx(), pt)
-                        drawCircle(FlipPadColors.OledInk.copy(alpha = 0.85f), 16.dp.toPx(), pt, style = Stroke(1.3.dp.toPx()))
-                        drawCircle(FlipPadColors.LedAmberCore, 4.dp.toPx(), pt)
+                        val reticleR = (8f + 9f * enterT).dp.toPx()
+                        val tickLen = 5.5.dp.toPx()
+                        val ringColor = if (dragHoldActive) FlipPadColors.OledAmber else FlipPadColors.OledInk
+                        // Subtle tight lens glow strictly around the tiny amber contact jewel
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    FlipPadColors.LedAmberCore.copy(alpha = if (dragHoldActive) 0.42f else 0.28f),
+                                    Color.Transparent,
+                                ),
+                                center = pt,
+                                radius = 14.dp.toPx(),
+                            ),
+                            radius = 14.dp.toPx(),
+                            center = pt,
+                        )
+                        // Crisp monochrome/amber viewfinder ring
+                        drawCircle(
+                            color = ringColor.copy(alpha = 0.82f * enterT),
+                            radius = reticleR,
+                            center = pt,
+                            style = Stroke(1.15.dp.toPx()),
+                        )
+                        // 4 precision orthogonal crosshair ticks around the ring
+                        val tickCol = ringColor.copy(alpha = 0.58f * enterT)
+                        val tickW = 1.dp.toPx()
+                        drawLine(tickCol, Offset(pt.x - reticleR - tickLen, pt.y), Offset(pt.x - reticleR + 1.5.dp.toPx(), pt.y), tickW)
+                        drawLine(tickCol, Offset(pt.x + reticleR - 1.5.dp.toPx(), pt.y), Offset(pt.x + reticleR + tickLen, pt.y), tickW)
+                        drawLine(tickCol, Offset(pt.x, pt.y - reticleR - tickLen), Offset(pt.x, pt.y - reticleR + 1.5.dp.toPx()), tickW)
+                        drawLine(tickCol, Offset(pt.x, pt.y + reticleR - 1.5.dp.toPx()), Offset(pt.x, pt.y + reticleR + tickLen), tickW)
+                        // Tiny domed incandescent amber LED center jewel + specular dot
+                        val dotR = 3.8.dp.toPx()
+                        drawCircle(FlipPadColors.LedAmberCore, dotR, pt)
+                        drawCircle(
+                            color = FlipPadColors.LedAmberSpec.copy(alpha = 0.92f),
+                            radius = dotR * 0.34f,
+                            center = Offset(pt.x - dotR * 0.28f, pt.y - dotR * 0.28f),
+                        )
                     }
                 }
 
-                CornerBracketOverlay(
-                    color = if (dragHoldActive) FlipPadColors.LedAmberCore else FlipPadColors.OledInk.copy(alpha = 0.24f),
-                    length = 14.dp,
-                    inset = 10.dp,
-                )
-
                 // Flanking vertical dot-matrix VU columns responding to velocity
                 DotMatrixVuColumn(
-                    level = velLevelX,
+                    level = maxOf(velLevelX, externalVelX),
                     columns = 3,
                     rows = 12,
                     dotSize = 3.dp,
@@ -488,7 +591,7 @@ fun TouchpadScreen(
                         .padding(start = 10.dp),
                 )
                 DotMatrixVuColumn(
-                    level = velLevelY,
+                    level = maxOf(velLevelY, externalVelY),
                     columns = 3,
                     rows = 12,
                     dotSize = 3.dp,
@@ -498,10 +601,10 @@ fun TouchpadScreen(
                         .padding(end = 10.dp),
                 )
 
-                // Center lowercase hint (fades out cleanly while touching)
-                if (activePointers == 0 && !dragHoldActive) {
+                // Show center readout only while gyro air mouse is active (multi-touch pad text removed)
+                if (activePointers == 0 && !dragHoldActive && gyroActive) {
                     Text(
-                        text = if (gyroActive) "air mouse active" else "multi-touch pad",
+                        text = "air mouse active",
                         color = FlipPadColors.OledMicro.copy(alpha = 0.65f),
                         fontFamily = HankenGroteskFamily,
                         fontWeight = FontWeight.Light,
@@ -536,33 +639,129 @@ fun TouchpadScreen(
                         else -> FlipPadColors.OledInkSecondary
                     }
                     OledBracketBox(
-                        text = gestureLabel,
+                        text = externalStatusLabel ?: gestureLabel,
                         textColor = statusTint,
                         strokeColor = statusTint.copy(alpha = 0.5f),
                     )
-                    OledBracketBox(
-                        text = if (activePointers > 0) "${activePointers}F" else if (gyroActive && sensorKind != MotionEngine.SensorKind.NONE) {
-                            "${sensorKind.label} ${String.format("%.1f", pointerSensitivity)}×"
-                        } else {
-                            "0F • ${String.format("%.1f", pointerSensitivity)}×"
-                        },
-                        textColor = FlipPadColors.OledMicro,
-                        strokeColor = FlipPadColors.OledStroke.copy(alpha = 0.5f),
-                    )
+                    if (topRightOverlay != null) {
+                        topRightOverlay()
+                    } else {
+                        OledBracketBox(
+                            text = if (activePointers > 0) "${activePointers}F" else if (gyroActive && sensorKind != MotionEngine.SensorKind.NONE) {
+                                "${sensorKind.label} ${String.format("%.1f", pointerSensitivity)}×"
+                            } else {
+                                "0F • ${String.format("%.1f", pointerSensitivity)}×"
+                            },
+                            textColor = FlipPadColors.OledMicro,
+                            strokeColor = FlipPadColors.OledStroke.copy(alpha = 0.5f),
+                        )
+                    }
                 }
 
                 // Legible micro gesture hint (`>= 10.5.sp`, `6.99:1` AA on `#101114`)
-                Text(
-                    text = "1F left  •  2F scroll/right  •  3F swipe/mid  •  2×tap drag",
-                    color = FlipPadColors.OledMicro,
-                    fontFamily = RedHatMonoFamily,
-                    fontSize = 10.5.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                )
+                if (showBottomHint) {
+                    Text(
+                        text = "1F left  •  2F scroll/right  •  3F swipe/mid  •  2×tap drag",
+                        color = FlipPadColors.OledMicro,
+                        fontFamily = RedHatMonoFamily,
+                        fontSize = 10.5.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                    )
+                }
             }
+            if (bottomBarContent != null) {
+                bottomBarContent()
+            }
+        }
+    }
+}
+
+@Composable
+fun TouchpadScreen(
+    pointerSensitivity: Float,
+    scrollSensitivity: Float,
+    gyroActive: Boolean,
+    gyroAvailable: Boolean,
+    hapticsEnabled: Boolean,
+    onMouseDelta: (dx: Int, dy: Int, wheel: Int, pan: Int, buttonsOverride: Int?) -> Unit,
+    onButtonChange: (buttonMask: Int, pressed: Boolean) -> Unit,
+    onQuickClick: (buttonMask: Int) -> Unit,
+    onZoomStep: (wheelDelta: Int) -> Unit,
+    onThreeFingerGesture: (direction: String) -> Unit = {},
+    onToggleGyro: () -> Unit,
+    onCalibrateGyro: () -> Unit,
+    modifier: Modifier = Modifier,
+    clutchActive: Boolean = false,
+    onClutchChange: (Boolean) -> Unit = {},
+    tiltSteeringAvailable: Boolean = false,
+    sensorHealth: MotionEngine.SensorHealth = MotionEngine.SensorHealth.OK,
+    sensorKind: MotionEngine.SensorKind = MotionEngine.SensorKind.GYROSCOPE,
+) {
+    val view: View = LocalView.current
+    var scrollThumbY by remember { mutableFloatStateOf(-1f) }
+    var heldButtons by remember { mutableIntStateOf(0) }
+    var dragHoldActive by remember { mutableStateOf(false) }
+    var velLevelY by remember { mutableFloatStateOf(0f) }
+    var scrollLabelOverride by remember { mutableStateOf<String?>(null) }
+    val latestScrollSens by rememberUpdatedState(scrollSensitivity)
+    val latestHaptics by rememberUpdatedState(hapticsEnabled)
+    val latestOnDelta by rememberUpdatedState(onMouseDelta)
+    val edgeScrollAcc = remember { PointerMath.FractionalAccumulator() }
+
+    LaunchedEffect(scrollThumbY) {
+        if (scrollThumbY < 0f) velLevelY = 0f
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (heldButtons != 0) {
+                heldButtons = 0
+                onButtonChange(MouseButtons.LEFT, false)
+                onButtonChange(MouseButtons.RIGHT, false)
+                onButtonChange(MouseButtons.MIDDLE, false)
+                onButtonChange(MouseButtons.BACK, false)
+                onButtonChange(MouseButtons.FORWARD, false)
+            }
+        }
+    }
+
+    Column(modifier = modifier.fillMaxSize()) {
+        // Primary Trackpad OLED Cavity + Knurled Aluminum Scroll Groove
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .background(FlipPadColors.ChassisChannel)
+                .padding(bottom = 0.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            TouchpadSurface(
+                pointerSensitivity = pointerSensitivity,
+                scrollSensitivity = scrollSensitivity,
+                gyroActive = gyroActive,
+                gyroAvailable = gyroAvailable,
+                hapticsEnabled = hapticsEnabled,
+                onMouseDelta = onMouseDelta,
+                onButtonChange = onButtonChange,
+                onQuickClick = onQuickClick,
+                onZoomStep = onZoomStep,
+                onThreeFingerGesture = onThreeFingerGesture,
+                clutchActive = clutchActive,
+                tiltSteeringAvailable = tiltSteeringAvailable,
+                sensorHealth = sensorHealth,
+                sensorKind = sensorKind,
+                heldButtons = heldButtons,
+                onHeldButtonsChange = { heldButtons = it },
+                onDragHoldChange = { dragHoldActive = it },
+                externalVelY = velLevelY,
+                externalStatusLabel = scrollLabelOverride,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+            )
 
             // Knurled turned-aluminum vertical edge scroll groove
             Box(
@@ -592,7 +791,7 @@ fun TouchpadScreen(
                             edgeScrollAcc.reset()
                             var prevY = down.position.y
                             scrollThumbY = down.position.y
-                            gestureLabel = "SCROLL"
+                            scrollLabelOverride = "SCROLL"
                             view.flippadTick(latestHaptics)
 
                             try {
@@ -614,7 +813,7 @@ fun TouchpadScreen(
                             } finally {
                                 scrollThumbY = -1f
                                 velLevelY = 0f
-                                gestureLabel = idleStatusLabel()
+                                scrollLabelOverride = null
                             }
                         }
                     },
