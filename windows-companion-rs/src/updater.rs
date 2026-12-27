@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write as _};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs as _};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -76,6 +76,7 @@ const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
 const API_HOST: &str = "api.github.com";
 
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_PER_ADDR_CONNECT_CAP: Duration = Duration::from_secs(3);
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const METADATA_OVERALL_TIMEOUT: Duration = Duration::from_secs(30);
 const INSTALLER_OVERALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -2349,35 +2350,123 @@ fn https_get_to_writer<W: io::Write>(
     )
 }
 
-#[cfg(windows)]
-fn connect_tcp_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
-    let deadline = Instant::now() + timeout;
-    let addrs: Vec<_> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS lookup failed for {host}: {e}"))?
-        .collect();
+/// Interleaves IPv4 and IPv6 addresses starting with the OS-preferred family so a broken
+/// dual-stack family fails over quickly to the other family without burning all slots first.
+fn interleave_addr_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let Some(first) = addrs.first().copied() else {
+        return addrs;
+    };
+    let prefer_v6 = first.is_ipv6();
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv6() == prefer_v6 {
+            primary.push(addr);
+        } else {
+            secondary.push(addr);
+        }
+    }
+    let mut p = primary.into_iter();
+    let mut s = secondary.into_iter();
+    let mut out = Vec::new();
+    loop {
+        match (p.next(), s.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => {
+                out.push(a);
+                out.extend(p);
+                break;
+            }
+            (None, Some(b)) => {
+                out.push(b);
+                out.extend(s);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+/// Bounds each non-final connect attempt so one blackholed CDN IP cannot exhaust the entire
+/// connect timeout before subsequent healthy addresses are tried.
+fn per_addr_connect_timeout(remaining: Duration, addrs_left: usize) -> Duration {
+    if addrs_left <= 1 {
+        return remaining;
+    }
+    let fair_share = remaining / (addrs_left as u32);
+    fair_share
+        .min(HTTP_PER_ADDR_CONNECT_CAP)
+        .min(remaining)
+        .max(remaining.min(Duration::from_millis(1)))
+}
+
+fn connect_addrs_with_timeout<T, F>(
+    host: &str,
+    addrs: Vec<SocketAddr>,
+    timeout: Duration,
+    cancel: &dyn Fn() -> bool,
+    mut connect_fn: F,
+) -> Result<T, String>
+where
+    F: FnMut(&SocketAddr, Duration) -> io::Result<T>,
+{
     if addrs.is_empty() {
         return Err(format!("No addresses resolved for {host}."));
     }
+    let ordered = interleave_addr_families(addrs);
+    let total = ordered.len();
+    let deadline = Instant::now() + timeout;
+    let mut saw_timeout = false;
     let mut last_err = String::from("Connection failed.");
-    for addr in addrs {
+    for (idx, addr) in ordered.iter().enumerate() {
+        if cancel() {
+            return Err(String::from("Update request cancelled."));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(format!("Timed out connecting to {host}."));
         }
-        match TcpStream::connect_timeout(&addr, remaining) {
-            Ok(stream) => {
-                let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
+        let attempt_timeout = per_addr_connect_timeout(remaining, total - idx);
+        match connect_fn(addr, attempt_timeout) {
+            Ok(conn) => return Ok(conn),
             Err(e) => {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    saw_timeout = true;
+                }
                 last_err = e.to_string();
             }
         }
     }
-    Err(format!("Failed to connect to {host}: {last_err}"))
+    if saw_timeout {
+        Err(format!("Timed out connecting to {host}."))
+    } else {
+        Err(format!("Failed to connect to {host}: {last_err}"))
+    }
+}
+
+#[cfg(windows)]
+fn connect_tcp_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: &dyn Fn() -> bool,
+) -> Result<TcpStream, String> {
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS lookup failed for {host}: {e}"))?
+        .collect();
+    let stream =
+        connect_addrs_with_timeout(host, addrs, timeout, cancel, |addr, attempt_timeout| {
+            TcpStream::connect_timeout(addr, attempt_timeout)
+        })?;
+    let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 #[cfg(windows)]
@@ -2409,7 +2498,7 @@ fn https_get_with_redirects<W: io::Write>(
         let remaining_connect = deadline
             .saturating_duration_since(Instant::now())
             .min(HTTP_CONNECT_TIMEOUT);
-        let tcp = connect_tcp_with_timeout(&current.host, current.port, remaining_connect)?;
+        let tcp = connect_tcp_with_timeout(&current.host, current.port, remaining_connect, cancel)?;
 
         // Strict Windows SChannel TLS: verifies OS root trust chain and exact hostname via SNI.
         let cred = SchannelCred::builder()
@@ -3135,5 +3224,110 @@ mod tests {
 
         mgr.shutdown().await;
         let _ = fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn interleave_addr_families_alternates_v4_and_v6_preserving_order() {
+        let a = "[2001:db8::1]:443".parse::<SocketAddr>().expect("valid v6");
+        let b = "[2001:db8::2]:443".parse::<SocketAddr>().expect("valid v6");
+        let c = "185.199.109.133:443"
+            .parse::<SocketAddr>()
+            .expect("valid v4");
+        let d = "185.199.108.133:443"
+            .parse::<SocketAddr>()
+            .expect("valid v4");
+        let out = interleave_addr_families(vec![a, b, c, d]);
+        assert_eq!(out, vec![a, c, b, d]);
+    }
+
+    #[test]
+    fn per_addr_connect_timeout_caps_non_final_and_keeps_budget_for_last() {
+        assert_eq!(
+            per_addr_connect_timeout(Duration::from_secs(15), 4),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            per_addr_connect_timeout(Duration::from_secs(15), 1),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            per_addr_connect_timeout(Duration::from_millis(800), 4),
+            Duration::from_millis(200)
+        );
+    }
+
+    #[test]
+    fn connect_addrs_fails_over_after_timeout_and_honors_cancel() {
+        let addrs: Vec<SocketAddr> = [
+            "185.199.109.133:443",
+            "185.199.108.133:443",
+            "185.199.110.133:443",
+        ]
+        .into_iter()
+        .map(|s| s.parse().expect("valid addr"))
+        .collect();
+
+        // First IP times out with a bounded <=3s slice; second IP succeeds immediately.
+        let mut seen = Vec::new();
+        let connected = connect_addrs_with_timeout(
+            "release-assets.githubusercontent.com",
+            addrs.clone(),
+            Duration::from_secs(15),
+            &|| false,
+            |addr, timeout| {
+                seen.push((*addr, timeout));
+                if addr == &addrs[0] {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "simulated timeout"))
+                } else {
+                    Ok(*addr)
+                }
+            },
+        );
+        assert_eq!(connected, Ok(addrs[1]));
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].1 <= HTTP_PER_ADDR_CONNECT_CAP);
+
+        // Cancel stops failover between attempts.
+        let cancelled = AtomicBool::new(false);
+        let mut calls = 0usize;
+        let cancel_res: Result<(), String> = connect_addrs_with_timeout(
+            "release-assets.githubusercontent.com",
+            addrs.clone(),
+            Duration::from_secs(15),
+            &|| cancelled.load(Ordering::Acquire),
+            |_, _| {
+                calls += 1;
+                cancelled.store(true, Ordering::Release);
+                Err(io::Error::new(io::ErrorKind::TimedOut, "simulated timeout"))
+            },
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(cancel_res, Err(String::from("Update request cancelled.")));
+
+        // All timeouts report timeout; all connection refused reports last error.
+        let all_timeout: Result<(), String> = connect_addrs_with_timeout(
+            "release-assets.githubusercontent.com",
+            addrs.clone(),
+            Duration::from_secs(15),
+            &|| false,
+            |_, _| Err(io::Error::new(io::ErrorKind::TimedOut, "dead")),
+        );
+        assert_eq!(
+            all_timeout,
+            Err(String::from(
+                "Timed out connecting to release-assets.githubusercontent.com."
+            ))
+        );
+
+        let all_refused: Result<(), String> = connect_addrs_with_timeout(
+            "release-assets.githubusercontent.com",
+            addrs,
+            Duration::from_secs(15),
+            &|| false,
+            |_, _| Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused")),
+        );
+        assert!(all_refused.err().is_some_and(|e| {
+            e.starts_with("Failed to connect to release-assets.githubusercontent.com:")
+        }));
     }
 }

@@ -1788,7 +1788,7 @@
             clearAlert();
             setStatus('ok', encrypted ? 'E2E' : 'WEB');
             $('authBanner')?.classList.add('hidden');
-            const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.11'})${encrypted ? ' • P-256 E2E' : ''}`;
+            const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.12'})${encrypted ? ' • P-256 E2E' : ''}`;
             if ($('pairStatus')) $('pairStatus').textContent = status;
             logDiag('WS', status);
             send({ t: 'telemetry' });
@@ -1955,7 +1955,7 @@
       const info = await res.json();
       activeHostInfo = info;
       if ($('infoHost')) $('infoHost').textContent = info.hostName || '-';
-      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.11'}`;
+      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.12'}`;
       if ($('infoLan')) $('infoLan').textContent = (info.lanIps && info.lanIps.length) ? info.lanIps.join(', ') : '-';
       if ($('infoTs')) $('infoTs').textContent = info.tailscaleIp || 'Not detected';
       if ($('infoGamepad')) $('infoGamepad').textContent = info.vigem ? `ViGEmBus (${info.gamepadMode})` : `Keyboard (${info.gamepadMode})`;
@@ -6191,6 +6191,6 @@
   }
 
   // ===== Boot =====
-  logDiag('INIT', 'FlipPad Web Controller v1.0.11 ready');
+  logDiag('INIT', 'FlipPad Web Controller v1.0.12 ready');
   refreshInfo().finally(() => connect(false));
 })();
