@@ -52,12 +52,14 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
         }
 
         requestInitialRuntimePermissionsIfNeeded()
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
 
         btStateReceiver = BluetoothStateReceiver.register(this) { enabled ->
             viewModel.refreshBluetoothState()
@@ -171,9 +173,21 @@ class MainActivity : ComponentActivity() {
                 if (incoming.type == "text/plain") {
                     val shared = incoming.getStringExtra(Intent.EXTRA_TEXT).orEmpty().trim()
                     if (shared.isNotEmpty()) {
-                        viewModel.typeClipboardText(shared)
+                        viewModel.requestSharedText(shared)
                     }
                 }
+            }
+            android.hardware.usb.UsbManager.ACTION_USB_ACCESSORY_ATTACHED -> {
+                val accessory = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    incoming.getParcelableExtra(
+                        android.hardware.usb.UsbManager.EXTRA_ACCESSORY,
+                        android.hardware.usb.UsbAccessory::class.java,
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    incoming.getParcelableExtra(android.hardware.usb.UsbManager.EXTRA_ACCESSORY)
+                }
+                viewModel.handleUsbAccessoryAttached(accessory)
             }
         }
     }

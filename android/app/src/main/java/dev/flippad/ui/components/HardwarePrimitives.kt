@@ -82,12 +82,15 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import kotlin.math.hypot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -463,18 +466,28 @@ fun DotMatrixVuColumn(
                 val tau = if (target > current) attackTau else decayTau
                 val coeff = (1f - exp(-dt / tau)).coerceIn(0f, 1f)
                 val next = current + (target - current) * coeff
-                displayLevelState.floatValue = if (next < 0.004f && target <= 0.004f) 0f else next
+                val settled = abs(next - target) < 0.004f
+                displayLevelState.floatValue = if (settled) {
+                    if (target <= 0.004f) 0f else target
+                } else {
+                    next
+                }
 
                 var peak = peakLevelState.floatValue
-                if (next >= peak) {
-                    peak = next
+                if (displayLevelState.floatValue >= peak) {
+                    peak = displayLevelState.floatValue
                     peakHoldUntilNanos = frameNanos + holdNanos
                 } else if (frameNanos > peakHoldUntilNanos) {
-                    peak = (peak - fallPerSec * dt).coerceAtLeast(next)
+                    peak = (peak - fallPerSec * dt).coerceAtLeast(displayLevelState.floatValue)
                 }
-                peakLevelState.floatValue = if (peak < 0.004f && target <= 0.004f) 0f else peak
+                val peakSettled = abs(peak - target) < 0.004f && frameNanos >= peakHoldUntilNanos
+                peakLevelState.floatValue = if (peakSettled) {
+                    if (target <= 0.004f) 0f else target
+                } else {
+                    peak
+                }
 
-                displayLevelState.floatValue == 0f && peakLevelState.floatValue == 0f && target <= 0.004f
+                settled && peakSettled
             }
             if (done) break
         }
@@ -1788,15 +1801,63 @@ fun OledDimOverlay(
     onWake: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val density = LocalDensity.current
+    val doubleTapSlopPx = remember(density) { with(density) { 24.dp.toPx() } }
+    val latestOnWake by rememberUpdatedState(onWake)
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(FlipPadColors.OledDimScrim)
             .semantics {
                 contentDescription = "OLED dim mode active. Double tap to wake."
+                onClick(label = "Wake screen") {
+                    latestOnWake()
+                    true
+                }
             }
-            .pointerInput(Unit) {
-                detectTapGestures(onDoubleTap = { onWake() })
+            .pointerInput(doubleTapSlopPx) {
+                var lastTapUpMs = 0L
+                var lastTapPos = Offset.Zero
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    val downId = down.id
+                    val downMs = down.uptimeMillis
+                    val downPos = down.position
+                    var maxTravel = 0f
+                    var multiTouch = false
+                    down.consume()
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        event.changes.forEach { it.consume() }
+                        val pressed = event.changes.filter { it.pressed }
+                        if (pressed.size > 1) multiTouch = true
+                        val primary = event.changes.firstOrNull { it.id == downId }
+                        if (primary != null) {
+                            maxTravel = maxOf(
+                                maxTravel,
+                                hypot(primary.position.x - downPos.x, primary.position.y - downPos.y),
+                            )
+                        }
+                        if (pressed.isEmpty()) {
+                            val upMs = event.changes.firstOrNull()?.uptimeMillis ?: downMs
+                            val dur = upMs - downMs
+                            if (!multiTouch && dur < 260L && maxTravel < doubleTapSlopPx) {
+                                if (lastTapUpMs > 0L &&
+                                    upMs - lastTapUpMs <= 320L &&
+                                    hypot(downPos.x - lastTapPos.x, downPos.y - lastTapPos.y) < doubleTapSlopPx
+                                ) {
+                                    lastTapUpMs = 0L
+                                    latestOnWake()
+                                } else {
+                                    lastTapUpMs = upMs
+                                    lastTapPos = downPos
+                                }
+                            }
+                            break
+                        }
+                    }
+                }
             },
         contentAlignment = Alignment.Center,
     ) {

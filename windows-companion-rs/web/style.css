@@ -811,20 +811,6 @@ textarea:focus-visible,
 .touchpad.gyro { box-shadow: inset 0 2px 7px rgba(0, 0, 0, 0.85), inset 0 0 0 1.5px rgba(103, 212, 245, 0.55); }
 .touchpad.clutched { box-shadow: inset 0 2px 7px rgba(0, 0, 0, 0.85), inset 0 0 0 1.5px rgba(255, 184, 77, 0.65); }
 
-/* Hairline crisp OLED corner ticks (zero loud orange brackets) */
-.cb {
-  position: absolute;
-  width: 12px;
-  height: 12px;
-  border-color: rgba(242, 242, 238, 0.24);
-  border-style: solid;
-  pointer-events: none;
-}
-.cb.tl { top: 10px; left: 10px; border-width: 1px 0 0 1px; }
-.cb.tr { top: 10px; right: 10px; border-width: 1px 1px 0 0; }
-.cb.bl { bottom: 10px; left: 10px; border-width: 0 0 1px 1px; }
-.cb.br { bottom: 10px; right: 10px; border-width: 0 1px 1px 0; }
-
 .pad-vu {
   position: absolute;
   top: 50%;
@@ -915,8 +901,11 @@ textarea:focus-visible,
 }
 .key-pad-dock .pad-hud {
   top: 10px;
-  left: 12px;
-  right: 12px;
+  left: 34px;
+  right: 34px;
+}
+.key-pad-dock .pad-vu {
+  height: min(84px, calc(100% - 48px));
 }
 .key-pad-dock #pointerBadge,
 .key-pad-dock .pad-center-hint {
@@ -983,14 +972,6 @@ textarea:focus-visible,
   pointer-events: none;
   text-align: center;
   padding: 36px;
-}
-.pad-hint-title {
-  font-family: var(--font-sans);
-  font-size: 22px;
-  font-weight: 300;
-  letter-spacing: -0.02em;
-  color: rgba(242, 242, 238, 0.78);
-  text-transform: lowercase;
 }
 .pad-hint-sub {
   font-family: var(--font-mono);
@@ -1540,7 +1521,7 @@ textarea:focus-visible,
   color: var(--oled-ink);
 }
 
-.kview { display: none; flex-direction: column; gap: 6px; flex: 0 0 auto; min-height: 0; overflow-y: auto; }
+.kview { display: none; flex-direction: column; gap: 6px; flex: 0 1 auto; min-height: 0; overflow-y: auto; }
 .kview.active { display: flex; }
 
 .kb-plate {
@@ -1557,7 +1538,7 @@ textarea:focus-visible,
 .kb-plate-port .kb-row { flex: 0 0 auto; min-height: 0; }
 .kb-plate-port .kbtn { height: 40px; min-height: 40px; }
 .kb-land-bar {
-  display: flex;
+  display: none;
   align-items: center;
   gap: 5px;
   height: 36px;
@@ -1611,6 +1592,7 @@ textarea:focus-visible,
   color: #f2f2ee;
   box-shadow: inset 0 0 0 1px rgba(242, 242, 238, 0.25);
 }
+.kb-land-bar .kbtn { height: 100%; min-height: 0; }
 .kb-plate-land .kbtn { height: 100%; min-height: 0; font-size: 13px; padding: 0 2px; }
 .kb-plate-land .kbtn.mod, .kb-plate-land .kbtn.dark-cap { font-size: 11px; }
 .kbtn.dark-cap {
@@ -1756,6 +1738,7 @@ textarea:focus-visible,
   cursor: pointer;
 }
 .macro-tile:active { background: #dcddd8; }
+.macro-tile:active .macro-edit { color: #8a2800; }
 .macro-meta { min-width: 0; flex: 1; }
 .macro-name { font-size: 12px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .macro-seq { font-family: var(--font-mono); font-size: 11px; color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2111,6 +2094,21 @@ textarea:focus-visible,
 @media (max-width: 430px) {
   .oled-mode-title { display: none; }
 }
+@media (max-width: 390px) {
+  .topbar { padding: 4px 6px; gap: 4px; }
+  .tb-left, .tb-right { gap: 4px; }
+  .brand-badge { padding: 0 5px; }
+  .transport-pill { padding: 0 6px; gap: 4px; max-width: 108px; }
+  #hostBadge { overflow: hidden; text-overflow: ellipsis; }
+  .rtt-val { display: none; }
+  .tb-icon-btn { width: 32px; height: 32px; }
+  .batt-pill { padding: 0 5px; gap: 3px; }
+}
+@media (orientation: portrait) and (max-height: 700px) {
+  .key-pad-module { min-height: 120px; }
+  .key-pad-dock .pad-vu { display: none; }
+  .key-pad-dock .pad-hud { left: 12px; right: 12px; }
+}
 
 /* Landscape compact racing & full-bleed 65% mechanical keyboard layout */
 @media (orientation: landscape) and (max-height: 520px) {
@@ -2137,9 +2135,12 @@ textarea:focus-visible,
   /* Full-screen physical 65% keyboard in landscape */
   #panel-key .key-pad-module { display: none; }
   #panel-key .kb-top-strip { display: none; }
+  #panel-key .kb-land-bar { display: flex; }
   #panel-key .kb-plate-port { display: none; }
-  #panel-key .kb-plate-land { display: flex; flex: 1; height: 100%; }
-  #panel-key .kview { flex: 1; overflow: hidden; }
+  #panel-key .kb-plate-land { display: flex; flex: 1; min-height: 0; }
+  #panel-key .kview { flex: 1; min-height: 0; overflow-y: auto; }
+  #panel-key #kview-65 { overflow: hidden; }
+  #panel-key #kview-ime .hw-card { flex: 0 0 auto; }
   #panel-key .numpad-grid { flex: 1; height: 100%; }
   #panel-key .kbtn.num { height: 100%; }
 

@@ -961,7 +961,7 @@ private object KeystoreSecretBox {
 
     fun encrypt(plain: String): String {
         if (plain.isEmpty() || plain.startsWith(PREFIX)) return plain
-        val key = getOrCreateKey() ?: return plain
+        val key = getOrCreateKey() ?: return ""
         return runCatching {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key)
@@ -971,7 +971,7 @@ private object KeystoreSecretBox {
             iv.copyInto(combined, 0)
             ct.copyInto(combined, iv.size)
             PREFIX + Base64.getEncoder().encodeToString(combined)
-        }.getOrDefault(plain)
+        }.getOrDefault("")
     }
 
     fun decrypt(stored: String): String {

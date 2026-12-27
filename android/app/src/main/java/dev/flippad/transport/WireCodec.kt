@@ -23,6 +23,7 @@ sealed interface WireMessage {
         val authToken: String? = null,
         val pubKey: String? = null,
         val fp: String? = null,
+        val rotateToken: Boolean = false,
     ) : WireMessage {
         override val type: String = TYPE_HELLO
     }
@@ -228,6 +229,7 @@ object WireCodec {
                 if (!msg.authToken.isNullOrEmpty()) obj.put("authToken", msg.authToken)
                 if (!msg.pubKey.isNullOrEmpty()) obj.put("pubKey", msg.pubKey)
                 if (!msg.fp.isNullOrEmpty()) obj.put("fp", msg.fp)
+                if (msg.rotateToken) obj.put("rotateToken", true)
             }
             is WireMessage.Welcome -> {
                 obj.put("hostName", msg.hostName)

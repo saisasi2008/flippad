@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -24,6 +25,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -105,6 +107,7 @@ fun AnalogStickPad(
     label: String,
     externalX: Float = 0f,
     externalY: Float = 0f,
+    externalXFlow: StateFlow<Float>? = null,
     size: Dp = 132.dp,
     accent: Color = FlipPadColors.LedAmberCore,
     hapticsEnabled: Boolean = true,
@@ -119,8 +122,20 @@ fun AnalogStickPad(
     val view: View = LocalView.current
     val thumbXState = remember { mutableFloatStateOf(0f) }
     val thumbYState = remember { mutableFloatStateOf(0f) }
+    val externalXState = remember { mutableFloatStateOf(externalX) }
     val draggingState = remember { mutableStateOf(false) }
     var clickHeld by remember { mutableStateOf(false) }
+
+    LaunchedEffect(externalXFlow) {
+        if (externalXFlow != null) {
+            externalXFlow.collect { v -> externalXState.floatValue = v }
+        }
+    }
+    LaunchedEffect(externalX, externalXFlow) {
+        if (externalXFlow == null) {
+            externalXState.floatValue = externalX
+        }
+    }
 
     val latestOnMove by rememberUpdatedState(onMove)
     val latestOnPress by rememberUpdatedState(onPressChange)
@@ -128,7 +143,6 @@ fun AnalogStickPad(
     val latestHaptics by rememberUpdatedState(hapticsEnabled)
     val latestExponent by rememberUpdatedState(responseExponent)
     val latestDeadzone by rememberUpdatedState(innerDeadzone)
-    val latestExternalX by rememberUpdatedState(externalX)
     val latestExternalY by rememberUpdatedState(externalY)
 
     val capConicBrush = remember {
@@ -212,7 +226,7 @@ fun AnalogStickPad(
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val dragging = draggingState.value
-            val drawX = if (dragging) thumbXState.floatValue else latestExternalX.coerceIn(-1f, 1f)
+            val drawX = if (dragging) thumbXState.floatValue else externalXState.floatValue.coerceIn(-1f, 1f)
             val drawY = if (dragging) thumbYState.floatValue else latestExternalY.coerceIn(-1f, 1f)
 
             val center = Offset(this.size.width / 2f, this.size.height / 2f)
@@ -303,7 +317,7 @@ fun AnalogStickPad(
                 .padding(bottom = 4.dp)
                 .graphicsLayer {
                     val dragging = draggingState.value
-                    val dx = if (dragging) thumbXState.floatValue else latestExternalX
+                    val dx = if (dragging) thumbXState.floatValue else externalXState.floatValue
                     val dy = if (dragging) thumbYState.floatValue else latestExternalY
                     alpha = if (!dragging && abs(dx) < 0.05f && abs(dy) < 0.05f) 1f else 0f
                 },
@@ -729,6 +743,8 @@ fun SteamTrackpad(
     modifier: Modifier = Modifier,
 ) {
     val view: View = LocalView.current
+    val density = LocalDensity.current
+    val tapSlopPx = remember(density) { with(density) { 10.dp.toPx() } }
     var touching by remember { mutableStateOf(false) }
     var touchPos by remember { mutableStateOf(Offset.Unspecified) }
     var dpadX by remember { mutableIntStateOf(0) }
@@ -848,7 +864,7 @@ fun SteamTrackpad(
                         val elapsed = System.currentTimeMillis() - startAt
                         when (activeMode) {
                             TrackpadMode.MOUSE_LOOK -> {
-                                if (!canceled && elapsed < 220L && totalTravel < 16f) {
+                                if (!canceled && elapsed < 220L && totalTravel < tapSlopPx) {
                                     val now = System.currentTimeMillis()
                                     if (now - lastTapUpAt < 280L) {
                                         lastTapUpAt = 0L

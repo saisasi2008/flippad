@@ -22,6 +22,7 @@ const REGISTRY_VERSION: u32 = 1;
 const TOKEN_BYTES_LEN: usize = 24;
 const MAX_NAME_CHARS: usize = 64;
 const LAST_SEEN_THROTTLE_MS: i64 = 60_000;
+const TOKEN_ROTATION_GRACE_MS: i64 = 60_000;
 
 /// Publicly visible device record returned by the registry and `/api/devices`.
 /// Never exposes `tokenHash` or `publicKeySpkiB64`.
@@ -49,6 +50,10 @@ struct DeviceRecord {
     fingerprint: Option<String>,
     #[serde(default)]
     token_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_token_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_token_expires_at_ms: Option<i64>,
     #[serde(default)]
     paired_at: String,
     #[serde(default)]
@@ -67,6 +72,11 @@ impl fmt::Debug for DeviceRecord {
             .field("public_key_spki_b64", &self.public_key_spki_b64)
             .field("fingerprint", &self.fingerprint)
             .field("token_hash", &"[redacted]")
+            .field(
+                "prev_token_hash",
+                &self.prev_token_hash.as_ref().map(|_| "[redacted]"),
+            )
+            .field("prev_token_expires_at_ms", &self.prev_token_expires_at_ms)
             .field("paired_at", &self.paired_at)
             .field("last_seen_at", &self.last_seen_at)
             .field("revoked", &self.revoked)
@@ -138,6 +148,8 @@ impl DeviceRegistry {
             public_key_spki_b64: public_key_spki_b64.map(str::to_string),
             fingerprint: fingerprint.map(str::to_string),
             token_hash: hash_token(&auth_token),
+            prev_token_hash: None,
+            prev_token_expires_at_ms: None,
             paired_at: now.clone(),
             last_seen_at: now,
             revoked: false,
@@ -150,6 +162,49 @@ impl DeviceRegistry {
     }
 
     pub fn verify_token(&mut self, device_id: &str, auth_token: &str) -> Option<SanitizedDevice> {
+        self.verify_token_inner(device_id, auth_token, None, false)
+    }
+
+    /// Rotates `device_id`'s `authToken`, keeping the previous token hash valid for a short
+    /// grace window (`60s`) so a dropped `welcome` packet over UDP/flaky Wi-Fi never locks
+    /// the device out. Returns the newly generated plaintext token.
+    pub fn rotate_token(&mut self, device_id: &str) -> Option<String> {
+        let record = self.devices.get_mut(device_id)?;
+        if record.revoked || record.blocked {
+            return None;
+        }
+        let mut token_bytes = [0u8; TOKEN_BYTES_LEN];
+        OsRng.fill_bytes(&mut token_bytes);
+        let new_token = URL_SAFE_NO_PAD.encode(token_bytes);
+        let now_ms = crypto::current_epoch_ms();
+        let old_hash = std::mem::replace(&mut record.token_hash, hash_token(&new_token));
+        record.prev_token_hash = Some(old_hash);
+        record.prev_token_expires_at_ms = Some(now_ms.saturating_add(TOKEN_ROTATION_GRACE_MS));
+        let epoch_ms = u64::try_from(now_ms.max(0)).unwrap_or(0);
+        record.last_seen_at = crypto::format_iso8601_utc_from_epoch_ms(epoch_ms);
+        self.save();
+        Some(new_token)
+    }
+
+    /// Verifies `auth_token` and, when the paired record was originally paired with ECDH
+    /// encryption, rejects plaintext downgrades (empty `presented_pubkey_b64`) while still
+    /// allowing fresh per-session ephemeral P-256 SPKI keys on reconnect.
+    pub fn verify_token_with_key(
+        &mut self,
+        device_id: &str,
+        auth_token: &str,
+        presented_pubkey_b64: Option<&str>,
+    ) -> Option<SanitizedDevice> {
+        self.verify_token_inner(device_id, auth_token, presented_pubkey_b64, true)
+    }
+
+    fn verify_token_inner(
+        &mut self,
+        device_id: &str,
+        auth_token: &str,
+        presented_pubkey_b64: Option<&str>,
+        enforce_encryption: bool,
+    ) -> Option<SanitizedDevice> {
         if device_id.is_empty() || auth_token.is_empty() {
             return None;
         }
@@ -157,11 +212,35 @@ impl DeviceRegistry {
         if record.revoked || record.blocked {
             return None;
         }
-        if !timing_safe_equal_hex(&record.token_hash, &hash_token(auth_token)) {
+        let candidate_hash = hash_token(auth_token);
+        let now_ms = crypto::current_epoch_ms();
+        let matched_current = timing_safe_equal_hex(&record.token_hash, &candidate_hash);
+        let matched_grace = !matched_current
+            && record
+                .prev_token_expires_at_ms
+                .is_some_and(|exp| now_ms <= exp)
+            && record
+                .prev_token_hash
+                .as_deref()
+                .is_some_and(|prev| timing_safe_equal_hex(prev, &candidate_hash));
+        if !matched_current && !matched_grace {
             return None;
         }
+        if enforce_encryption && record.public_key_spki_b64.is_some() {
+            let presented = presented_pubkey_b64.map(str::trim).unwrap_or("");
+            if presented.is_empty() {
+                return None;
+            }
+        }
 
-        let now_ms = crypto::current_epoch_ms();
+        let mut dirty = false;
+        if matched_current
+            && (record.prev_token_hash.is_some() || record.prev_token_expires_at_ms.is_some())
+        {
+            record.prev_token_hash = None;
+            record.prev_token_expires_at_ms = None;
+            dirty = true;
+        }
         let should_update = match crypto::parse_iso8601_utc_ms(&record.last_seen_at) {
             Some(prev_ms) => now_ms.saturating_sub(prev_ms) > LAST_SEEN_THROTTLE_MS,
             None => true,
@@ -169,11 +248,13 @@ impl DeviceRegistry {
         if should_update {
             let epoch_ms = u64::try_from(now_ms.max(0)).unwrap_or(0);
             record.last_seen_at = crypto::format_iso8601_utc_from_epoch_ms(epoch_ms);
-            let sanitized = sanitize(record);
-            self.save();
-            return Some(sanitized);
+            dirty = true;
         }
-        Some(sanitize(record))
+        let sanitized = sanitize(record);
+        if dirty {
+            self.save();
+        }
+        Some(sanitized)
     }
 
     pub fn rename_device(&mut self, device_id: &str, new_name: &str) -> Option<SanitizedDevice> {
@@ -192,6 +273,8 @@ impl DeviceRegistry {
             return false;
         };
         record.revoked = true;
+        record.prev_token_hash = None;
+        record.prev_token_expires_at_ms = None;
         self.save();
         true
     }
@@ -204,6 +287,8 @@ impl DeviceRegistry {
         let now = crypto::format_iso8601_utc_now();
         if let Some(existing) = self.devices.get_mut(id) {
             existing.token_hash.clear();
+            existing.prev_token_hash = None;
+            existing.prev_token_expires_at_ms = None;
             existing.revoked = true;
             existing.blocked = true;
             existing.last_seen_at = now;
@@ -217,6 +302,8 @@ impl DeviceRegistry {
                     public_key_spki_b64: None,
                     fingerprint: None,
                     token_hash: String::new(),
+                    prev_token_hash: None,
+                    prev_token_expires_at_ms: None,
                     paired_at: now.clone(),
                     last_seen_at: now,
                     revoked: true,
@@ -486,5 +573,49 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn rotate_token_supports_grace_window_and_blocks_downgrade() {
+        let mut reg = DeviceRegistry::in_memory();
+        let (_dev, tok1) = reg.pair_device(
+            Some("rot-phone"),
+            Some("Phone"),
+            Some("initial-ephemeral-spki"),
+            None,
+        );
+        // Plaintext downgrade rejected when paired with ECDH key.
+        assert!(
+            reg.verify_token_with_key("rot-phone", &tok1, None)
+                .is_none()
+        );
+        // Fresh ephemeral ECDH key allowed on reconnect.
+        assert!(
+            reg.verify_token_with_key("rot-phone", &tok1, Some("new-ephemeral-spki"))
+                .is_some()
+        );
+
+        let Some(tok2) = reg.rotate_token("rot-phone") else {
+            panic!("token should rotate");
+        };
+        assert_ne!(tok1, tok2);
+        // Old token works during 60s grace window in case welcome dropped over UDP.
+        assert!(
+            reg.verify_token_with_key("rot-phone", &tok1, Some("retry-spki"))
+                .is_some()
+        );
+        // Presenting new token clears grace slot so old token is immediately retired.
+        assert!(
+            reg.verify_token_with_key("rot-phone", &tok2, Some("next-spki"))
+                .is_some()
+        );
+        assert!(
+            reg.verify_token_with_key("rot-phone", &tok1, Some("replay-spki"))
+                .is_none()
+        );
+        // Debug never exposes rotated prev_token_hash either.
+        let dbg = format!("{:?}", reg.devices.get("rot-phone"));
+        assert!(!dbg.contains(&hash_token(&tok1)));
+        assert!(!dbg.contains(&hash_token(&tok2)));
     }
 }

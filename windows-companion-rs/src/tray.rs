@@ -566,28 +566,32 @@ mod platform {
     /// for FlipPad UDP (37284), Web/WS TCP (37285), and HTTPS/WSS TCP (37286)
     /// on Private/Domain profiles.
     pub fn run_firewall_setup() {
-        let sys_dir = std::env::var_os("SystemRoot")
+        let Some(sys_dir) = std::env::var_os("SystemRoot")
             .map(|root| PathBuf::from(root).join("System32"))
-            .filter(|dir| dir.is_dir());
-        let cmd_path = sys_dir
-            .as_ref()
-            .map(|dir| dir.join("cmd.exe"))
+            .filter(|dir| dir.is_dir())
+        else {
+            return;
+        };
+        let cmd_path = sys_dir.join("cmd.exe");
+        let netsh_path = sys_dir.join("netsh.exe");
+        if !cmd_path.is_file() || !netsh_path.is_file() {
+            return;
+        }
+        let netsh = format!("\"{}\"", netsh_path.display());
+
+        let prog_clause = std::env::current_exe()
+            .ok()
             .filter(|p| p.is_file())
-            .unwrap_or_else(|| PathBuf::from("cmd.exe"));
-        let netsh = sys_dir
-            .as_ref()
-            .map(|dir| dir.join("netsh.exe"))
-            .filter(|p| p.is_file())
-            .map(|p| format!("\"{}\"", p.display()))
-            .unwrap_or_else(|| String::from("netsh.exe"));
+            .map(|p| format!(" program=\"{}\"", p.display()))
+            .unwrap_or_default();
 
         let params = format!(
             "/d /s /c \"{netsh} advfirewall firewall delete rule name=\"FlipPad Companion UDP (37284)\" >nul 2>&1 \
-& {netsh} advfirewall firewall add rule name=\"FlipPad Companion UDP (37284)\" dir=in action=allow protocol=UDP localport=37284 profile=private,domain >nul 2>&1 \
+& {netsh} advfirewall firewall add rule name=\"FlipPad Companion UDP (37284)\" dir=in action=allow protocol=UDP localport=37284{prog_clause} profile=private,domain >nul 2>&1 \
 & {netsh} advfirewall firewall delete rule name=\"FlipPad Companion Web/WS (37285)\" >nul 2>&1 \
-& {netsh} advfirewall firewall add rule name=\"FlipPad Companion Web/WS (37285)\" dir=in action=allow protocol=TCP localport=37285 profile=private,domain >nul 2>&1 \
+& {netsh} advfirewall firewall add rule name=\"FlipPad Companion Web/WS (37285)\" dir=in action=allow protocol=TCP localport=37285{prog_clause} profile=private,domain >nul 2>&1 \
 & {netsh} advfirewall firewall delete rule name=\"FlipPad Companion HTTPS/WSS (37286)\" >nul 2>&1 \
-& {netsh} advfirewall firewall add rule name=\"FlipPad Companion HTTPS/WSS (37286)\" dir=in action=allow protocol=TCP localport=37286 profile=private,domain >nul 2>&1\""
+& {netsh} advfirewall firewall add rule name=\"FlipPad Companion HTTPS/WSS (37286)\" dir=in action=allow protocol=TCP localport=37286{prog_clause} profile=private,domain >nul 2>&1\""
         );
 
         let wide_cmd = os_to_wide_nul(cmd_path.as_os_str());

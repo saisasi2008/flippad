@@ -60,6 +60,18 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.UUID
 
+internal fun shouldBlockInputForOledDim(oledDimMode: Boolean): Boolean = oledDimMode
+
+internal suspend fun executeImeReplaceSteps(
+    backspaceCount: Int,
+    insertText: String,
+    sendBackspaces: suspend (Int) -> Unit,
+    sendInsert: suspend (String) -> Unit,
+) {
+    if (backspaceCount > 0) sendBackspaces(backspaceCount)
+    if (insertText.isNotEmpty()) sendInsert(insertText)
+}
+
 class FlipPadViewModel(
     val hub: ConnectionHub,
     val bluetooth: BluetoothHidManager,
@@ -116,6 +128,9 @@ class FlipPadViewModel(
     private val _pendingQrConnect = MutableStateFlow<ParsedConnectUri?>(null)
     val pendingQrConnect: StateFlow<ParsedConnectUri?> = _pendingQrConnect.asStateFlow()
 
+    private val _pendingSharedText = MutableStateFlow<String?>(null)
+    val pendingSharedText: StateFlow<String?> = _pendingSharedText.asStateFlow()
+
     private val _btHasPermission = MutableStateFlow(bluetooth.hasRequiredPermissions())
     val btHasPermission: StateFlow<Boolean> = _btHasPermission.asStateFlow()
 
@@ -165,6 +180,12 @@ class FlipPadViewModel(
     private val lastRightStickNs = AtomicLong(0L)
     private val rightStickActive = AtomicBoolean(false)
     private var rightStickResetJob: Job? = null
+    private val inputJobsLock = Any()
+    private val activeInputJobs = ArrayList<Job>()
+    private var zoomCtrlRefCount = 0
+    private var imeQueueJob: Job? = null
+    private val imePendingQueue = ArrayDeque<Pair<Int, String>>()
+    private val imeQueueLock = Any()
 
     @Volatile
     private var l2HeldForGyro: Boolean = false
@@ -183,11 +204,7 @@ class FlipPadViewModel(
         ) {
             return@MotionSampleListener
         }
-        when (activeMode.value) {
-            TransportMode.WIFI_UDP -> hub.wifi.sendMotion(tsUs, axG, ayG, azG, gxDps, gyDps, gzDps)
-            TransportMode.USB_ADB -> hub.usb.sendMotion(tsUs, axG, ayG, azG, gxDps, gyDps, gzDps)
-            TransportMode.BLUETOOTH_HID -> Unit
-        }
+        hub.sendMotion(tsUs, axG, ayG, azG, gxDps, gyDps, gzDps)
     }
 
     init {
@@ -799,10 +816,51 @@ class FlipPadViewModel(
         }
     }
 
+    private fun trackInputJob(block: suspend () -> Unit): Job {
+        val job = viewModelScope.launch {
+            block()
+        }
+        synchronized(inputJobsLock) {
+            activeInputJobs.removeAll { !it.isActive }
+            activeInputJobs.add(job)
+        }
+        return job
+    }
+
+    private fun cancelActiveInputJobs() {
+        val toCancel = synchronized(inputJobsLock) {
+            val copy = activeInputJobs.toList()
+            activeInputJobs.clear()
+            copy
+        }
+        toCancel.forEach { it.cancel() }
+        synchronized(imeQueueLock) {
+            imePendingQueue.clear()
+            imeQueueJob?.cancel()
+            imeQueueJob = null
+        }
+        synchronized(remapKeyLock) {
+            zoomCtrlRefCount = 0
+        }
+    }
+
+    private fun rebuildAndSendKeyboardLocked() {
+        var mod = if (zoomCtrlRefCount > 0) KeyModifiers.LCTRL else 0
+        val keys = LinkedHashSet<Int>()
+        for ((m, uList) in heldRemapKeys.values) {
+            mod = mod or m
+            keys.addAll(uList)
+        }
+        hub.sendKeyboard(KeyEventPayload(mod, keys.take(6)))
+    }
+
+    private fun isOledDimBlocked(): Boolean = shouldBlockInputForOledDim(prefs.currentSettings().oledDimMode)
+
     fun onAppForegroundChanged(inForeground: Boolean) {
         val wasBackground = !appInForeground
         appInForeground = inForeground
         if (!inForeground) {
+            cancelActiveInputJobs()
             _clutchActive.value = false
             l2HeldForGyro = false
             r2HeldForGyro = false
@@ -960,6 +1018,7 @@ class FlipPadViewModel(
     }
 
     fun sendMouseDelta(dx: Int, dy: Int, wheel: Int, pan: Int, buttonsOverride: Int?) {
+        if (isOledDimBlocked()) return
         val mask = buttonsOverride ?: mouseButtons
         val isBt = activeMode.value == TransportMode.BLUETOOTH_HID
         val moveLimit = if (isBt) PointerMath.MAX_AXIS_DELTA else MAX_NET_MOUSE_DELTA
@@ -993,6 +1052,7 @@ class FlipPadViewModel(
     }
 
     fun setMouseButton(mask: Int, pressed: Boolean) {
+        if (pressed && isOledDimBlocked()) return
         if (pressed && (mouseButtons and mask) == 0) {
             emitClickStartRollback()
         }
@@ -1001,8 +1061,9 @@ class FlipPadViewModel(
     }
 
     fun quickClick(mask: Int) {
+        if (isOledDimBlocked()) return
         emitClickStartRollback()
-        viewModelScope.launch {
+        trackInputJob {
             try {
                 hub.sendMouse(MouseState(buttons = mouseButtons or mask))
                 delay(28L)
@@ -1013,14 +1074,21 @@ class FlipPadViewModel(
     }
 
     fun zoomWheel(wheelDelta: Int) {
-        viewModelScope.launch {
+        if (isOledDimBlocked()) return
+        trackInputJob {
+            synchronized(remapKeyLock) {
+                zoomCtrlRefCount += 1
+                rebuildAndSendKeyboardLocked()
+            }
             try {
-                hub.sendKeyboard(KeyEventPayload(KeyModifiers.LCTRL, emptyList()))
                 delay(8L)
                 hub.sendMouse(MouseState(wheel = wheelDelta, buttons = mouseButtons))
                 delay(12L)
             } finally {
-                hub.sendKeyboard(KeyEventPayload.EMPTY)
+                synchronized(remapKeyLock) {
+                    zoomCtrlRefCount = (zoomCtrlRefCount - 1).coerceAtLeast(0)
+                    rebuildAndSendKeyboardLocked()
+                }
             }
         }
     }
@@ -1037,6 +1105,7 @@ class FlipPadViewModel(
     }
 
     fun sendGamepad(state: GamepadState) {
+        if (state != GamepadState.NEUTRAL && isOledDimBlocked()) return
         if (state == GamepadState.NEUTRAL) {
             synchronized(controlBtnLock) { heldControlButtons.clear() }
             synchronized(gamepadStateLock) {
@@ -1096,6 +1165,7 @@ class FlipPadViewModel(
      * supporting native gamepad buttons, held keyboard combos, and mouse clicks.
      */
     fun handleControlPress(cfg: GamepadControlConfig, pressed: Boolean) {
+        if (pressed && isOledDimBlocked()) return
         val remap = cfg.remap
         when (remap.kind) {
             ControlRemapKind.DEFAULT -> {
@@ -1124,24 +1194,17 @@ class FlipPadViewModel(
                 val steps = ActionSequenceParser.parse(wrapped, settings.value.targetOs)
                 val firstCombo = steps.firstOrNull() as? MacroStep.KeyCombo
                 if (firstCombo != null && steps.size == 1) {
-                    // Hold-safe keyboard state merging so multiple paddles work together!
-                    val payload = synchronized(remapKeyLock) {
+                    // Hold-safe keyboard state merging so multiple paddles & zoom work together!
+                    synchronized(remapKeyLock) {
                         if (pressed) {
                             heldRemapKeys[cfg.id] = firstCombo.modifiers to firstCombo.usages
                         } else {
                             heldRemapKeys.remove(cfg.id)
                         }
-                        var mod = 0
-                        val keys = LinkedHashSet<Int>()
-                        for ((m, uList) in heldRemapKeys.values) {
-                            mod = mod or m
-                            keys.addAll(uList)
-                        }
-                        KeyEventPayload(mod, keys.take(6))
+                        rebuildAndSendKeyboardLocked()
                     }
-                    hub.sendKeyboard(payload)
                 } else if (pressed && steps.isNotEmpty()) {
-                    viewModelScope.launch {
+                    trackInputJob {
                         hub.sendMacro(steps, prefs.currentSettings().chordIntervalMs)
                     }
                 }
@@ -1234,8 +1297,9 @@ class FlipPadViewModel(
     }
 
     fun tapKey(modifiers: Int, usageId: Int) {
+        if (isOledDimBlocked()) return
         keySound.playKeyPress()
-        viewModelScope.launch {
+        trackInputJob {
             ChordScheduler.sendChord(
                 modifiers = modifiers,
                 usages = listOf(usageId),
@@ -1247,38 +1311,92 @@ class FlipPadViewModel(
     }
 
     fun sendText(text: String) {
-        if (text.isEmpty()) return
+        if (text.isEmpty() || isOledDimBlocked()) return
         keySound.playKeyPress()
-        viewModelScope.launch {
+        trackInputJob {
             hub.sendText(text)
         }
     }
 
+    /**
+     * Serializes IME autocorrect/replace operations (`backspaceCount` followed by `insertText`)
+     * on a single coroutine queue so replacements never interleave out of order.
+     */
+    fun replaceImeText(backspaceCount: Int, insertText: String) {
+        if (isOledDimBlocked() || (backspaceCount <= 0 && insertText.isEmpty())) return
+        keySound.playKeyPress()
+        synchronized(imeQueueLock) {
+            if (imePendingQueue.size >= 64) {
+                imePendingQueue.removeFirst()
+            }
+            imePendingQueue.addLast(backspaceCount.coerceAtLeast(0) to insertText)
+            if (imeQueueJob?.isActive == true) return
+            imeQueueJob = viewModelScope.launch {
+                try {
+                    while (true) {
+                        val next = synchronized(imeQueueLock) {
+                            if (imePendingQueue.isEmpty()) {
+                                imeQueueJob = null
+                                null
+                            } else {
+                                imePendingQueue.removeFirst()
+                            }
+                        } ?: break
+                        val (bs, insert) = next
+                        executeImeReplaceSteps(
+                            backspaceCount = bs,
+                            insertText = insert,
+                            sendBackspaces = { count ->
+                                val bsSteps = ActionSequenceParser.parse(
+                                    (1..count).joinToString("") { "{Backspace}" },
+                                    settings.value.targetOs,
+                                )
+                                if (bsSteps.isNotEmpty()) {
+                                    hub.sendMacro(bsSteps, prefs.currentSettings().chordIntervalMs)
+                                }
+                            },
+                            sendInsert = { text -> hub.sendText(text) },
+                        )
+                    }
+                } finally {
+                    synchronized(imeQueueLock) {
+                        if (imePendingQueue.isEmpty()) {
+                            imeQueueJob = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun sendQuickChip(token: String) {
+        if (isOledDimBlocked()) return
         keySound.playKeyPress()
         val wrapped = if (token.startsWith("{") && token.endsWith("}")) token else "{$token}"
         val steps = ActionSequenceParser.parse(wrapped, settings.value.targetOs)
         if (steps.isNotEmpty()) {
-            viewModelScope.launch {
+            trackInputJob {
                 hub.sendMacro(steps, prefs.currentSettings().chordIntervalMs)
             }
         }
     }
 
     fun sendSystemCommand(cmd: String) {
+        if (isOledDimBlocked()) return
         keySound.playKeyPress()
         hub.sendSystemCommand(cmd)
         showMessage("CMD: ${cmd.uppercase()}")
     }
 
     fun runMacro(preset: MacroPreset) {
+        if (isOledDimBlocked()) return
         keySound.playKeyPress()
         val steps = ActionSequenceParser.parse(preset.sequence, settings.value.targetOs)
         if (steps.isEmpty()) {
             showMessage("Macro '${preset.name}' has no executable steps")
             return
         }
-        viewModelScope.launch {
+        trackInputJob {
             hub.sendMacro(steps, prefs.currentSettings().chordIntervalMs)
             showMessage("Ran ${preset.name}")
         }
@@ -1298,6 +1416,18 @@ class FlipPadViewModel(
 
     fun importAllJson(raw: String): Boolean = prefs.importAllJson(raw).isSuccess
 
+    val usbSubMode: StateFlow<dev.flippad.transport.UsbSubMode> = hub.usbSubMode
+
+    fun setUsbSubMode(subMode: dev.flippad.transport.UsbSubMode) {
+        hub.setUsbSubMode(subMode)
+    }
+
+    fun handleUsbAccessoryAttached(accessory: android.hardware.usb.UsbAccessory?) {
+        hub.onUsbAccessoryAttached(accessory)
+        syncMotionEngineState()
+        showMessage("USB Direct (AOA) attached")
+    }
+
     fun switchMode(mode: TransportMode) {
         hub.switchMode(mode)
         if (mode == TransportMode.BLUETOOTH_HID) refreshBluetoothState()
@@ -1309,6 +1439,17 @@ class FlipPadViewModel(
     }
 
     fun disconnect() {
+        cancelActiveInputJobs()
+        _clutchActive.value = false
+        l2HeldForGyro = false
+        r2HeldForGyro = false
+        mouseButtons = 0
+        synchronized(remapKeyLock) {
+            heldRemapKeys.clear()
+            zoomCtrlRefCount = 0
+        }
+        synchronized(controlBtnLock) { heldControlButtons.clear() }
+        synchronized(gamepadStateLock) { latestGamepadState = GamepadState.NEUTRAL }
         resetGyroAccumulators()
         hub.disconnect()
     }
@@ -1381,6 +1522,23 @@ class FlipPadViewModel(
         showMessage("Removed saved PC profile")
     }
 
+    fun requestSharedText(text: String) {
+        val trimmed = text.take(2_000).trim()
+        if (trimmed.isNotEmpty()) {
+            _pendingSharedText.value = trimmed
+        }
+    }
+
+    fun dismissSharedText() {
+        _pendingSharedText.value = null
+    }
+
+    fun confirmSharedText() {
+        val text = _pendingSharedText.value ?: return
+        _pendingSharedText.value = null
+        typeClipboardText(text)
+    }
+
     fun requestQrConnect(parsed: ParsedConnectUri) {
         _pendingQrConnect.value = parsed
     }
@@ -1441,6 +1599,7 @@ class FlipPadViewModel(
     }
 
     override fun onCleared() {
+        cancelActiveInputJobs()
         releaseAllRemapKeys()
         if (mouseButtons != 0) {
             mouseButtons = 0

@@ -44,6 +44,7 @@ pub const TAG_LEN: usize = 16;
 const CURVE_NAME: &str = "prime256v1";
 const IDENTITY_FILE: &str = "host-identity.json";
 const SESSION_KEY_LEN: usize = 32;
+const DPAPI_PREFIX: &str = "dpapi:";
 
 /// Errors produced by session crypto, key decoding, or identity persistence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -424,29 +425,174 @@ pub fn generate_host_identity() -> Result<HostIdentity, CryptoError> {
     })
 }
 
+/// Protects a UTF-8 secret for on-disk storage using Windows DPAPI (`CryptProtectData`,
+/// scoped to the current user account with `CRYPTPROTECT_UI_FORBIDDEN`).
+/// On non-Windows platforms returns the input unchanged (relying on `0o600` file permissions).
+pub(crate) fn protect_secret_for_disk(plain: &str) -> Result<String, CryptoError> {
+    if plain.starts_with(DPAPI_PREFIX) {
+        return Ok(plain.to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::ptr;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+        };
+
+        let raw = plain.as_bytes();
+        let len = u32::try_from(raw.len())
+            .map_err(|_| CryptoError::Io("secret too large for DPAPI".into()))?;
+        let mut in_buf = raw.to_vec();
+        let in_blob = CRYPT_INTEGER_BLOB {
+            cbData: len,
+            pbData: in_buf.as_mut_ptr(),
+        };
+        let mut out_blob = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: ptr::null_mut(),
+        };
+        // SAFETY: `in_blob` points to valid memory for `len` bytes during the call;
+        // output buffer allocated by CryptProtectData is copied and freed with LocalFree.
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        zeroize_bytes(&mut in_buf);
+        if ok == 0 || out_blob.pbData.is_null() {
+            return Err(CryptoError::Io(String::from(
+                "DPAPI CryptProtectData failed",
+            )));
+        }
+        // SAFETY: `out_blob.pbData` is valid for `out_blob.cbData` bytes and owned by LocalAlloc.
+        let cipher_bytes =
+            unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+        let encoded = format!("{DPAPI_PREFIX}{}", STANDARD.encode(cipher_bytes));
+        // SAFETY: freeing the buffer allocated by CryptProtectData via LocalFree.
+        unsafe {
+            let _ = LocalFree(out_blob.pbData.cast());
+        }
+        Ok(encoded)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(plain.to_string())
+    }
+}
+
+/// Unprotects a secret previously saved by [`protect_secret_for_disk`].
+/// Returns `(plaintext, needs_migration)` where `needs_migration` is `true` when
+/// an existing plaintext secret was loaded on Windows and should be re-persisted with DPAPI.
+pub(crate) fn unprotect_secret_from_disk(stored: &str) -> Result<(String, bool), CryptoError> {
+    let trimmed = stored.trim();
+    if let Some(b64) = trimmed.strip_prefix(DPAPI_PREFIX) {
+        #[cfg(windows)]
+        {
+            use std::ptr;
+            use windows_sys::Win32::Foundation::LocalFree;
+            use windows_sys::Win32::Security::Cryptography::{
+                CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+            };
+
+            let mut cipher = decode_base64_strict(b64)?;
+            let len = u32::try_from(cipher.len())
+                .map_err(|_| CryptoError::Io("DPAPI blob too large".into()))?;
+            let in_blob = CRYPT_INTEGER_BLOB {
+                cbData: len,
+                pbData: cipher.as_mut_ptr(),
+            };
+            let mut out_blob = CRYPT_INTEGER_BLOB {
+                cbData: 0,
+                pbData: ptr::null_mut(),
+            };
+            // SAFETY: `in_blob` points to valid memory for `len` bytes during the call;
+            // output buffer allocated by CryptUnprotectData is copied, zeroed, and freed.
+            let ok = unsafe {
+                CryptUnprotectData(
+                    &in_blob,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out_blob,
+                )
+            };
+            if ok == 0 || out_blob.pbData.is_null() {
+                return Err(CryptoError::Io(String::from(
+                    "DPAPI CryptUnprotectData failed",
+                )));
+            }
+            // SAFETY: `out_blob.pbData` is valid for `out_blob.cbData` bytes and owned by LocalAlloc.
+            let out_slice = unsafe {
+                std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize)
+            };
+            let plain_res = std::str::from_utf8(out_slice)
+                .map(str::to_string)
+                .map_err(|_| CryptoError::Io(String::from("DPAPI payload is not UTF-8")));
+            zeroize_bytes(out_slice);
+            // SAFETY: freeing the buffer allocated by CryptUnprotectData via LocalFree.
+            unsafe {
+                let _ = LocalFree(out_blob.pbData.cast());
+            }
+            plain_res.map(|p| (p, false))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = b64;
+            Err(CryptoError::Io(String::from(
+                "DPAPI-protected secrets require Windows",
+            )))
+        }
+    } else {
+        Ok((stored.to_string(), cfg!(windows)))
+    }
+}
+
+fn persist_identity_to_disk(path: &Path, identity: &HostIdentity) -> Result<(), CryptoError> {
+    let mut on_disk = identity.clone();
+    on_disk.private_key_pem = protect_secret_for_disk(&identity.private_key_pem)?;
+    let bytes = serde_json::to_vec_pretty(&on_disk)
+        .map_err(|e| CryptoError::Io(format!("identity serialize failed: {e}")))?;
+    atomic_write_json(path, &bytes)
+        .map_err(|e| CryptoError::Io(format!("identity write failed: {e}")))?;
+    Ok(())
+}
+
 /// Loads and validates `host-identity.json` from `data_dir`, regenerating on
-/// missing/corrupt/mismatched data. When `data_dir` is `None`, returns an
-/// ephemeral in-memory identity without touching disk.
+/// missing/corrupt/mismatched data. Existing plaintext keys on Windows are migrated
+/// transparently to DPAPI (`dpapi:<base64>`) on load. When `data_dir` is `None`,
+/// returns an ephemeral in-memory identity without touching disk.
 pub fn load_or_create_host_identity(data_dir: Option<&Path>) -> Result<HostIdentity, CryptoError> {
     let Some(dir) = data_dir else {
         return generate_host_identity();
     };
     let path = dir.join(IDENTITY_FILE);
     if path.exists()
-        && let Some(identity) = try_load_valid_identity(&path)
+        && let Some((identity, needs_migration)) = try_load_valid_identity(&path)
     {
+        if needs_migration && let Err(err) = persist_identity_to_disk(&path, &identity) {
+            eprintln!(
+                "[crypto] Failed to migrate {} to DPAPI: {err}",
+                path.display()
+            );
+        }
         return Ok(identity);
     }
 
     let identity = generate_host_identity()?;
-    let bytes = serde_json::to_vec_pretty(&identity)
-        .map_err(|e| CryptoError::Io(format!("identity serialize failed: {e}")))?;
-    atomic_write_json(&path, &bytes)
-        .map_err(|e| CryptoError::Io(format!("identity write failed: {e}")))?;
+    persist_identity_to_disk(&path, &identity)?;
     Ok(identity)
 }
 
-fn try_load_valid_identity(path: &Path) -> Option<HostIdentity> {
+fn try_load_valid_identity(path: &Path) -> Option<(HostIdentity, bool)> {
     let raw = fs::read_to_string(path).ok()?;
     let parsed: RawHostIdentity = serde_json::from_str(&raw).ok()?;
     if parsed.private_key_pem.trim().is_empty()
@@ -456,7 +602,9 @@ fn try_load_valid_identity(path: &Path) -> Option<HostIdentity> {
         return None;
     }
 
-    let secret = SecretKey::from_pkcs8_pem(&parsed.private_key_pem).ok()?;
+    let (private_key_pem, needs_migration) =
+        unprotect_secret_from_disk(&parsed.private_key_pem).ok()?;
+    let secret = SecretKey::from_pkcs8_pem(&private_key_pem).ok()?;
     let public = PublicKey::from_public_key_pem(&parsed.public_key_pem).ok()?;
     if secret.public_key() != public {
         return None;
@@ -472,14 +620,17 @@ fn try_load_valid_identity(path: &Path) -> Option<HostIdentity> {
     } else {
         parsed.curve
     };
-    Some(HostIdentity {
-        curve,
-        public_key_pem: parsed.public_key_pem,
-        private_key_pem: parsed.private_key_pem,
-        public_key_spki_b64: STANDARD.encode(spki_der.as_bytes()),
-        fingerprint: derived_fp,
-        created_at: parsed.created_at,
-    })
+    Some((
+        HostIdentity {
+            curve,
+            public_key_pem: parsed.public_key_pem,
+            private_key_pem,
+            public_key_spki_b64: STANDARD.encode(spki_der.as_bytes()),
+            fingerprint: derived_fp,
+            created_at: parsed.created_at,
+        },
+        needs_migration,
+    ))
 }
 
 /// Builds the exact UTF-8 transcript signed during the ECDH handshake.
@@ -743,30 +894,46 @@ pub(crate) fn atomic_write_json(path: &Path, bytes: &[u8]) -> std::io::Result<()
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name")
     })?;
     let mut tmp_name = file_name.to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let tmp_path = path.with_file_name(tmp_name);
 
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
     let mut file = opts.open(&tmp_path)?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+    if let Err(err) = file
+        .write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all())
+    {
         drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    let _ = file.sync_all();
     drop(file);
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+    let mut last_err = None;
+    for attempt in 0..3u64 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = err.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5) | Some(32));
+                last_err = Some(err);
+                if retryable && attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                    continue;
+                }
+                break;
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
 #[cfg(test)]
@@ -890,6 +1057,34 @@ mod tests {
         assert!(dbg.contains("[redacted]"));
         assert!(!dbg.contains("PRIVATE KEY"));
         assert!(!dbg.contains(&id.private_key_pem));
+        Ok(())
+    }
+
+    #[test]
+    fn dpapi_wraps_and_migrates_host_identity_on_disk() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("flippad-dpapi-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(IDENTITY_FILE);
+
+        // Seed a legacy plaintext host-identity.json.
+        let legacy = generate_host_identity()?;
+        fs::write(&path, serde_json::to_vec_pretty(&legacy)?)?;
+
+        let loaded = load_or_create_host_identity(Some(&dir))?;
+        assert_eq!(loaded.fingerprint, legacy.fingerprint);
+        assert_eq!(loaded.private_key_pem, legacy.private_key_pem);
+
+        let disk_raw = fs::read_to_string(&path)?;
+        #[cfg(windows)]
+        {
+            assert!(disk_raw.contains(DPAPI_PREFIX));
+            assert!(!disk_raw.contains("BEGIN PRIVATE KEY"));
+        }
+        let reloaded = load_or_create_host_identity(Some(&dir))?;
+        assert_eq!(reloaded.fingerprint, legacy.fingerprint);
+        assert_eq!(reloaded.private_key_pem, legacy.private_key_pem);
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

@@ -91,9 +91,16 @@ jobs:
           if (-not (Test-Path $iscc)) { throw "ISCC.exe not found" }
       - name: Build FlipPad.exe (Rust) and FlipPad-Rust-Setup-x64.exe
         shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $ver = if ("${{ github.ref_name }}" -match '^v(.+)$') { $Matches[1] } else { "1.0.0" }
-          powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-windows-rust.ps1 -Version $ver -Target x86_64-pc-windows-msvc -OutputBaseFilename FlipPad-Rust-Setup-x64
+          if ($env:REF_NAME -match '^v(\d+\.\d+\.\d+)$') {
+            $ver = $Matches[1]
+          } else {
+            $cargo = Get-Content 'windows-companion-rs\Cargo.toml' -Raw
+            if ($cargo -match '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { $ver = $Matches[1] } else { throw "Could not determine version from Cargo.toml" }
+          }
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File installer\build-windows-rust.ps1 -Version $ver -Target x86_64-pc-windows-msvc -OutputBaseFilename FlipPad-Rust-Setup-x64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
@@ -118,17 +125,37 @@ jobs:
         with:
           name: flippad-windows-rust-installer
           path: dist/win-rust
-      - name: Collect release binaries & SHA-256 checksums
+      - name: Collect release binaries, verify APK signature & SHA-256 checksums
         run: |
           mkdir -p dist/release
-          if find dist/apk -type f -name 'app-release.apk' | grep -q .; then
-            find dist/apk -type f -name 'app-release.apk' -exec cp {} dist/release/ \;
-          else
-            find dist/apk -type f -name '*.apk' -exec cp {} dist/release/ \;
+          REL_APK="$(find dist/apk -type f -name 'app-release.apk' | head -n 1)"
+          if [ -z "$REL_APK" ]; then
+            echo "ERROR: Signed app-release.apk not found (refusing to publish unsigned/debug APK)" >&2
+            exit 1
           fi
+          APKSIGNER="$(find "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$REL_APK"
+          fi
+          cp "$REL_APK" dist/release/app-release.apk
           cp dist/win-rust/FlipPad-Rust-Setup-x64.exe dist/release/
-          ls -la dist/release/*.apk >/dev/null
           cd dist/release && sha256sum * > SHA256SUMS.txt
+      - name: Sign SHA256SUMS.txt (detached ECDSA P-256)
+        env:
+          FLIPPAD_RELEASE_SIGNING_KEY_PEM: ${{ secrets.FLIPPAD_RELEASE_SIGNING_KEY_PEM }}
+        run: |
+          if [ -z "${FLIPPAD_RELEASE_SIGNING_KEY_PEM:-}" ]; then
+            echo "ERROR: FLIPPAD_RELEASE_SIGNING_KEY_PEM secret is not set" >&2
+            exit 1
+          fi
+          KEY_FILE="$(mktemp)"
+          PUB_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE" "$PUB_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "$FLIPPAD_RELEASE_SIGNING_KEY_PEM" > "$KEY_FILE"
+          openssl pkey -in "$KEY_FILE" -pubout -out "$PUB_FILE"
+          openssl dgst -sha256 -sign "$KEY_FILE" -out dist/release/SHA256SUMS.txt.sig dist/release/SHA256SUMS.txt
+          openssl dgst -sha256 -verify "$PUB_FILE" -signature dist/release/SHA256SUMS.txt.sig dist/release/SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/release/*

@@ -15,7 +15,7 @@ use sha1::{Digest as _, Sha1};
 use subtle::ConstantTimeEq as _;
 
 pub const PROTO_VERSION: u32 = 1;
-pub const SERVER_VERSION: &str = "1.0.10";
+pub const SERVER_VERSION: &str = "1.0.11";
 pub const DEFAULT_PORT: u16 = 37_284;
 pub const DEFAULT_WEB_PORT: u16 = 37_285;
 pub const DEFAULT_HTTPS_PORT: u16 = 37_286;
@@ -585,14 +585,18 @@ impl FrameDecoder {
     }
 }
 
+pub const MAX_WS_FRAGMENTS: usize = 64;
+
 /// RFC 6455 WebSocket frame decoder supporting masking, fragmentation, and
 /// interleaved control frames with strict bounds checks.
 #[derive(Debug)]
 pub struct WsDecoder {
     max_frame_size: usize,
+    require_masked: bool,
     buf: Vec<u8>,
     frag_opcode: Option<u8>,
     frag_buf: Vec<u8>,
+    frag_count: usize,
 }
 
 impl Default for WsDecoder {
@@ -605,9 +609,19 @@ impl WsDecoder {
     pub fn new(max_frame_size: usize) -> Self {
         Self {
             max_frame_size,
+            require_masked: false,
             buf: Vec::new(),
             frag_opcode: None,
             frag_buf: Vec::new(),
+            frag_count: 0,
+        }
+    }
+
+    /// Creates a server-side decoder that enforces RFC 6455 §5.1 client-frame masking.
+    pub fn new_server(max_frame_size: usize) -> Self {
+        Self {
+            require_masked: true,
+            ..Self::new(max_frame_size)
         }
     }
 
@@ -638,6 +652,13 @@ impl WsDecoder {
             let fin = (b0 & 0x80) != 0;
             let opcode = b0 & 0x0F;
             let masked = (b1 & 0x80) != 0;
+
+            if self.require_masked && !masked {
+                self.reset();
+                return Err(ProtocolError::InvalidFrame(
+                    "unmasked WebSocket client frame".into(),
+                ));
+            }
 
             let is_reserved = matches!(opcode, 0x3..=0x7 | 0xB..=0xF);
             if is_reserved {
@@ -767,10 +788,18 @@ impl WsDecoder {
                         max: self.max_frame_size,
                     });
                 }
+                self.frag_count = self.frag_count.saturating_add(1);
+                if self.frag_count > MAX_WS_FRAGMENTS {
+                    self.reset();
+                    return Err(ProtocolError::InvalidFrame(
+                        "too many WebSocket continuation fragments".into(),
+                    ));
+                }
                 self.frag_buf.extend_from_slice(&payload);
                 if fin {
                     let assembled = std::mem::take(&mut self.frag_buf);
                     self.frag_opcode = None;
+                    self.frag_count = 0;
                     messages.push(WsFrame {
                         opcode: frag_op,
                         payload: assembled,
@@ -786,6 +815,7 @@ impl WsDecoder {
                 if !fin {
                     self.frag_opcode = Some(opcode);
                     self.frag_buf = payload;
+                    self.frag_count = 1;
                 } else {
                     messages.push(WsFrame { opcode, payload });
                 }
@@ -807,6 +837,7 @@ impl WsDecoder {
         self.buf.clear();
         self.frag_opcode = None;
         self.frag_buf.clear();
+        self.frag_count = 0;
     }
 }
 
@@ -2122,6 +2153,21 @@ mod tests {
         ));
         assert!(matches!(
             dec3.push(&[0x09, 0x00]),
+            Err(ProtocolError::InvalidFrame(_))
+        ));
+        // Unmasked server-side guard & fragment count cap
+        let mut srv_dec = WsDecoder::new_server(1024);
+        assert!(matches!(
+            srv_dec.push(&[0x81, 0x01, b'x']),
+            Err(ProtocolError::InvalidFrame(_))
+        ));
+        let mut frag_spam = Vec::new();
+        frag_spam.extend_from_slice(&[0x01, 0x80, 0, 0, 0, 0]); // start text fragment
+        for _ in 0..MAX_WS_FRAGMENTS {
+            frag_spam.extend_from_slice(&[0x00, 0x80, 0, 0, 0, 0]);
+        }
+        assert!(matches!(
+            srv_dec.push(&frag_spam),
             Err(ProtocolError::InvalidFrame(_))
         ));
         Ok(())

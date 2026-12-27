@@ -164,7 +164,7 @@ impl SteerResampler {
         if self.has_sample
             && let Some(last_ts) = self.last_ts
         {
-            if ts <= last_ts {
+            if ts < last_ts || (ts == last_ts && lx != 0.0) {
                 let stale_gap = last_ts.saturating_duration_since(ts).as_secs_f64();
                 if stale_gap <= STEER_REORDER_IDLE_SEC {
                     return false;
@@ -647,7 +647,16 @@ impl ControllerInner {
                     let silent = state.last_gamepad_at.is_none_or(|last| {
                         now.duration_since(last).as_secs_f64() > STEER_FAILSAFE_SEC
                     });
-                    if silent && state.last_gamepad_input.btn == 0 && smoothed_lx == 0.0 {
+                    let gp = &state.last_gamepad_input;
+                    let gp_neutral = gp.btn == 0
+                        && gp.ly == 0.0
+                        && gp.rx == 0.0
+                        && gp.ry == 0.0
+                        && gp.lt == 0.0
+                        && gp.rt == 0.0
+                        && gp.dx == 0.0
+                        && gp.dy == 0.0;
+                    if silent && gp_neutral && smoothed_lx == 0.0 {
                         state.next_vigem_at = None;
                     } else {
                         let scheduled = state.next_vigem_at.unwrap_or(now) + LOOK_TICK_INTERVAL;
@@ -1330,7 +1339,7 @@ impl WinInputController {
         if reset_vigem {
             self.inner.virtual_gamepad.reset();
         }
-        self.inner.wake_cv.notify_all();
+        self.inner.notify_wake();
         self.inner.emit_events(out);
     }
 
@@ -1533,7 +1542,7 @@ impl WinInputController {
         if reset_vigem {
             self.inner.virtual_gamepad.reset();
         }
-        self.inner.wake_cv.notify_all();
+        self.inner.notify_wake();
         self.inner.emit_events(out);
     }
 
@@ -1548,7 +1557,7 @@ impl WinInputController {
         if reset_vigem {
             self.inner.virtual_gamepad.reset();
         }
-        self.inner.wake_cv.notify_all();
+        self.inner.notify_wake();
         self.inner.emit_events(out);
     }
 
@@ -2407,7 +2416,7 @@ mod platform {
              }} \
              }} catch {{}}"
         );
-        let ps_path = std::env::var_os("SystemRoot")
+        let Some(ps_path) = std::env::var_os("SystemRoot")
             .map(|root| {
                 std::path::PathBuf::from(root)
                     .join("System32")
@@ -2416,7 +2425,9 @@ mod platform {
                     .join("powershell.exe")
             })
             .filter(|p| p.is_file())
-            .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
+        else {
+            return;
+        };
         let mut cmd = Command::new(ps_path);
         cmd.args([
             "-NoProfile",
@@ -3298,5 +3309,46 @@ mod tests {
         assert_eq!(platform::strip_exe_suffix("notepad.EXE"), "notepad");
         assert_eq!(platform::strip_exe_suffix("Code"), "Code");
         assert_eq!(platform::strip_exe_suffix("🎮"), "🎮");
+    }
+
+    #[test]
+    fn vigem_watchdog_resets_when_trigger_held_with_neutral_lx() {
+        #[derive(Debug, Default)]
+        struct TestPad {
+            resets: Mutex<usize>,
+        }
+        impl VirtualGamepad for TestPad {
+            fn is_connected(&self) -> bool {
+                true
+            }
+            fn update(&self, _report: &VirtualGamepadReport) {}
+            fn reset(&self) {
+                *lock_unpoison(&self.resets) += 1;
+            }
+        }
+        let pad = Arc::new(TestPad::default());
+        let ctrl = WinInputController::new_with_virtual_gamepad(
+            InputConfig {
+                dry_run: false,
+                gamepad_mode: String::from("kb"),
+                gamepad_watchdog_ms: 120,
+                look_max_px_per_sec: 950.0,
+            },
+            Arc::clone(&pad) as Arc<dyn VirtualGamepad>,
+            true,
+        );
+        ctrl.handle_gamepad(&GamepadInput {
+            seq: 1,
+            lx: 0.0,
+            rt: 1.0,
+            btn: 0,
+            ..GamepadInput::default()
+        });
+        thread::sleep(Duration::from_millis(260));
+        assert!(
+            *lock_unpoison(&pad.resets) >= 1,
+            "expected ViGEm watchdog to reset stuck rt=1.0 trigger"
+        );
+        ctrl.close();
     }
 }

@@ -2,7 +2,6 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
 
 use flippad_companion::input;
 use flippad_companion::protocol::SERVER_VERSION;
@@ -67,22 +66,8 @@ async fn wait_for_shutdown_signal(mut shutdown_rx: tokio::sync::watch::Receiver<
     }
 }
 
-fn close_server_gracefully(runtime: &tokio::runtime::Runtime, mut server: Arc<FlipPadServer>) {
-    for _ in 0..10 {
-        match Arc::try_unwrap(server) {
-            Ok(mut owned) => {
-                runtime.block_on(owned.close());
-                return;
-            }
-            Err(shared) => {
-                server = shared;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-    }
-    // Fallback if a detached pairing dialog briefly holds an upgraded Arc reference.
-    server.input().release_all();
-    server.input().close();
+fn close_server_gracefully(runtime: &tokio::runtime::Runtime, server: Arc<FlipPadServer>) {
+    runtime.block_on(server.close_shared());
 }
 
 fn main() -> ExitCode {

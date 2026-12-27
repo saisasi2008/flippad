@@ -158,10 +158,12 @@ fun parseSha256Sums(content: String, targetFileName: String = APK_ASSET_NAME): S
     for (rawLine in content.lineSequence()) {
         val line = rawLine.trim()
         if (line.isEmpty() || line.startsWith('#')) continue
-        val match = SHA256_LINE_REGEX.matchEntire(line) ?: continue
-        val fileName = match.groupValues[2]
+        val sep = line.indexOfFirst { it == ' ' || it == '\t' }
+        if (sep <= 0) continue
+        val fileName = line.substring(sep).trimStart(' ', '\t').removePrefix("*")
         if (fileName == targetFileName) {
             if (matchedHash != null) return null // Duplicate entry — ambiguous, fail closed.
+            val match = SHA256_LINE_REGEX.matchEntire(line) ?: return null // Malformed hash for target — fail closed.
             matchedHash = match.groupValues[1].lowercase(Locale.ROOT)
         }
     }
@@ -207,6 +209,7 @@ private fun isAllowedHttpsUrlForHosts(rawUrl: String, allowedHosts: Set<String>)
 /** Validates that a release page link belongs strictly to the FlipPad GitHub repository over HTTPS. */
 fun isSafeReleaseUrl(rawUrl: String): Boolean {
     val trimmed = rawUrl.trim()
+    if (trimmed.contains("..") || trimmed.contains('\\')) return false
     return trimmed.startsWith(RELEASE_PAGE_PREFIX) && isAllowedUpdateUrl(trimmed)
 }
 
@@ -575,14 +578,14 @@ class UpdateManager(
             try {
                 downloadVerifyAndMaybeInstall(release, userInitiated = true, generation = generation)
             } catch (ce: CancellationException) {
-                cleanupUpdatesDir()
                 if (runGeneration.get() == generation) {
+                    cleanupUpdatesDir()
                     _state.value = UpdateState.Available(release)
                 }
                 throw ce
             } catch (t: Throwable) {
-                cleanupUpdatesDir()
                 if (runGeneration.get() != generation || cancelledFlag.get()) return@launch
+                cleanupUpdatesDir()
                 val msg = friendlyErrorMessage(t)
                 onLog("Download failed: $msg")
                 _state.value = UpdateState.Error(msg, release)
@@ -606,17 +609,24 @@ class UpdateManager(
         cancelledForSession = true
         _cancelledForSessionFlow.value = true
         awaitingInstallPermission = false
-        runGeneration.incrementAndGet()
+        val cancelGen = runGeneration.incrementAndGet()
         val nextState = resolveStateAfterCancel(_state.value)
-        runCatching { activeConnection?.disconnect() }
+        val connToClose = activeConnection
         activeConnection = null
-        activeJob?.cancel()
+        val jobToCancel = activeJob
         activeJob = null
-        busy.set(false)
-        cleanupUpdatesDir()
+        jobToCancel?.cancel()
         _state.value = nextState
         onLog("Update cancelled")
         onNotify("Update cancelled")
+        scope.launch {
+            runCatching { connToClose?.disconnect() }
+            runCatching { jobToCancel?.join() }
+            if (runGeneration.get() == cancelGen) {
+                cleanupUpdatesDir()
+                busy.set(false)
+            }
+        }
     }
 
     fun installReadyOrRequestPermission() {
@@ -656,11 +666,18 @@ class UpdateManager(
 
     fun release() {
         cancelledFlag.set(true)
-        runCatching { activeConnection?.disconnect() }
+        val connToClose = activeConnection
         activeConnection = null
+        activeJob?.cancel()
         activeJob = null
         scope.cancel()
-        cleanupPartFile()
+        Thread {
+            runCatching { connToClose?.disconnect() }
+            cleanupPartFile()
+        }.apply {
+            isDaemon = true
+            name = "FlipPad-UpdateRelease"
+        }.start()
     }
 
     private suspend fun downloadVerifyAndMaybeInstall(
@@ -831,11 +848,12 @@ class UpdateManager(
             throw SecurityException("APK path escaped update cache")
         }
         val pm = appContext.packageManager
+        val flags = PackageManager.GET_SIGNING_CERTIFICATES.toLong()
         val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(0L))
+            pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags))
         } else {
             @Suppress("DEPRECATION")
-            pm.getPackageArchiveInfo(apkFile.absolutePath, 0)
+            pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
         } ?: throw SecurityException("Downloaded file is not a valid Android APK")
 
         if (info.packageName != appContext.packageName) {
@@ -844,7 +862,26 @@ class UpdateManager(
         if (info.longVersionCode <= BuildConfig.VERSION_CODE.toLong()) {
             throw SecurityException("APK versionCode ${info.longVersionCode} is not newer than ${BuildConfig.VERSION_CODE}")
         }
+
+        val installedInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(appContext.packageName, PackageManager.PackageInfoFlags.of(flags))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(appContext.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+        }
+        val installedSigners = installedInfo.signingInfo?.apkContentsSigners.orEmpty()
+            .map { sha256Hex(it.toByteArray()) }
+            .toSet()
+        val archiveSigners = info.signingInfo?.apkContentsSigners.orEmpty()
+            .map { sha256Hex(it.toByteArray()) }
+            .toSet()
+        if (installedSigners.isEmpty() || archiveSigners.isEmpty() || installedSigners.intersect(archiveSigners).isEmpty()) {
+            throw SecurityException("APK signing certificate does not match installed FlipPad release key")
+        }
     }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     private fun launchInstaller(
         release: ReleaseAssets,

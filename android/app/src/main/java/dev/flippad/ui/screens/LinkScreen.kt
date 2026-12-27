@@ -73,6 +73,7 @@ import dev.flippad.domain.TransportStatus
 import dev.flippad.sensors.MotionEngine
 import dev.flippad.transport.DiscoveredHost
 import dev.flippad.transport.PendingPairApproval
+import dev.flippad.transport.UsbSubMode
 import dev.flippad.ui.components.CeramicPanel
 import dev.flippad.ui.components.DomedLedJewel
 import dev.flippad.ui.components.DotMatrixVuColumn
@@ -95,6 +96,7 @@ import dev.flippad.updater.UpdateState
 @Composable
 fun LinkScreen(
     activeMode: TransportMode,
+    usbSubMode: UsbSubMode = UsbSubMode.AOA,
     status: TransportStatus,
     settings: FlipPadSettings,
     bondedHosts: List<BondedHost>,
@@ -108,6 +110,7 @@ fun LinkScreen(
     isScanning: Boolean,
     diagnosticsLog: List<String>,
     onSwitchMode: (TransportMode) -> Unit,
+    onSelectUsbSubMode: (UsbSubMode) -> Unit = {},
     onConnect: (target: String?) -> Unit,
     onDisconnect: () -> Unit,
     onRequestBtPermission: () -> Unit,
@@ -793,39 +796,92 @@ fun LinkScreen(
             }
 
             TransportMode.USB_ADB -> {
+                val isAoa = usbSubMode == UsbSubMode.AOA
                 CeramicPanel(
-                    title = "usb cable (adb tunnel)",
+                    title = if (isAoa) "usb cable (direct aoa)" else "usb cable (adb tunnel)",
                     trailing = {
                         MicroBadge(
-                            text = status.rttMs?.let { "${it} ms" } ?: "127.0.0.1:${settings.usbPort}",
-                            textColor = if (status.rttMs != null) FlipPadColors.StatusOkCeramic else FlipPadColors.InkMuted,
+                            text = status.rttMs?.let { "${it} ms" } ?: if (isAoa) "NO USB DEBUG" else "127.0.0.1:${settings.usbPort}",
+                            textColor = if (status.rttMs != null) FlipPadColors.StatusOkCeramic else if (isAoa) FlipPadColors.StatusCyanCeramic else FlipPadColors.InkMuted,
                         )
                     },
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        TactileButton(
+                            label = UsbSubMode.AOA.label,
+                            active = isAoa,
+                            onClick = { onSelectUsbSubMode(UsbSubMode.AOA) },
+                            hapticsEnabled = settings.hapticsEnabled,
+                            height = 36.dp,
+                            fontSize = 10.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TactileButton(
+                            label = UsbSubMode.ADB.label,
+                            active = !isAoa,
+                            onClick = { onSelectUsbSubMode(UsbSubMode.ADB) },
+                            hapticsEnabled = settings.hapticsEnabled,
+                            height = 36.dp,
+                            fontSize = 10.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
                     OledCavity(
                         cornerRadius = 8.dp,
                         contentPadding = PaddingValues(10.dp),
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("1. Connect phone via USB cable", color = FlipPadColors.OledInkSecondary, fontFamily = RedHatMonoFamily, fontSize = 10.5.sp)
-                            Text("2. FlipPad Companion auto-bridges USB, or run:", color = FlipPadColors.OledInkSecondary, fontFamily = RedHatMonoFamily, fontSize = 10.5.sp)
-                            Text(
-                                "   adb reverse tcp:${settings.usbPort} tcp:${settings.usbPort}",
-                                color = FlipPadColors.OledAmber,
-                                fontFamily = RedHatMonoFamily,
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 10.5.sp,
-                            )
-                            Text("3. Tap CONNECT USB below (sub-5ms wire latency)", color = FlipPadColors.OledInkSecondary, fontFamily = RedHatMonoFamily, fontSize = 10.5.sp)
+                        if (isAoa) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("1. Plug in USB cable (NO USB Debugging, NO Tethering)", color = FlipPadColors.OledInkSecondary, fontFamily = RedHatMonoFamily, fontSize = 10.5.sp)
+                                Text("2. FlipPad Companion switches phone into AOA mode", color = FlipPadColors.OledInkSecondary, fontFamily = RedHatMonoFamily, fontSize = 10.5.sp)
+                                Text(
+                                    "   Tap ALLOW on Android USB Accessory prompt",
+                                    color = FlipPadColors.OledAmber,
+                                    fontFamily = RedHatMonoFamily,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 10.5.sp,
+                                )
+                                Text("3. Sub-1ms direct bulk USB (first PC use needs WinUSB)", color = FlipPadColors.OledInkSecondary, fontFamily = RedHatMonoFamily, fontSize = 10.5.sp)
+                            }
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("1. Connect phone via USB cable (USB Debugging ON)", color = FlipPadColors.OledInkSecondary, fontFamily = RedHatMonoFamily, fontSize = 10.5.sp)
+                                Text("2. FlipPad Companion auto-bridges USB, or run:", color = FlipPadColors.OledInkSecondary, fontFamily = RedHatMonoFamily, fontSize = 10.5.sp)
+                                Text(
+                                    "   adb reverse tcp:${settings.usbPort} tcp:${settings.usbPort}",
+                                    color = FlipPadColors.OledAmber,
+                                    fontFamily = RedHatMonoFamily,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 10.5.sp,
+                                )
+                                Text("3. Tap CONNECT USB below (sub-5ms wire latency)", color = FlipPadColors.OledInkSecondary, fontFamily = RedHatMonoFamily, fontSize = 10.5.sp)
+                            }
                         }
                     }
                     Spacer(Modifier.height(10.dp))
+                    val isConnected = status.state == LinkState.CONNECTED
+                    val isConnecting = status.state == LinkState.CONNECTING
                     TactileButton(
-                        label = if (status.state == LinkState.CONNECTED) "DISCONNECT USB" else "CONNECT USB",
-                        enamelFill = status.state != LinkState.CONNECTED,
-                        active = status.state == LinkState.CONNECTED,
+                        label = when {
+                            isConnected -> "DISCONNECT USB"
+                            isConnecting -> "CANCEL"
+                            isAoa -> "CONNECT USB (AOA)"
+                            else -> "CONNECT USB (ADB)"
+                        },
+                        enamelFill = !isConnected && !isConnecting,
+                        active = isConnected || isConnecting,
                         onClick = {
-                            if (status.state == LinkState.CONNECTED) onDisconnect() else onConnect("127.0.0.1:${settings.usbPort}")
+                            if (isConnected || isConnecting) {
+                                onDisconnect()
+                            } else if (isAoa) {
+                                onConnect(null)
+                            } else {
+                                onConnect("127.0.0.1:${settings.usbPort}")
+                            }
                         },
                         hapticsEnabled = settings.hapticsEnabled,
                         height = 46.dp,

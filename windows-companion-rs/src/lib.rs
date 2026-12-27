@@ -14,3 +14,4 @@ pub mod server;
 pub mod tls;
 pub mod tray;
 pub mod updater;
+pub mod usb_aoa;

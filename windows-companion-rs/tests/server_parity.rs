@@ -205,7 +205,7 @@ async fn udp_server_discover_hello_ping_input_battery_and_close_release() -> Tes
         assert_eq!(welcome["t"], "welcome");
         assert_eq!(welcome["pinOk"], true);
         assert_eq!(welcome["os"], "windows");
-        assert_eq!(welcome["version"], "1.0.10");
+        assert_eq!(welcome["version"], "1.0.11");
         assert!(welcome["vigem"].is_boolean());
 
         // ping -> pong

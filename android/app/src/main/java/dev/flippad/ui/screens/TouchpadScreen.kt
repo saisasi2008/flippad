@@ -132,6 +132,8 @@ fun TouchpadSurface(
     val density = LocalDensity.current
     val threeFingerThresholdPx = remember(density) { with(density) { 56.dp.toPx() } }
     val matrixPitchPx = remember(density) { with(density) { 14.dp.toPx() } }
+    val doubleTapRadiusPx = remember(density) { with(density) { 24.dp.toPx() } }
+    val tapSlopPx = remember(density) { with(density) { 10.dp.toPx() } }
 
     fun packCellKey(gx: Int, gy: Int): Long =
         (gx.toLong() shl 32) or (gy.toLong() and 0xFFFFFFFFL)
@@ -202,6 +204,14 @@ fun TouchpadSurface(
 
     val hasActiveTouchAnim = !reducedMotion &&
         (touchPoints.isNotEmpty() || matrixHasCells || tapPulses.isNotEmpty())
+    LaunchedEffect(reducedMotion) {
+        if (reducedMotion) {
+            matrixCells.clear()
+            matrixHasCells = false
+            tapPulses.clear()
+            matrixFrameTick += 1
+        }
+    }
     LaunchedEffect(hasActiveTouchAnim) {
         if (!hasActiveTouchAnim) return@LaunchedEffect
         var lastNs = 0L
@@ -294,7 +304,7 @@ fun TouchpadSurface(
                             pinchAcc.reset()
 
                             if (gestureStartTime - lastSingleTapUpTime < 260L &&
-                                hypot(startPos.x - lastSingleTapPos.x, startPos.y - lastSingleTapPos.y) < 42f
+                                hypot(startPos.x - lastSingleTapPos.x, startPos.y - lastSingleTapPos.y) < doubleTapRadiusPx
                             ) {
                                 isDoubleTapDrag = true
                                 dragHoldActive = true
@@ -307,6 +317,7 @@ fun TouchpadSurface(
 
                             touchPoints.clear()
                             touchPoints.add(firstDown.position)
+                            var lastActivePt: Offset? = firstDown.position
                             matrixLastPos.clear()
                             matrixLastPos[firstDown.id.value] = firstDown.position
                             if (reducedMotion) matrixCells.clear()
@@ -333,6 +344,9 @@ fun TouchpadSurface(
                                             stampMatrixSegment(matrixLastPos[change.id.value], change.position)
                                         }
                                         matrixLastPos[change.id.value] = change.position
+                                    }
+                                    if (pressed.isNotEmpty()) {
+                                        lastActivePt = pressed[0].position
                                     }
                                     matrixLastPos.keys.retainAll(liveIds)
                                     if (reducedMotion) matrixFrameTick += 1
@@ -467,15 +481,17 @@ fun TouchpadSurface(
                                     pressed.forEach { it.consume() }
                                 }
                             } finally {
-                                if (!reducedMotion && touchPoints.isNotEmpty()) {
+                                val liftPt = lastActivePt
+                                if (!reducedMotion && liftPt != null) {
                                     val liftNow = System.nanoTime()
-                                    val lastPt = touchPoints.first()
-                                    stampMatrixAt(lastPt, radiusCells = 3, maxDist = 3.4f)
+                                    stampMatrixAt(liftPt, radiusCells = 3, maxDist = 3.4f)
                                     if (tapPulses.size >= 4) tapPulses.removeAt(0)
-                                    tapPulses.add(Triple(lastPt, liftNow, isDoubleTapDrag))
+                                    tapPulses.add(Triple(liftPt, liftNow, isDoubleTapDrag))
+                                    matrixFrameTick += 1
                                 } else if (reducedMotion) {
                                     matrixCells.clear()
                                     matrixHasCells = false
+                                    tapPulses.clear()
                                     matrixFrameTick += 1
                                 }
                                 matrixLastPos.clear()
@@ -494,7 +510,7 @@ fun TouchpadSurface(
                                 gestureLabel = "DRAG END"
                             } else if (!gestureCompleted) {
                                 gestureLabel = idleStatusLabel()
-                            } else if (duration < 240L && totalTravel < 20f && !threeFingerFired) {
+                            } else if (duration < 240L && totalTravel < tapSlopPx && !threeFingerFired) {
                                 when (maxFingerCount) {
                                     1 -> {
                                         view.flippadTick(latestHaptics)

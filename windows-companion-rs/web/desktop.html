@@ -4,11 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#CACCC7" />
-  <link rel="manifest" href="/desktop-manifest.json?v=1.0.10" />
-  <link rel="icon" href="/favicon.ico?v=1.0.10" sizes="any" />
-  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.10" />
-  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.10" />
-  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.10" />
+  <link rel="manifest" href="/desktop-manifest.json?v=1.0.11" />
+  <link rel="icon" href="/favicon.ico?v=1.0.11" sizes="any" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.11" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.11" />
+  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.11" />
   <title>FlipPad Companion</title>
   <style>
     @font-face {
@@ -1872,8 +1872,8 @@
                   <div class="setting-desc">Default protocol when sharing the Web Controller QR code.</div>
                 </div>
                 <div class="qr-proto-toggle" id="qrProtoToggle" role="group" aria-label="Browser URL protocol">
-                  <button type="button" class="qr-tab active" id="qrTlsHttpsBtn" data-tls="1">HTTPS</button>
-                  <button type="button" class="qr-tab" id="qrTlsHttpBtn" data-tls="0">HTTP</button>
+                  <button type="button" class="qr-tab active" id="qrTlsHttpsBtn" data-tls="1" aria-pressed="true">HTTPS</button>
+                  <button type="button" class="qr-tab" id="qrTlsHttpBtn" data-tls="0" aria-pressed="false">HTTP</button>
                 </div>
               </div>
               <div class="setting-desc">HTTPS enables Gyro Air-Mouse, Tilt Steering, Clipboard, and Wake Lock on phones. Install the CA cert once for a trusted padlock.</div>
@@ -1909,7 +1909,7 @@
                 <span class="title-dot" id="updateTitleDot" aria-hidden="true"></span>
                 Updates
               </span>
-              <span class="badge-chip" id="updateStatusBadge">v1.0.10</span>
+              <span class="badge-chip" id="updateStatusBadge">v1.0.11</span>
             </div>
 
             <div class="update-body">
@@ -1958,7 +1958,7 @@
     </div>
 
     <div class="chassis-badge-left">anodized studio instrument</div>
-    <div class="chassis-badge-row" id="chassisBadge">flippad [v1.0.10]</div>
+    <div class="chassis-badge-row" id="chassisBadge">flippad [v1.0.11]</div>
   </div>
 
   <!-- Update Popup Modal -->
@@ -2263,10 +2263,10 @@
         }
 
         elNode.addEventListener('pointerdown', (e) => {
+          try { elNode.setPointerCapture?.(e.pointerId); } catch {}
           dragging = true;
           startY = e.clientY;
           startIdx = idx;
-          elNode.setPointerCapture?.(e.pointerId);
         });
         elNode.addEventListener('pointermove', (e) => {
           if (!dragging) return;
@@ -2282,6 +2282,7 @@
           }
         });
         elNode.addEventListener('pointercancel', () => { dragging = false; });
+        elNode.addEventListener('lostpointercapture', () => { dragging = false; });
         elNode.addEventListener('wheel', (e) => {
           e.preventDefault();
           const dir = e.deltaY < 0 ? 1 : -1;
@@ -2480,7 +2481,9 @@
         qrTlsHttpsBtn.disabled = !httpsEnabled;
         qrTlsHttpsBtn.title = httpsEnabled ? 'Use HTTPS (recommended for Gyro & Wake Lock)' : 'HTTPS is not running on this PC';
         qrTlsHttpsBtn.classList.toggle('active', useTls);
+        qrTlsHttpsBtn.setAttribute('aria-pressed', useTls ? 'true' : 'false');
         qrTlsHttpBtn.classList.toggle('active', !useTls);
+        qrTlsHttpBtn.setAttribute('aria-pressed', !useTls ? 'true' : 'false');
         if (settingsTlsBadge) {
           settingsTlsBadge.textContent = useTls ? 'HTTPS' : 'HTTP';
           settingsTlsBadge.className = useTls ? 'badge-chip secure' : 'badge-chip warn';
@@ -2781,9 +2784,15 @@
         const clients = typeof info.activeClients === 'number' && info.activeClients > 1
           ? ` • ${info.activeClients} active`
           : '';
-        const usbTag = typeof info.usbAdbDevices === 'number' && info.usbAdbDevices > 0
-          ? ` • usb ${info.usbAdbDevices}`
-          : '';
+        const aoaCount = typeof info.usbAoaDevices === 'number' ? info.usbAoaDevices : 0;
+        const adbCount = typeof info.usbAdbDevices === 'number' ? info.usbAdbDevices : 0;
+        const usbTag = aoaCount > 0 && adbCount > 0
+          ? ` • usb aoa ${aoaCount} / adb ${adbCount}`
+          : aoaCount > 0
+            ? ` • usb aoa ${aoaCount}`
+            : adbCount > 0
+              ? ` • usb ${adbCount}`
+              : '';
 
         if (info.lastClient && isActive) {
           pill.className = 'pill active';
@@ -2798,7 +2807,7 @@
           statusText.textContent = 'READY';
           clientMeta.textContent = usbTag
             ? `usb bridged${usbTag}`
-            : 'waiting for phone on wi-fi';
+            : 'waiting for phone (wi-fi or usb)';
         }
       }
 
@@ -2841,7 +2850,7 @@
 
       function refreshUpdateMetaLabel() {
         if (!lastUpdateStatus || !updateMeta) return;
-        const curVer = formatVersionLabel(lastUpdateStatus.currentVersion || (lastInfo && lastInfo.version) || '1.0.10');
+        const curVer = formatVersionLabel(lastUpdateStatus.currentVersion || (lastInfo && lastInfo.version) || '1.0.11');
         const rel = formatRelativeTime(lastUpdateStatus.checkedAt);
         const parts = [];
         if (curVer && lastUpdateStatus.state !== 'idle') parts.push(curVer);
@@ -3026,7 +3035,7 @@
         const state = typeof status.state === 'string' ? status.state : 'idle';
         lastUpdateState = state;
         const mode = normalizeUpdateMode(status.mode);
-        const curVer = formatVersionLabel(status.currentVersion || (lastInfo && lastInfo.version) || '1.0.10');
+        const curVer = formatVersionLabel(status.currentVersion || (lastInfo && lastInfo.version) || '1.0.11');
         const latestVer = formatVersionLabel(status.latestVersion);
         const busy = isUpdateBusy(state);
         const cancelled = status.cancelled === true;
@@ -3048,7 +3057,7 @@
         }
 
         if (updateTitleDot) updateTitleDot.classList.toggle('danger', state === 'error');
-        let badgeText = curVer || 'v1.0.10';
+        let badgeText = curVer || 'v1.0.11';
         let badgeClass = 'badge-chip';
         if (state === 'checking') badgeText = 'Checking…';
         else if (state === 'up_to_date') { badgeText = 'Up to date'; badgeClass = 'badge-chip secure'; }
@@ -3175,6 +3184,8 @@
         updateModeButtons.forEach((btn) => { btn.disabled = true; });
         try {
           const data = await postJson('/api/update/config', { mode });
+          refreshSeq += 1;
+          refreshInFlight = false;
           clearActionError();
           applyUpdateStatus(data);
         } catch {
@@ -3194,6 +3205,8 @@
         updateInstallBtn.disabled = true;
         try {
           const data = await postJson(url, {});
+          refreshSeq += 1;
+          refreshInFlight = false;
           clearActionError();
           applyUpdateStatus(data);
         } catch {
@@ -3215,6 +3228,8 @@
         try {
           const data = await postJson('/api/update/open', {});
           if (data && typeof data === 'object' && typeof data.state === 'string') {
+            refreshSeq += 1;
+            refreshInFlight = false;
             applyUpdateStatus(data);
             scheduleNextPoll();
           }
@@ -3227,6 +3242,8 @@
         if (lastUpdateStatus) applyUpdateStatus(lastUpdateStatus);
         try {
           const data = await postJson('/api/update/cancel', {});
+          refreshSeq += 1;
+          refreshInFlight = false;
           clearActionError();
           hideUpdateModal();
           if (data && typeof data === 'object' && typeof data.state === 'string') {
@@ -3272,7 +3289,7 @@
           const pend = await pendRes.json();
           const devs = await devRes.json();
           if (seq !== refreshSeq) return;
-          const version = info.version || '1.0.10';
+          const version = info.version || '1.0.11';
           const port = info.port || 37284;
           lastInfo = info;
           if (updateData) {
@@ -3484,8 +3501,28 @@
         }
       }
 
-      // Keyboard ergonomics: Escape handles update modal -> settings view -> error notice -> top pending request
+      function getUpdateModalFocusable() {
+        if (!updateModal) return [];
+        return Array.from(updateModal.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+          .filter((node) => node.offsetParent !== null);
+      }
+
+      // Keyboard ergonomics: Tab trap in update modal; Escape handles update modal -> settings view -> error notice -> top pending request
       document.addEventListener('keydown', async (e) => {
+        if (activeUpdateModalVariant !== null && e.key === 'Tab') {
+          const focusables = getUpdateModalFocusable();
+          if (focusables.length === 0) return;
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey && (document.activeElement === first || !updateModal.contains(document.activeElement))) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && (document.activeElement === last || !updateModal.contains(document.activeElement))) {
+            e.preventDefault();
+            first.focus();
+          }
+          return;
+        }
         if (e.key !== 'Escape') return;
         const tag = document.activeElement ? document.activeElement.tagName : '';
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;

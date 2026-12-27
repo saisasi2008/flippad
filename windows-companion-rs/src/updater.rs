@@ -28,6 +28,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use p256::PublicKey;
+use p256::ecdsa::signature::Verifier as _;
+use p256::ecdsa::{DerSignature, VerifyingKey};
+use p256::pkcs8::DecodePublicKey as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -45,10 +51,17 @@ pub const LATEST_RELEASE_API_URL: &str =
 pub const REPO_URL_PREFIX: &str = "https://github.com/saisasi2008/flippad/";
 pub const INSTALLER_ASSET_NAME: &str = "FlipPad-Rust-Setup-x64.exe";
 pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+pub const CHECKSUMS_SIG_ASSET_NAME: &str = "SHA256SUMS.txt.sig";
 pub const UPDATER_CONFIG_FILE: &str = "updater.json";
+
+/// Pinned ECDSA P-256 (SPKI DER, base64) public key verifying `SHA256SUMS.txt.sig`.
+/// Fingerprint: `E7:9C:5D:E7:D3:DF:0C:0B`. Private key lives strictly in GitHub Secrets
+/// (`FLIPPAD_RELEASE_SIGNING_KEY_PEM`) and local offline backup — never in the repository.
+pub const RELEASE_SIGNING_PUBKEY_SPKI_B64: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEBAGGjGI04VrXnaAR8xz7MwPqJ7v6MkEzMsF16sQXlz2C4TU1lhpF/njMn2R8ePq8KjghWYfgnun5CXginPrVmA==";
 
 pub const MAX_API_BYTES: usize = 512 * 1024;
 pub const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
+pub const MAX_CHECKSUMS_SIG_BYTES: usize = 4 * 1024;
 pub const MAX_INSTALLER_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_REDIRECTS: usize = 5;
 pub const MAX_RELEASE_NOTES_CHARS: usize = 1200;
@@ -263,6 +276,7 @@ struct PendingRelease {
     installer_url: ValidatedUrl,
     installer_size: Option<u64>,
     checksums_url: ValidatedUrl,
+    checksums_sig_url: ValidatedUrl,
 }
 
 #[derive(Debug, Clone)]
@@ -288,6 +302,7 @@ struct UpdaterInner {
     pending_release: Option<PendingRelease>,
     staged_installer: Option<StagedInstaller>,
     install_when_ready: bool,
+    force_immediate_install: bool,
     notified_version: Option<String>,
     active_cancel: Option<CancelToken>,
     worker_handle: Option<JoinHandle<()>>,
@@ -306,6 +321,7 @@ pub struct UpdateManager {
     closed: AtomicBool,
     close_notify: Notify,
     config_notify: Notify,
+    config_write_lock: Mutex<()>,
     state: Mutex<UpdaterInner>,
 }
 
@@ -334,6 +350,7 @@ impl UpdateManager {
             closed: AtomicBool::new(false),
             close_notify: Notify::new(),
             config_notify: Notify::new(),
+            config_write_lock: Mutex::new(()),
             state: Mutex::new(UpdaterInner {
                 mode: loaded.mode,
                 state: UpdateState::Idle,
@@ -349,6 +366,7 @@ impl UpdateManager {
                 pending_release: None,
                 staged_installer: None,
                 install_when_ready: false,
+                force_immediate_install: false,
                 notified_version: None,
                 active_cancel: None,
                 worker_handle: None,
@@ -372,17 +390,21 @@ impl UpdateManager {
 
     /// Persists a new update mode (`auto` | `notify` | `manual`) atomically.
     pub fn set_mode(&self, mode: UpdateMode) -> Result<UpdateStatus, String> {
-        let (last_checked_at, status) = {
+        let status = {
             let mut inner = lock_unpoisoned(&self.state);
             inner.mode = mode;
             if mode != UpdateMode::Auto {
                 inner.auto_blocked_reason = None;
+                if !inner.force_immediate_install {
+                    inner.install_when_ready = false;
+                }
                 if inner.countdown_sec.is_some() {
                     if let Some(tok) = inner.active_cancel.take() {
                         tok.cancel();
                     }
                     inner.countdown_sec = None;
                     inner.install_when_ready = false;
+                    inner.force_immediate_install = false;
                     if inner.staged_installer.is_some() {
                         inner.state = UpdateState::Ready;
                     } else if inner.pending_release.is_some() {
@@ -392,17 +414,9 @@ impl UpdateManager {
                     }
                 }
             }
-            (inner.checked_at.clone(), self.build_status_locked(&inner))
+            self.build_status_locked(&inner)
         };
-        if let Some(ref path) = self.config_path {
-            save_updater_config(
-                path,
-                &UpdaterConfigFile {
-                    mode,
-                    last_checked_at,
-                },
-            )?;
-        }
+        self.persist_config_snapshot()?;
         self.config_notify.notify_waiters();
         Ok(status)
     }
@@ -451,7 +465,7 @@ impl UpdateManager {
             };
         }
 
-        let (mode, state, checked_at, pending_rel, staged_opt) = {
+        let (mode, state, checked_at, pending_rel, staged_opt, countdown_active) = {
             let inner = lock_unpoisoned(&self.state);
             (
                 inner.mode,
@@ -459,6 +473,7 @@ impl UpdateManager {
                 inner.checked_at.clone(),
                 inner.pending_release.clone(),
                 inner.staged_installer.clone(),
+                inner.countdown_sec.is_some(),
             )
         };
 
@@ -469,7 +484,7 @@ impl UpdateManager {
             };
         }
 
-        if state.is_busy() {
+        if state.is_busy() || countdown_active {
             return CheckTriggerResult {
                 started: false,
                 status: self.status_snapshot(),
@@ -514,6 +529,15 @@ impl UpdateManager {
                     let token = CancelToken::new();
                     let status = {
                         let mut inner = lock_unpoisoned(&self.state);
+                        if inner.countdown_sec.is_some() || inner.state.is_busy() {
+                            return CheckTriggerResult {
+                                started: false,
+                                status: self.build_status_locked(&inner),
+                            };
+                        }
+                        if let Some(prev) = inner.active_cancel.take() {
+                            prev.cancel();
+                        }
                         inner.active_cancel = Some(token.clone());
                         inner.error = None;
                         inner.auto_blocked_reason = None;
@@ -534,12 +558,22 @@ impl UpdateManager {
                     let token = CancelToken::new();
                     let status = {
                         let mut inner = lock_unpoisoned(&self.state);
+                        if inner.state.is_busy() || inner.countdown_sec.is_some() {
+                            return CheckTriggerResult {
+                                started: false,
+                                status: self.build_status_locked(&inner),
+                            };
+                        }
+                        if let Some(prev) = inner.active_cancel.take() {
+                            prev.cancel();
+                        }
                         inner.state = UpdateState::Downloading;
                         inner.error = None;
                         inner.auto_blocked_reason = None;
                         inner.countdown_sec = None;
                         inner.total_bytes = rel.installer_size;
                         inner.install_when_ready = true;
+                        inner.force_immediate_install = false;
                         inner.active_cancel = Some(token.clone());
                         self.download_bytes.store(0, Ordering::Release);
                         self.build_status_locked(&inner)
@@ -584,6 +618,7 @@ impl UpdateManager {
             inner.cancelled = true;
             inner.countdown_sec = None;
             inner.install_when_ready = false;
+            inner.force_immediate_install = false;
             inner.auto_blocked_reason = None;
             inner.error = None;
             self.download_bytes.store(0, Ordering::Release);
@@ -630,6 +665,7 @@ impl UpdateManager {
                 }
                 UpdateState::Downloading | UpdateState::Verifying => {
                     inner.install_when_ready = true;
+                    inner.force_immediate_install = true;
                     inner.auto_blocked_reason = None;
                     return InstallTriggerResult {
                         http_status: 202,
@@ -804,21 +840,27 @@ impl UpdateManager {
         }
     }
 
-    fn persist_checked_at(&self, checked_at: String) {
-        let mode = {
-            let mut inner = lock_unpoisoned(&self.state);
-            inner.checked_at = Some(checked_at.clone());
-            inner.mode
+    fn persist_config_snapshot(&self) -> Result<(), String> {
+        let Some(ref path) = self.config_path else {
+            return Ok(());
         };
-        if let Some(ref path) = self.config_path {
-            let _ = save_updater_config(
-                path,
-                &UpdaterConfigFile {
-                    mode,
-                    last_checked_at: Some(checked_at),
-                },
-            );
+        let _write_guard = lock_unpoisoned(&self.config_write_lock);
+        let cfg = {
+            let inner = lock_unpoisoned(&self.state);
+            UpdaterConfigFile {
+                mode: inner.mode,
+                last_checked_at: inner.checked_at.clone(),
+            }
+        };
+        save_updater_config(path, &cfg)
+    }
+
+    fn persist_checked_at(&self, checked_at: String) {
+        {
+            let mut inner = lock_unpoisoned(&self.state);
+            inner.checked_at = Some(checked_at);
         }
+        let _ = self.persist_config_snapshot();
     }
 
     fn fire_notify(&self, title: String, body: String) {
@@ -1066,6 +1108,7 @@ async fn run_download_task(
             inner.state = UpdateState::Error;
             inner.error = Some(err);
             inner.install_when_ready = false;
+            inner.force_immediate_install = false;
             inner.active_cancel = None;
             return;
         }
@@ -1077,12 +1120,13 @@ async fn run_download_task(
             inner.state = UpdateState::Error;
             inner.error = Some(String::from("Update download task failed unexpectedly."));
             inner.install_when_ready = false;
+            inner.force_immediate_install = false;
             inner.active_cancel = None;
             return;
         }
     };
 
-    let (install_now, auto_mode) = {
+    let (install_now, force_immediate, auto_mode) = {
         let mut inner = lock_unpoisoned(&mgr.state);
         if token.is_cancelled() {
             let _ = fs::remove_dir_all(&staged.dir);
@@ -1094,16 +1138,18 @@ async fn run_download_task(
             let _ = fs::remove_dir_all(&old_staged.dir);
         }
         let install_now = inner.install_when_ready;
+        let force_immediate = inner.force_immediate_install;
         inner.install_when_ready = false;
+        inner.force_immediate_install = false;
         let auto_mode = inner.mode == UpdateMode::Auto;
         inner.state = UpdateState::Ready;
         inner.error = None;
-        (install_now, auto_mode)
+        (install_now, force_immediate, auto_mode)
     };
 
-    if is_auto && auto_mode {
+    if is_auto && auto_mode && !force_immediate {
         run_countdown_and_launch(mgr, staged, token, true).await;
-    } else if install_now {
+    } else if install_now || force_immediate {
         {
             let mut inner = lock_unpoisoned(&mgr.state);
             if token.is_cancelled() {
@@ -1272,7 +1318,7 @@ fn download_and_verify_release(
 ) -> Result<StagedInstaller, String> {
     let cancel = || mgr.closed.load(Ordering::Acquire) || token.is_cancelled();
 
-    // Fetch SHA256SUMS.txt first (fail closed before downloading installer).
+    // Fetch SHA256SUMS.txt and its detached ECDSA P-256 signature (fail closed before downloading installer).
     let sums_bytes = https_get_bytes(
         &rel.checksums_url,
         current_version,
@@ -1284,6 +1330,18 @@ fn download_and_verify_release(
     if cancel() {
         return Err(String::from("Update cancelled."));
     }
+    let sig_bytes = https_get_bytes(
+        &rel.checksums_sig_url,
+        current_version,
+        "application/octet-stream",
+        MAX_CHECKSUMS_SIG_BYTES,
+        METADATA_OVERALL_TIMEOUT,
+        &cancel,
+    )?;
+    if cancel() {
+        return Err(String::from("Update cancelled."));
+    }
+    verify_checksums_signature(&sums_bytes, &sig_bytes, RELEASE_SIGNING_PUBKEY_SPKI_B64)?;
     let sums_text = std::str::from_utf8(&sums_bytes)
         .map_err(|_| String::from("SHA256SUMS.txt is not valid UTF-8."))?;
     let expected_sha256 = parse_sha256sums(sums_text, INSTALLER_ASSET_NAME)?;
@@ -1307,10 +1365,17 @@ fn download_and_verify_release(
         hasher: &mut hasher,
     };
 
+    let mut last_total: Option<u64> = None;
     let mut on_progress = |downloaded: u64, total: Option<u64>| {
+        if cancel() {
+            return;
+        }
         mgr.download_bytes.store(downloaded, Ordering::Release);
-        if total.is_some() {
-            lock_unpoisoned(&mgr.state).total_bytes = total;
+        if total != last_total {
+            last_total = total;
+            if total.is_some() {
+                lock_unpoisoned(&mgr.state).total_bytes = total;
+            }
         }
     };
 
@@ -1771,6 +1836,47 @@ fn resolve_redirect_url(current: &ValidatedUrl, location: &str) -> Result<Valida
     validate_download_url(loc)
 }
 
+/// Verifies a detached ECDSA-SHA256 ASN.1 DER signature over raw `SHA256SUMS.txt` bytes
+/// against a pinned P-256 SPKI public key (base64). Accepts either raw DER signature bytes
+/// (as emitted by `openssl dgst -sha256 -sign`) or base64-encoded DER bytes.
+pub fn verify_checksums_signature(
+    sums_bytes: &[u8],
+    sig_bytes: &[u8],
+    pubkey_spki_b64: &str,
+) -> Result<(), String> {
+    if sums_bytes.is_empty() {
+        return Err(String::from("SHA256SUMS.txt is empty."));
+    }
+    if sig_bytes.is_empty() {
+        return Err(String::from("SHA256SUMS.txt.sig is empty."));
+    }
+    let pub_der = BASE64_STD
+        .decode(pubkey_spki_b64.trim())
+        .map_err(|_| String::from("Invalid pinned release signing public key."))?;
+    let pub_key = PublicKey::from_public_key_der(&pub_der)
+        .map_err(|_| String::from("Invalid pinned P-256 release signing key."))?;
+    let verifier = VerifyingKey::from(&pub_key);
+
+    let der_owned;
+    let der_slice = if sig_bytes.first() == Some(&0x30) {
+        sig_bytes
+    } else if let Ok(text) = std::str::from_utf8(sig_bytes) {
+        let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        der_owned = BASE64_STD
+            .decode(compact)
+            .map_err(|_| String::from("Release checksum signature is not valid DER or base64."))?;
+        &der_owned
+    } else {
+        return Err(String::from("Release checksum signature is malformed."));
+    };
+
+    let sig = DerSignature::from_bytes(der_slice)
+        .map_err(|_| String::from("Release checksum signature is not valid ASN.1 DER."))?;
+    verifier.verify(sums_bytes, &sig).map_err(|_| {
+        String::from("Release checksum signature verification failed (tampered or untrusted key).")
+    })
+}
+
 /// Parses a GNU `SHA256SUMS.txt` file and returns the exact 32-byte digest for `target_filename`.
 pub fn parse_sha256sums(contents: &str, target_filename: &str) -> Result<[u8; 32], String> {
     let mut found: Option<[u8; 32]> = None;
@@ -1829,6 +1935,8 @@ fn sanitize_release_url(raw: Option<&str>) -> Option<String> {
     let url = raw?.trim();
     if url.starts_with(REPO_URL_PREFIX)
         && !url.contains('@')
+        && !url.contains("..")
+        && !url.contains('\\')
         && !url.bytes().any(|b| b <= 0x20 || b == 0x7F)
     {
         Some(url.to_string())
@@ -1864,6 +1972,7 @@ fn parse_release_json(raw: &[u8], current_version: &str) -> Result<Option<Pendin
     let mut installer_url: Option<ValidatedUrl> = None;
     let mut installer_size: Option<u64> = None;
     let mut checksums_url: Option<ValidatedUrl> = None;
+    let mut checksums_sig_url: Option<ValidatedUrl> = None;
 
     for asset in assets {
         let Some(name) = asset.get("name").and_then(Value::as_str) else {
@@ -1893,6 +2002,19 @@ fn parse_release_json(raw: &[u8], current_version: &str) -> Result<Option<Pendin
                 return Err(String::from("Checksums asset size exceeds limit."));
             }
             checksums_url = Some(validate_download_url(dl_url)?);
+        } else if name == CHECKSUMS_SIG_ASSET_NAME {
+            let dl_url = asset
+                .get("browser_download_url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| String::from("Checksums signature asset missing download URL."))?;
+            if let Some(sz) = asset.get("size").and_then(Value::as_u64)
+                && (sz == 0 || sz > MAX_CHECKSUMS_SIG_BYTES as u64)
+            {
+                return Err(String::from(
+                    "Checksums signature asset size exceeds limit.",
+                ));
+            }
+            checksums_sig_url = Some(validate_download_url(dl_url)?);
         }
     }
 
@@ -1900,6 +2022,8 @@ fn parse_release_json(raw: &[u8], current_version: &str) -> Result<Option<Pendin
         .ok_or_else(|| format!("Release v{remote_str} is missing {INSTALLER_ASSET_NAME}."))?;
     let checksums_url = checksums_url
         .ok_or_else(|| format!("Release v{remote_str} is missing {CHECKSUMS_ASSET_NAME}."))?;
+    let checksums_sig_url = checksums_sig_url
+        .ok_or_else(|| format!("Release v{remote_str} is missing {CHECKSUMS_SIG_ASSET_NAME}."))?;
 
     Ok(Some(PendingRelease {
         version: remote_str,
@@ -1908,6 +2032,7 @@ fn parse_release_json(raw: &[u8], current_version: &str) -> Result<Option<Pendin
         installer_url,
         installer_size,
         checksums_url,
+        checksums_sig_url,
     }))
 }
 
@@ -2356,6 +2481,9 @@ fn https_get_with_redirects<W: io::Write>(
         }
 
         if let Some(cl_raw) = has_cl {
+            if cl_raw.is_empty() || !cl_raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(String::from("Invalid Content-Length header."));
+            }
             let content_len = cl_raw
                 .parse::<usize>()
                 .map_err(|_| String::from("Invalid Content-Length header."))?;
@@ -2429,6 +2557,13 @@ mod tests {
                 port: 443,
                 target: format!(
                     "/saisasi2008/flippad/releases/download/v{version}/{CHECKSUMS_ASSET_NAME}"
+                ),
+            },
+            checksums_sig_url: ValidatedUrl {
+                host: String::from("github.com"),
+                port: 443,
+                target: format!(
+                    "/saisasi2008/flippad/releases/download/v{version}/{CHECKSUMS_SIG_ASSET_NAME}"
                 ),
             },
         }
@@ -2639,6 +2774,11 @@ mod tests {
                         "name": CHECKSUMS_ASSET_NAME,
                         "size": 128,
                         "browser_download_url": "https://github.com/saisasi2008/flippad/releases/download/v1.0.4/SHA256SUMS.txt"
+                    },
+                    {
+                        "name": CHECKSUMS_SIG_ASSET_NAME,
+                        "size": 72,
+                        "browser_download_url": "https://github.com/saisasi2008/flippad/releases/download/v1.0.4/SHA256SUMS.txt.sig"
                     }
                 ]
             }))
@@ -2674,6 +2814,53 @@ mod tests {
         let truncated = sanitize_release_notes(Some(&long_notes)).unwrap_or_default();
         assert_eq!(truncated.chars().count(), MAX_RELEASE_NOTES_CHARS);
         assert!(truncated.ends_with('…'));
+
+        // Missing SHA256SUMS.txt.sig must fail closed.
+        let missing_sig = serde_json::to_vec(&serde_json::json!({
+            "tag_name": "v1.0.4",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                { "name": INSTALLER_ASSET_NAME, "size": 1024, "browser_download_url": ok_url },
+                { "name": CHECKSUMS_ASSET_NAME, "size": 128, "browser_download_url": "https://github.com/saisasi2008/flippad/releases/download/v1.0.4/SHA256SUMS.txt" }
+            ]
+        }))
+        .unwrap_or_default();
+        assert!(parse_release_json(&missing_sig, "1.0.3").is_err());
+    }
+
+    #[test]
+    fn checksums_signature_verifies_der_b64_and_rejects_tamper() {
+        use p256::ecdsa::SigningKey;
+        use p256::ecdsa::signature::Signer as _;
+        use p256::pkcs8::EncodePublicKey as _;
+
+        // Ensure the pinned production public key decodes cleanly as valid P-256 SPKI.
+        let pinned_der = BASE64_STD
+            .decode(RELEASE_SIGNING_PUBKEY_SPKI_B64)
+            .unwrap_or_default();
+        assert!(PublicKey::from_public_key_der(&pinned_der).is_ok());
+
+        let sk = SigningKey::random(&mut rand::rngs::OsRng);
+        let pk_b64 = sk
+            .verifying_key()
+            .to_public_key_der()
+            .map(|d| BASE64_STD.encode(d.as_bytes()))
+            .unwrap_or_default();
+        let sums = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  FlipPad-Rust-Setup-x64.exe\n";
+        let sig: DerSignature = sk.sign(sums);
+
+        assert!(verify_checksums_signature(sums, sig.as_bytes(), &pk_b64).is_ok());
+        let sig_b64 = format!("{}\n", BASE64_STD.encode(sig.as_bytes()));
+        assert!(verify_checksums_signature(sums, sig_b64.as_bytes(), &pk_b64).is_ok());
+
+        let tampered = b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  FlipPad-Rust-Setup-x64.exe\n";
+        assert!(verify_checksums_signature(tampered, sig.as_bytes(), &pk_b64).is_err());
+        assert!(
+            verify_checksums_signature(sums, sig.as_bytes(), RELEASE_SIGNING_PUBKEY_SPKI_B64)
+                .is_err()
+        );
+        assert!(verify_checksums_signature(sums, b"", &pk_b64).is_err());
     }
 
     #[test]
@@ -2788,6 +2975,110 @@ mod tests {
         mgr.shutdown().await;
         assert!(!shutdown_called.load(Ordering::Acquire));
         let _ = fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn double_trigger_open_in_auto_ready_does_not_bypass_cancel() {
+        let cfg_dir = std::env::temp_dir().join(format!("flippad-upd-double-{}", Uuid::new_v4()));
+        let _ = fs::create_dir_all(&cfg_dir);
+        let Ok(guard) = TempDirGuard::create_unique(&std::env::temp_dir()) else {
+            return;
+        };
+        let staged_dir = guard.defuse();
+        let staged_file = staged_dir.join(INSTALLER_ASSET_NAME);
+        assert!(fs::write(&staged_file, b"fake-installer").is_ok());
+
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let shutdown_ref = Arc::clone(&shutdown_called);
+        let mgr = Arc::new(UpdateManager::new(
+            "1.0.3",
+            Some(cfg_dir.clone()),
+            false,
+            Arc::new(|| 0),
+            Arc::new(move || shutdown_ref.store(true, Ordering::Release)),
+        ));
+        assert!(mgr.set_mode(UpdateMode::Auto).is_ok());
+        {
+            let mut inner = lock_unpoisoned(&mgr.state);
+            inner.state = UpdateState::Ready;
+            inner.latest_version = Some(String::from("1.0.4"));
+            inner.pending_release = Some(sample_pending_release("1.0.4"));
+            inner.staged_installer = Some(StagedInstaller {
+                dir: staged_dir.clone(),
+                path: staged_file,
+                version: String::from("1.0.4"),
+                sha256: [0u8; 32],
+            });
+        }
+
+        let r1 = mgr.trigger_open();
+        assert!(r1.started);
+        let r2 = mgr.trigger_open();
+        assert!(
+            !r2.started,
+            "second trigger_open during countdown must no-op"
+        );
+        let _ = mgr.trigger_cancel();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!shutdown_called.load(Ordering::Acquire));
+        assert!(!staged_dir.exists());
+
+        mgr.shutdown().await;
+        let _ = fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[tokio::test]
+    async fn trigger_install_mid_download_sets_force_immediate_install() {
+        let cfg_dir = std::env::temp_dir().join(format!("flippad-upd-force-{}", Uuid::new_v4()));
+        let _ = fs::create_dir_all(&cfg_dir);
+        let mgr = Arc::new(UpdateManager::new(
+            "1.0.3",
+            Some(cfg_dir.clone()),
+            false,
+            Arc::new(|| 1),
+            Arc::new(|| {}),
+        ));
+        assert!(mgr.set_mode(UpdateMode::Auto).is_ok());
+        {
+            let mut inner = lock_unpoisoned(&mgr.state);
+            inner.state = UpdateState::Downloading;
+            inner.pending_release = Some(sample_pending_release("1.0.4"));
+        }
+        let res = mgr.trigger_install();
+        assert_eq!(res.http_status, 202);
+        assert!(lock_unpoisoned(&mgr.state).force_immediate_install);
+        mgr.shutdown().await;
+        let _ = fs::remove_dir_all(&cfg_dir);
+    }
+
+    #[test]
+    fn concurrent_config_writes_preserve_latest_mode() {
+        let dir = std::env::temp_dir().join(format!("flippad-upd-race-{}", Uuid::new_v4()));
+        let _ = fs::create_dir_all(&dir);
+        let mgr = Arc::new(UpdateManager::new(
+            "1.0.3",
+            Some(dir.clone()),
+            false,
+            Arc::new(|| 0),
+            Arc::new(|| {}),
+        ));
+        let mut threads = Vec::new();
+        for i in 0..8 {
+            let m = Arc::clone(&mgr);
+            threads.push(std::thread::spawn(move || {
+                for j in 0..10 {
+                    m.persist_checked_at(format!("2026-12-27T00:{i:02}:{j:02}.000Z"));
+                }
+            }));
+        }
+        assert!(mgr.set_mode(UpdateMode::Manual).is_ok());
+        for t in threads {
+            let _ = t.join();
+        }
+        let loaded = load_updater_config(&dir.join(UPDATER_CONFIG_FILE));
+        assert_eq!(loaded.mode, UpdateMode::Manual);
+        assert!(loaded.last_checked_at.is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

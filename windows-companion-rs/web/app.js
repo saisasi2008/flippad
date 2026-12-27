@@ -1042,6 +1042,11 @@
 
   const $ = (id) => document.getElementById(id);
 
+  function safeSetPointerCapture(target, pointerId) {
+    if (!target || typeof target.setPointerCapture !== 'function') return;
+    try { target.setPointerCapture(pointerId); } catch {}
+  }
+
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -1258,10 +1263,203 @@
   const activeDpadPointers = new Map();
   const activeRemapKeys = new Map();
 
+  // ===== WebCrypto P-256 ECDH + ECDSA-SHA256 + HKDF-SHA256 + AES-256-GCM (HTTPS/localhost) =====
+  // Matches windows-companion-rs/src/crypto.rs byte-for-byte in Secure Contexts.
+  // On plain HTTP LAN (where browsers omit crypto.subtle), falls back gracefully.
+  const webCryptoAvailable = Boolean(window.crypto && window.crypto.subtle);
+  const WC_HKDF_SALT = new TextEncoder().encode('flippad-v2-salt');
+  const WC_HKDF_INFO = new TextEncoder().encode('flippad-v2-aes256gcm');
+  const WC_TRANSCRIPT_PREFIX = 'flippad-ecdh-v1';
+  let webCryptoSession = null; // { keyPair, clientPubB64, aesKey, established, txSeq, rxHighWater, rxWindowMask, txChain, rxChain }
+  let webCryptoInitPromise = null;
+
+  function wcBytesToB64(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+  function wcB64ToBytes(b64) {
+    const bin = atob(String(b64 || '').trim());
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function wcDerSigToP1363(der) {
+    if (!der || der.length < 8 || der[0] !== 0x30) return null;
+    let pos = 1;
+    let seqLen = der[pos++];
+    if (seqLen & 0x80) {
+      const n = seqLen & 0x7f;
+      if (n !== 1 || pos >= der.length) return null;
+      seqLen = der[pos++];
+    }
+    if (pos + seqLen > der.length || der[pos++] !== 0x02) return null;
+    const rLen = der[pos++];
+    if (pos + rLen > der.length) return null;
+    let r = der.slice(pos, pos + rLen);
+    pos += rLen;
+    if (pos >= der.length || der[pos++] !== 0x02) return null;
+    const sLen = der[pos++];
+    if (pos + sLen > der.length) return null;
+    let s = der.slice(pos, pos + sLen);
+    while (r.length > 32 && r[0] === 0) r = r.slice(1);
+    while (s.length > 32 && s[0] === 0) s = s.slice(1);
+    if (r.length > 32 || s.length > 32) return null;
+    const out = new Uint8Array(64);
+    out.set(r, 32 - r.length);
+    out.set(s, 64 - s.length);
+    return out;
+  }
+  async function wcFormatFingerprint(spkiBytes) {
+    const digest = new Uint8Array(await window.crypto.subtle.digest('SHA-256', spkiBytes));
+    return Array.from(digest.slice(0, 8)).map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join(':');
+  }
+  function wcCheckReplay(sess, seq) {
+    if (!Number.isInteger(seq) || seq <= 0 || seq > 0xffffffff) return false;
+    if (seq <= sess.rxHighWater) {
+      const delta = sess.rxHighWater - seq;
+      if (delta >= 64) return false;
+      if ((sess.rxWindowMask & (1n << BigInt(delta))) !== 0n) return false;
+    }
+    return true;
+  }
+  function wcCommitReplay(sess, seq) {
+    if (seq > sess.rxHighWater) {
+      const shift = seq - sess.rxHighWater;
+      sess.rxWindowMask = shift >= 64 ? 1n : (((sess.rxWindowMask << BigInt(shift)) | 1n) & 0xffffffffffffffffn);
+      sess.rxHighWater = seq;
+    } else {
+      const delta = sess.rxHighWater - seq;
+      sess.rxWindowMask |= (1n << BigInt(delta));
+    }
+  }
+  async function initWebCryptoSession() {
+    if (!webCryptoAvailable) return null;
+    const keyPair = await window.crypto.subtle.generateKey(
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      ['deriveBits'],
+    );
+    const spki = new Uint8Array(await window.crypto.subtle.exportKey('spki', keyPair.publicKey));
+    return {
+      keyPair,
+      clientPubB64: wcBytesToB64(spki),
+      aesKey: null,
+      established: false,
+      txSeq: 0,
+      rxHighWater: 0,
+      rxWindowMask: 0n,
+      txChain: Promise.resolve(),
+      rxChain: Promise.resolve(),
+    };
+  }
+  async function establishWebCryptoSession(sess, welcomeMsg) {
+    if (!sess || !welcomeMsg || !welcomeMsg.pubKey || !welcomeMsg.idPubKey || !welcomeMsg.ecdhSig) return false;
+    const expectedFp = String(welcomeMsg.fp || (activeHostInfo && (activeHostInfo.fp || activeHostInfo.fingerprint)) || '').trim();
+    if (!expectedFp) return false;
+    const idPubBytes = wcB64ToBytes(welcomeMsg.idPubKey);
+    const derivedFp = await wcFormatFingerprint(idPubBytes);
+    if (derivedFp.toUpperCase() !== expectedFp.toUpperCase()) return false;
+    const verifyKey = await window.crypto.subtle.importKey(
+      'spki',
+      idPubBytes,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify'],
+    );
+    const p1363Sig = wcDerSigToP1363(wcB64ToBytes(welcomeMsg.ecdhSig));
+    if (!p1363Sig) return false;
+    const hostId = String(welcomeMsg.hostId || (activeHostInfo && activeHostInfo.hostId) || '');
+    const transcript = `${WC_TRANSCRIPT_PREFIX}|${hostId}|${derivedFp.toUpperCase()}|${sess.clientPubB64}|${String(welcomeMsg.pubKey).trim()}`;
+    const sigOk = await window.crypto.subtle.verify(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      verifyKey,
+      p1363Sig,
+      new TextEncoder().encode(transcript),
+    );
+    if (!sigOk) return false;
+    const serverPubKey = await window.crypto.subtle.importKey(
+      'spki',
+      wcB64ToBytes(welcomeMsg.pubKey),
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      [],
+    );
+    const sharedBits = await window.crypto.subtle.deriveBits(
+      { name: 'ECDH', public: serverPubKey },
+      sess.keyPair.privateKey,
+      256,
+    );
+    const hkdfKey = await window.crypto.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
+    const aesKey = await window.crypto.subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt: WC_HKDF_SALT, info: WC_HKDF_INFO },
+      hkdfKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    );
+    sess.aesKey = aesKey;
+    sess.txSeq = 0;
+    sess.rxHighWater = 0;
+    sess.rxWindowMask = 0n;
+    sess.established = true;
+    return true;
+  }
+  async function wcDecryptEnvelope(sess, env) {
+    if (!sess || !sess.established || !sess.aesKey || env.t !== 'enc') return null;
+    const seq = Number(env.seq);
+    if (!wcCheckReplay(sess, seq)) return null;
+    const iv = wcB64ToBytes(env.iv);
+    const ct = wcB64ToBytes(env.ct);
+    const tag = wcB64ToBytes(env.tag);
+    if (iv.length !== 12 || tag.length !== 16) return null;
+    const combined = new Uint8Array(ct.length + tag.length);
+    combined.set(ct, 0);
+    combined.set(tag, ct.length);
+    const aad = new Uint8Array(4);
+    new DataView(aad.buffer).setUint32(0, seq, false);
+    const plain = await window.crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 },
+      sess.aesKey,
+      combined,
+    );
+    wcCommitReplay(sess, seq);
+    return JSON.parse(new TextDecoder().decode(plain));
+  }
+
   function send(obj) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     try {
-      ws.send(JSON.stringify(obj));
+      const targetWs = ws;
+      const sess = webCryptoSession;
+      if (sess && sess.established && obj && obj.t !== 'hello' && obj.t !== 'enc') {
+        const seq = sess.txSeq + 1;
+        if (seq > 0xffffffff) return false;
+        sess.txSeq = seq;
+        const plainBytes = new TextEncoder().encode(JSON.stringify(obj));
+        sess.txChain = sess.txChain.then(async () => {
+          if (ws !== targetWs || !targetWs || targetWs.readyState !== WebSocket.OPEN || !sess.established) return;
+          const iv = window.crypto.getRandomValues(new Uint8Array(12));
+          const aad = new Uint8Array(4);
+          new DataView(aad.buffer).setUint32(0, seq, false);
+          const outBuf = new Uint8Array(await window.crypto.subtle.encrypt(
+            { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 },
+            sess.aesKey,
+            plainBytes,
+          ));
+          const ct = outBuf.slice(0, outBuf.length - 16);
+          const tag = outBuf.slice(outBuf.length - 16);
+          targetWs.send(JSON.stringify({
+            t: 'enc',
+            seq,
+            iv: wcBytesToB64(iv),
+            ct: wcBytesToB64(ct),
+            tag: wcBytesToB64(tag),
+          }));
+        }).catch(() => {});
+      } else {
+        targetWs.send(JSON.stringify(obj));
+      }
       if (obj.t !== 'ping' && obj.t !== 'telemetry') {
         eventCount += 1;
         const ev = $('infoEvents');
@@ -1470,7 +1668,7 @@
     if (reason === 'revoked') return 'Access was revoked on the PC. Remove the revoked entry in the PC Control Window, then re-pair.';
     if (reason === 'timeout') return 'Pairing request expired. Tap Connect to try again.';
     if (reason === 'replaced') return 'Pairing moved to another tab.';
-    if (reason === 'invalid_ticket') return 'HTTPS pairing link expired. Pair again or use the HTTP page.';
+    if (reason === 'ticket_invalid') return 'HTTPS pairing link expired. Pair again or use the HTTP page.';
     return 'Pairing request was denied on the PC.';
   }
 
@@ -1501,10 +1699,14 @@
       pendingPairTicket = '';
     } else if (tok && !explicitPinSubmit) {
       payload.authToken = tok;
+      payload.rotateToken = true;
       lastHelloSentAuthToken = true;
     } else if (pin) {
       payload.pin = pin;
       lastHelloUsedPin = true;
+    }
+    if (webCryptoSession && webCryptoSession.clientPubB64) {
+      payload.pubKey = webCryptoSession.clientPubB64;
     }
     send(payload);
   }
@@ -1535,14 +1737,23 @@
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const myWs = new WebSocket(`${proto}//${location.host}/ws`);
     ws = myWs;
+    webCryptoSession = null;
+    webCryptoInitPromise = webCryptoAvailable
+      ? initWebCryptoSession().catch((err) => {
+          logDiag('CRYPTO', `WebCrypto init skipped: ${(err && err.message) || err}`);
+          return null;
+        })
+      : Promise.resolve(null);
     lastPongAt = Date.now();
     setStatus('warn', 'WAIT');
     clearPending();
     if ($('pairStatus')) $('pairStatus').textContent = 'Connecting to PC…';
     logDiag('WS', `Connecting ${proto}//${location.host}/ws`);
 
-    myWs.onopen = () => {
+    myWs.onopen = async () => {
       if (ws !== myWs) return;
+      webCryptoSession = await webCryptoInitPromise;
+      if (ws !== myWs || myWs.readyState !== WebSocket.OPEN) return;
       lastPongAt = Date.now();
       clearAlert();
       sendHello(undefined, false);
@@ -1559,48 +1770,78 @@
       }, 2500);
     };
 
-    myWs.onmessage = (ev) => {
-      if (ws !== myWs) return;
-      let msg;
-      try { msg = JSON.parse(ev.data); } catch { return; }
-
+    const handleServerMessage = (msg) => {
+      if (!msg || typeof msg !== 'object') return;
       if (msg.t === 'welcome') {
-        authenticated = Boolean(msg.pinOk);
-        suppressReconnect = false;
-        clearPending();
-        if (msg.pinOk) {
-          reconnectAttempts = 0;
-          clearSavedPin();
-          if (msg.authToken) {
-            saveAuthToken(msg.hostId || (activeHostInfo && activeHostInfo.hostId) || '', msg.authToken);
-            logDiag('PAIR', 'Saved persistent browser pairing token');
-          }
-          clearAlert();
-          setStatus('ok', 'WEB');
-          $('authBanner')?.classList.add('hidden');
-          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.10'})`;
-          if ($('pairStatus')) $('pairStatus').textContent = status;
-          logDiag('WS', status);
-          send({ t: 'telemetry' });
-          acquireWakeLock();
-        } else {
-          if (lastHelloSentAuthToken) {
-            clearAuthToken();
-            logDiag('PAIR', 'Cleared rejected browser pairing token');
-          }
-          if (lastHelloUsedPin) {
+        const finishWelcome = (encrypted) => {
+          if (ws !== myWs) return;
+          authenticated = Boolean(msg.pinOk);
+          suppressReconnect = false;
+          clearPending();
+          if (msg.pinOk) {
+            reconnectAttempts = 0;
             clearSavedPin();
-            if ($('pinInput')) $('pinInput').value = '';
-            if ($('quickPinInput')) $('quickPinInput').value = '';
-            showAlert('Incorrect pairing code. Enter the current 4-digit code shown on your PC.');
+            if (msg.authToken) {
+              saveAuthToken(msg.hostId || (activeHostInfo && activeHostInfo.hostId) || '', msg.authToken);
+              logDiag('PAIR', encrypted ? 'Saved rotated browser token (P-256 E2E)' : 'Saved persistent browser pairing token');
+            }
+            clearAlert();
+            setStatus('ok', encrypted ? 'E2E' : 'WEB');
+            $('authBanner')?.classList.add('hidden');
+            const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.11'})${encrypted ? ' • P-256 E2E' : ''}`;
+            if ($('pairStatus')) $('pairStatus').textContent = status;
+            logDiag('WS', status);
+            send({ t: 'telemetry' });
+            acquireWakeLock();
+          } else {
+            if (lastHelloSentAuthToken) {
+              clearAuthToken();
+              logDiag('PAIR', 'Cleared rejected browser pairing token');
+            }
+            if (lastHelloUsedPin) {
+              clearSavedPin();
+              if ($('pinInput')) $('pinInput').value = '';
+              if ($('quickPinInput')) $('quickPinInput').value = '';
+              showAlert('Incorrect pairing code. Enter the current 4-digit code shown on your PC.');
+            }
+            lastHelloSentAuthToken = false;
+            lastHelloUsedPin = false;
+            setStatus('warn', 'PIN');
+            $('authBanner')?.classList.remove('hidden');
+            if ($('pairStatus')) $('pairStatus').textContent = 'Enter the 4-digit pairing code shown on your PC.';
           }
-          lastHelloSentAuthToken = false;
-          lastHelloUsedPin = false;
-          setStatus('warn', 'PIN');
-          $('authBanner')?.classList.remove('hidden');
-          if ($('pairStatus')) $('pairStatus').textContent = 'Enter the 4-digit pairing code shown on your PC.';
+          refreshInfo();
+        };
+        if (msg.pinOk && webCryptoSession && webCryptoSession.clientPubB64) {
+          if (!msg.pubKey) {
+            logDiag('CRYPTO', 'Host omitted ECDH pubKey — failing closed');
+            suppressReconnect = true;
+            setStatus('err', 'SEC');
+            showAlert('Host did not complete P-256 encryption handshake.');
+            myWs.close();
+            return;
+          }
+          establishWebCryptoSession(webCryptoSession, msg)
+            .then((ok) => {
+              if (!ok) {
+                logDiag('CRYPTO', 'ECDH transcript signature INVALID — closing');
+                suppressReconnect = true;
+                setStatus('err', 'MITM');
+                showAlert('Host ECDH signature verification failed.');
+                myWs.close();
+                return;
+              }
+              finishWelcome(true);
+            })
+            .catch(() => {
+              suppressReconnect = true;
+              setStatus('err', 'SEC');
+              showAlert('WebCrypto ECDH handshake failed.');
+              myWs.close();
+            });
+          return;
         }
-        refreshInfo();
+        finishWelcome(false);
       } else if (msg.t === 'pair_pending') {
         authenticated = false;
         showPending(msg.verifyCode, msg.timeoutSec);
@@ -1662,9 +1903,27 @@
       }
     };
 
+    myWs.onmessage = (ev) => {
+      if (ws !== myWs) return;
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg && msg.t === 'enc' && webCryptoSession && webCryptoSession.established) {
+        const sess = webCryptoSession;
+        sess.rxChain = sess.rxChain.then(async () => {
+          if (ws !== myWs) return;
+          const inner = await wcDecryptEnvelope(sess, msg);
+          if (inner) handleServerMessage(inner);
+        }).catch(() => {});
+        return;
+      }
+      handleServerMessage(msg);
+    };
+
     myWs.onclose = () => {
       if (ws !== myWs) return;
+      webCryptoSession = null;
       authenticated = false;
+      cancelRunningMacro();
       releaseAllInputs();
       stopGyroAir(true);
       stopTilt(true);
@@ -1696,7 +1955,7 @@
       const info = await res.json();
       activeHostInfo = info;
       if ($('infoHost')) $('infoHost').textContent = info.hostName || '-';
-      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.10'}`;
+      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.11'}`;
       if ($('infoLan')) $('infoLan').textContent = (info.lanIps && info.lanIps.length) ? info.lanIps.join(', ') : '-';
       if ($('infoTs')) $('infoTs').textContent = info.tailscaleIp || 'Not detected';
       if ($('infoGamepad')) $('infoGamepad').textContent = info.vigem ? `ViGEmBus (${info.gamepadMode})` : `Keyboard (${info.gamepadMode})`;
@@ -1943,7 +2202,10 @@
     backspace: 0x2A, bksp: 0x2A, space: 0x2C, spc: 0x2C, del: 0x4C, delete: 0x4C,
     insert: 0x49, ins: 0x49, home: 0x4A, end: 0x4D, pgup: 0x4B, pageup: 0x4B,
     pgdn: 0x4E, pagedown: 0x4E, right: 0x4F, left: 0x50, down: 0x51, up: 0x52,
+    capslock: 0x39, caps: 0x39, scrolllock: 0x47, pause: 0x48, numlock: 0x53, menu: 0x65,
     prtscr: 0x46, printscreen: 0x46, psc: 0x46,
+    kp1: 0x59, kp2: 0x5A, kp3: 0x5B, kp4: 0x5C, kp5: 0x5D,
+    kp6: 0x5E, kp7: 0x5F, kp8: 0x60, kp9: 0x61, kp0: 0x62,
     '-': 0x2D, '=': 0x2E, '+': 0x2E, '[': 0x2F, ']': 0x30, '\\': 0x31, ';': 0x33, "'": 0x34,
     '`': 0x35, ',': 0x36, '.': 0x37, '/': 0x38,
   };
@@ -1952,12 +2214,21 @@
   NAMED_KEYS['0'] = 0x27;
   for (let i = 1; i <= 12; i++) NAMED_KEYS[`f${i}`] = 0x3A + (i - 1);
 
-  const MOD_NAMES = { ctrl: 1, control: 1, lctrl: 1, mod: 1, shift: 2, shf: 2, lshift: 2, alt: 4, lalt: 4, win: 8, super: 8, meta: 8, gui: 8, cmd: 8 };
+  const MOD_NAMES = {
+    ctrl: 1, control: 1, lctrl: 1, mod: 1,
+    shift: 2, shf: 2, lshift: 2,
+    alt: 4, lalt: 4,
+    win: 8, super: 8, meta: 8, gui: 8, cmd: 8,
+    rctrl: 16, rshift: 32, ralt: 64, rwin: 128,
+  };
   const CONSUMER_MAP = {
     MUTE: 226, VOL_MUTE: 226, VOL_DOWN: 234, VOLUME_DOWN: 234, VOLDN: 234,
     VOL_UP: 233, VOLUME_UP: 233, VOLUP: 233, PREV: 182, PREV_TRACK: 182,
     PLAY_PAUSE: 205, PLAYPAUSE: 205, PLAY: 205, NEXT: 181, NEXT_TRACK: 181,
     BRIGHT_DOWN: 112, BRIGHTNESS_DOWN: 112, BRIGHT_UP: 111, BRIGHTNESS_UP: 111,
+    CALC: 0x0192, CALCULATOR: 0x0192,
+    BROWSER_HOME: 0x0223, HOME_BROWSER: 0x0223,
+    SEARCH: 0x0221,
   };
   const MOUSE_ALIAS = { CLICK_LEFT: 1, LCLICK: 1, CLICK_RIGHT: 2, RCLICK: 2, CLICK_MIDDLE: 4, MCLICK: 4, CLICK_BACK: 8, CLICK_FWD: 16 };
 
@@ -2206,6 +2477,10 @@
       padMatrixCanvas.height = Math.round(rect.height * matrixDpr);
     }
     const isRM = !!(matrixReducedMotion && matrixReducedMotion.matches);
+    if (isRM) {
+      matrixCells.clear();
+      matrixPulses.length = 0;
+    }
     const decay = isRM ? 0 : dtSec * 3.8;
     const ctx = padMatrixCtx;
     ctx.save();
@@ -2357,7 +2632,7 @@
 
   touchpad.addEventListener('pointerdown', (e) => {
     stopMomentum();
-    touchpad.setPointerCapture(e.pointerId);
+    safeSetPointerCapture(touchpad, e.pointerId);
     const now = Date.now();
     if (padPointers.size === 0) {
       padMaxFingers = 1;
@@ -2517,10 +2792,10 @@
   let edgePid = null, edgePrevY = 0, edgeAcc = 0;
   scrollStrip.addEventListener('pointerdown', (e) => {
     if (edgePid !== null) return;
+    safeSetPointerCapture(scrollStrip, e.pointerId);
     edgePid = e.pointerId;
     edgePrevY = e.clientY;
     edgeAcc = 0;
-    scrollStrip.setPointerCapture(e.pointerId);
     scrollStrip.classList.add('active');
     scrollThumb.classList.remove('hidden');
     const r = scrollStrip.getBoundingClientRect();
@@ -2558,8 +2833,8 @@
     let pid = null;
     btn.addEventListener('pointerdown', (e) => {
       if (pid !== null) return;
+      safeSetPointerCapture(btn, e.pointerId);
       pid = e.pointerId;
-      btn.setPointerCapture(e.pointerId);
       btn.classList.add('pressed');
       mouseButtons |= bit;
       const { compDx, compDy } = triggerHeisenbergClick();
@@ -3779,8 +4054,8 @@
     let pid = null;
     clutchBtn.addEventListener('pointerdown', (e) => {
       if (!gyroAirActive || pid !== null) return;
+      safeSetPointerCapture(clutchBtn, e.pointerId);
       pid = e.pointerId;
-      clutchBtn.setPointerCapture(e.pointerId);
       setGyroClutch(true);
       tick(false);
     });
@@ -4058,10 +4333,39 @@
     return { preset: id, snap: true, slots: base };
   }
 
-  let gameLayout = loadJson(localStorage, STORAGE.layout, null);
-  if (!gameLayout || typeof gameLayout !== 'object' || !gameLayout.slots) gameLayout = makePreset('steam');
+  function sanitizeGameLayout(raw) {
+    const fallback = makePreset('steam');
+    if (!raw || typeof raw !== 'object' || !raw.slots || typeof raw.slots !== 'object') return fallback;
+    const preset = typeof raw.preset === 'string' ? raw.preset : fallback.preset;
+    const snap = typeof raw.snap === 'boolean' ? raw.snap : fallback.snap;
+    const slots = {};
+    for (const [k, def] of Object.entries(fallback.slots)) {
+      const s = raw.slots[k];
+      if (!s || typeof s !== 'object') {
+        slots[k] = Object.assign({}, def);
+        continue;
+      }
+      const next = Object.assign({}, def, s);
+      next.x = Number.isFinite(Number(s.x)) ? Math.max(0, Math.min(100, Number(s.x))) : def.x;
+      next.y = Number.isFinite(Number(s.y)) ? Math.max(0, Math.min(100, Number(s.y))) : def.y;
+      next.s = Number.isFinite(Number(s.s)) ? Math.max(0.5, Math.min(2.0, Number(s.s))) : def.s;
+      next.v = typeof s.v === 'boolean' ? s.v : def.v;
+      if (typeof def.remap === 'string') next.remap = typeof s.remap === 'string' ? s.remap : def.remap;
+      if (typeof def.padMode === 'string') {
+        next.padMode = ['scroll', 'look', 'dpad'].includes(s.padMode) ? s.padMode : def.padMode;
+      }
+      slots[k] = next;
+    }
+    return { preset, snap, slots };
+  }
+
+  let gameLayout = sanitizeGameLayout(loadJson(localStorage, STORAGE.layout, null));
   const rawCustomLayouts = loadJson(localStorage, STORAGE.customLayouts, []);
-  let customLayouts = Array.isArray(rawCustomLayouts) ? rawCustomLayouts : [];
+  let customLayouts = Array.isArray(rawCustomLayouts)
+    ? rawCustomLayouts
+        .filter((cl) => cl && typeof cl.name === 'string' && cl.name.trim() && cl.layout && typeof cl.layout === 'object' && cl.layout.slots && typeof cl.layout.slots === 'object')
+        .map((cl) => ({ name: cl.name.trim(), layout: sanitizeGameLayout(cl.layout) }))
+    : [];
   let glyphStyle = loadJson(localStorage, STORAGE.glyph, 'xbox');
   let editMode = false;
   let selectedCtrl = null;
@@ -4264,15 +4568,31 @@
     tick(false);
   });
 
-  const toggleLandscapeFullscreen = async (isKeyboard) => {
+  const exitLandscapeKeyboard = async () => {
+    const root = document.documentElement;
+    root.classList.remove('kb-fullscreen');
     try {
-      const root = document.documentElement;
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+      if (fsEl) {
+        const exit = document.exitFullscreen || document.webkitExitFullscreen;
+        if (exit) await exit.call(document);
+        if (screen.orientation && typeof screen.orientation.unlock === 'function') {
+          try { screen.orientation.unlock(); } catch {}
+        }
+      } else {
+        switchTab('pad');
+      }
+    } catch {}
+  };
+  const toggleLandscapeFullscreen = async (isKeyboard) => {
+    const root = document.documentElement;
+    try {
       const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
       if (!fsEl) {
-        if (isKeyboard) root.classList.add('kb-fullscreen');
         const req = root.requestFullscreen || root.webkitRequestFullscreen;
         if (!req) { showToast('Rotate phone sideways for fullscreen keyboard.'); return; }
         await req.call(root);
+        if (isKeyboard) root.classList.add('kb-fullscreen');
         if (screen.orientation && typeof screen.orientation.lock === 'function') {
           screen.orientation.lock('landscape').catch(() => {});
         }
@@ -4285,6 +4605,7 @@
         }
       }
     } catch {
+      root.classList.remove('kb-fullscreen');
       showToast('Rotate phone sideways for fullscreen keyboard.');
     }
   };
@@ -4294,7 +4615,7 @@
   });
   $('gameFullBtn')?.addEventListener('click', () => toggleLandscapeFullscreen(false));
   $('kbFullBtn')?.addEventListener('click', () => toggleLandscapeFullscreen(true));
-  $('kbLandExitBtn')?.addEventListener('click', () => toggleLandscapeFullscreen(true));
+  $('kbLandExitBtn')?.addEventListener('click', exitLandscapeKeyboard);
 
   $('steamEditBtn')?.addEventListener('click', () => {
     editMode = !editMode;
@@ -4381,10 +4702,10 @@
       e.stopPropagation();
       e.preventDefault();
       selectedCtrl = id;
+      rect = $('gameCanvas').getBoundingClientRect();
+      safeSetPointerCapture(slot, e.pointerId);
       dragging = true;
       dPid = e.pointerId;
-      rect = $('gameCanvas').getBoundingClientRect();
-      slot.setPointerCapture(e.pointerId);
       applyGameLayout();
     });
     slot.addEventListener('pointermove', (e) => {
@@ -4433,8 +4754,8 @@
     let pid = null;
     btn.addEventListener('pointerdown', (e) => {
       if (editMode || pid !== null) return;
+      safeSetPointerCapture(btn, e.pointerId);
       pid = e.pointerId;
-      btn.setPointerCapture(e.pointerId);
       btn.classList.add('pressed');
       gpState.btn |= bit;
       if (trig === 'lt') gpState.lt = 1;
@@ -4499,8 +4820,8 @@
     let pid = null;
     btn.addEventListener('pointerdown', (e) => {
       if (editMode || pid !== null) return;
+      safeSetPointerCapture(btn, e.pointerId);
       pid = e.pointerId;
-      btn.setPointerCapture(e.pointerId);
       btn.classList.add('pressed');
       activeDpadPointers.set(pid, { x: dx, y: dy });
       updateDpadState();
@@ -4523,8 +4844,8 @@
     let pid = null;
     btn.addEventListener('pointerdown', (e) => {
       if (editMode || pid !== null) return;
+      safeSetPointerCapture(btn, e.pointerId);
       pid = e.pointerId;
-      btn.setPointerCapture(e.pointerId);
       btn.classList.add('pressed');
       const keyName = gameLayout.slots[id]?.remap || PADDLE_DEFAULTS[id];
       const opt = REMAP_OPTS.find((o) => o.value === keyName);
@@ -4585,8 +4906,8 @@
     };
     pad.addEventListener('pointerdown', (e) => {
       if (editMode || pid !== null) return;
+      safeSetPointerCapture(pad, e.pointerId);
       pid = e.pointerId;
-      pad.setPointerCapture(e.pointerId);
       move(e);
     });
     pad.addEventListener('pointermove', (e) => { if (e.pointerId === pid) move(e); });
@@ -4610,10 +4931,10 @@
     let pid = null, lx = 0, ly = 0, sx = 0, sy = 0, st = 0, moved = 0, ax = 0, ay = 0, dx0 = 0, dy0 = 0;
     pad.addEventListener('pointerdown', (e) => {
       if (editMode || pid !== null) return;
+      safeSetPointerCapture(pad, e.pointerId);
       pid = e.pointerId;
       sx = lx = e.clientX; sy = ly = e.clientY;
       st = Date.now(); moved = ax = ay = dx0 = dy0 = 0;
-      pad.setPointerCapture(e.pointerId);
       pad.classList.add('active');
       glow.style.opacity = '1';
     });
@@ -4667,6 +4988,15 @@
   applyGameLayout();
 
   // ===== 3. KEY TAB (65% | IME | NUM) =====
+  const kbLandBarEl = $('kbLandBar');
+  const kbLandTitleEl = kbLandBarEl ? kbLandBarEl.querySelector('.kb-land-title') : null;
+  const toggleLandFRowEl = $('toggleLandFRow');
+  function syncLandBarForMode(m) {
+    if (kbLandTitleEl) {
+      kbLandTitleEl.textContent = m === 'ime' ? 'ime stream' : m === 'num' ? 'numpad' : '65% mechanical';
+    }
+    if (toggleLandFRowEl) toggleLandFRowEl.classList.toggle('hidden', m !== '65');
+  }
   document.querySelectorAll('.seg-tab[data-kmode]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const m = btn.dataset.kmode;
@@ -4675,6 +5005,10 @@
         b.classList.toggle('active', on);
         b.setAttribute('aria-selected', on ? 'true' : 'false');
       });
+      document.querySelectorAll('.kb-land-pill[data-lkmode]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.lkmode === m);
+      });
+      syncLandBarForMode(m);
       document.querySelectorAll('.kview').forEach((v) => v.classList.toggle('active', v.id === `kview-${m}`));
       tick(false);
     });
@@ -4704,7 +5038,6 @@
         btn.appendChild(el('span', 'sub', shifted));
       }
       btn.appendChild(el('span', 'main', base));
-      btn.addEventListener('click', () => tapHidKey(hid, 0));
       container.appendChild(btn);
     }
   }
@@ -4843,21 +5176,29 @@
   function queueImeDiff(cur) {
     if (cur.startsWith(lastImeVal)) {
       const added = cur.slice(lastImeVal.length);
-      if (added) send({ t: 'text', s: added });
+      if (added) {
+        imeBkspQueue = imeBkspQueue
+          .then(() => { send({ t: 'text', s: added }); })
+          .catch(() => {});
+      }
     } else {
+      const prevCp = Array.from(lastImeVal);
+      const curCp = Array.from(cur);
       let i = 0;
-      while (i < cur.length && i < lastImeVal.length && cur[i] === lastImeVal[i]) i++;
-      const delCount = lastImeVal.length - i;
-      const added = cur.slice(i);
-      imeBkspQueue = imeBkspQueue.then(async () => {
-        for (let b = 0; b < delCount; b++) {
-          send({ t: 'key', mod: 0, keys: [0x2A] });
-          await sleep(14);
-          send({ t: 'key', mod: 0, keys: [] });
-          await sleep(12);
-        }
-        if (added) send({ t: 'text', s: added });
-      });
+      while (i < curCp.length && i < prevCp.length && curCp[i] === prevCp[i]) i++;
+      const delCount = prevCp.length - i;
+      const added = curCp.slice(i).join('');
+      imeBkspQueue = imeBkspQueue
+        .then(async () => {
+          for (let b = 0; b < delCount; b++) {
+            send({ t: 'key', mod: 0, keys: [0x2A] });
+            await sleep(14);
+            send({ t: 'key', mod: 0, keys: [] });
+            await sleep(12);
+          }
+          if (added) send({ t: 'text', s: added });
+        })
+        .catch(() => {});
     }
     lastImeVal = cur;
   }
@@ -5518,12 +5859,17 @@
     if (authenticated) acquireWakeLock();
   }
 
+  const releaseOnSuspend = () => {
+    cancelRunningMacro();
+    releaseAllInputs();
+    releaseWakeLock();
+  };
   window.addEventListener('blur', releaseAllInputs);
+  window.addEventListener('pagehide', releaseOnSuspend);
+  document.addEventListener('freeze', releaseOnSuspend);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-      cancelRunningMacro();
-      releaseAllInputs();
-      releaseWakeLock();
+      releaseOnSuspend();
     } else {
       maybeResumeConnection();
     }
@@ -5535,7 +5881,7 @@
 
   if ('serviceWorker' in navigator && window.isSecureContext) {
     navigator.serviceWorker.register('/sw.js')
-      .then((reg) => { try { reg.update(); } catch {} })
+      .then((reg) => reg.update().catch(() => {}))
       .catch(() => {});
   }
 
@@ -5652,11 +5998,11 @@
       let startVal = 0;
       let lastDetent = -1;
       knob.addEventListener('pointerdown', (e) => {
+        safeSetPointerCapture(knob, e.pointerId);
         dragging = true;
         startY = e.clientY;
         startVal = Number(input.value);
         lastDetent = Math.round(((startVal - min) / (max - min)) * (DETENTS - 1));
-        knob.setPointerCapture?.(e.pointerId);
       });
       knob.addEventListener('pointermove', (e) => {
         if (!dragging) return;
@@ -5676,6 +6022,7 @@
         input.dispatchEvent(new Event('change', { bubbles: true }));
       });
       knob.addEventListener('pointercancel', () => { dragging = false; });
+      knob.addEventListener('lostpointercapture', () => { dragging = false; });
       knob.addEventListener('dblclick', () => emitValue(defaultVal));
       knob.addEventListener('wheel', (e) => {
         e.preventDefault();
@@ -5787,21 +6134,26 @@
   const tiltVuR = createMerisVu('tiltVuR', 2, 8);
 
   // Passive velocity reactivity on touchpad, scroll strip, keys, deck, and sticks
-  let lastPadPx = null;
+  const lastPadPxById = new Map();
   $('touchpad')?.addEventListener('pointermove', (e) => {
     if (!e.buttons && e.pointerType === 'mouse') return;
+    const prev = lastPadPxById.get(e.pointerId);
     const now = { x: e.clientX, y: e.clientY };
-    if (lastPadPx) {
-      const dist = Math.hypot(now.x - lastPadPx.x, now.y - lastPadPx.y);
+    if (prev) {
+      const dist = Math.hypot(now.x - prev.x, now.y - prev.y);
       const lvl = Math.min(1, 0.18 + dist / 34);
       padVuL.pulse(lvl);
       padVuR.pulse(Math.min(1, lvl * 0.85));
       topVu.pulse(lvl * 0.72);
     }
-    lastPadPx = now;
+    lastPadPxById.set(e.pointerId, now);
   }, { passive: true });
-  $('touchpad')?.addEventListener('pointerup', () => { lastPadPx = null; }, { passive: true });
+  const clearPadVuPtr = (e) => { lastPadPxById.delete(e.pointerId); };
+  $('touchpad')?.addEventListener('pointerup', clearPadVuPtr, { passive: true });
+  $('touchpad')?.addEventListener('pointercancel', clearPadVuPtr, { passive: true });
+  $('touchpad')?.addEventListener('lostpointercapture', clearPadVuPtr, { passive: true });
   $('scrollStrip')?.addEventListener('pointermove', () => {
+    if (edgePid === null) return;
     padVuR.pulse(0.7);
     topVu.pulse(0.5);
   }, { passive: true });
@@ -5839,6 +6191,6 @@
   }
 
   // ===== Boot =====
-  logDiag('INIT', 'FlipPad Web Controller v1.0.10 ready');
+  logDiag('INIT', 'FlipPad Web Controller v1.0.11 ready');
   refreshInfo().finally(() => connect(false));
 })();

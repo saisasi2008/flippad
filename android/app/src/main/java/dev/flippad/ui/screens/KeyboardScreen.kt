@@ -186,6 +186,10 @@ fun KeyboardScreen(
     onKeyTap: (modifiers: Int, usageId: Int) -> Unit,
     onSendText: (String) -> Unit,
     onQuickChip: (token: String) -> Unit,
+    onImeReplace: (backspaceCount: Int, insertText: String) -> Unit = { bs, ins ->
+        if (bs > 0) onQuickChip((1..bs).joinToString("") { "{Backspace}" })
+        if (ins.isNotEmpty()) onSendText(ins)
+    },
     onUpdateImeQuickBar: (List<String>) -> Unit,
     modifier: Modifier = Modifier,
     landscapeLocked: Boolean = false,
@@ -252,6 +256,7 @@ fun KeyboardScreen(
                         onSendText(txt)
                     },
                     onQuickChip = onQuickChip,
+                    onImeReplace = onImeReplace,
                     onUpdateQuickKeys = onUpdateImeQuickBar,
                     modifier = Modifier.weight(1f),
                 )
@@ -291,7 +296,8 @@ fun KeyboardScreen(
             showBottomHint = false,
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f),
+                .heightIn(min = 128.dp)
+                .weight(if (modeIndex == 0) 0.78f else 1f),
             topRightOverlay = {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -460,6 +466,10 @@ fun KeyboardScreen(
                 onTogglePunctRow = { showPunctRow = !showPunctRow },
                 hapticsEnabled = hapticsEnabled,
                 onKeyTap = onKeyTap,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1.22f, fill = false)
+                    .verticalScroll(rememberScrollState()),
             )
             1 -> ImeStreamKeyboard(
                 quickKeys = imeQuickBarKeys,
@@ -469,8 +479,11 @@ fun KeyboardScreen(
                     onSendText(txt)
                 },
                 onQuickChip = onQuickChip,
+                onImeReplace = onImeReplace,
                 onUpdateQuickKeys = onUpdateImeQuickBar,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
             )
             2 -> HardwareNumpad(
                 hapticsEnabled = hapticsEnabled,
@@ -1322,11 +1335,12 @@ private fun ImeStreamKeyboard(
     hapticsEnabled: Boolean,
     onSendText: (String) -> Unit,
     onQuickChip: (String) -> Unit,
+    onImeReplace: (backspaceCount: Int, insertText: String) -> Unit,
     onUpdateQuickKeys: (List<String>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var draft by remember { mutableStateOf("") }
-    var liveStream by remember { mutableStateOf(true) }
+    var draft by rememberSaveable { mutableStateOf("") }
+    var liveStream by rememberSaveable { mutableStateOf(true) }
     var showAddDialog by remember { mutableStateOf(false) }
     var newChip by remember { mutableStateOf("") }
 
@@ -1344,12 +1358,8 @@ private fun ImeStreamKeyboard(
                         val lcp = commonPrefixLengthSafe(draft, next)
                         val backspaces = draft.codePointCount(lcp, draft.length)
                         val insert = next.substring(lcp)
-                        if (backspaces > 0) {
-                            val bsSeq = (1..backspaces).joinToString("") { "{Backspace}" }
-                            onQuickChip(bsSeq)
-                        }
-                        if (insert.isNotEmpty()) {
-                            onSendText(insert)
+                        if (backspaces > 0 || insert.isNotEmpty()) {
+                            onImeReplace(backspaces, insert)
                         }
                     }
                     draft = next

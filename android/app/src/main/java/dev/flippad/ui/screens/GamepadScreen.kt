@@ -124,6 +124,7 @@ import dev.flippad.ui.components.rememberAnodizedGrainBrush
 import dev.flippad.ui.theme.FlipPadColors
 import dev.flippad.ui.theme.HankenGroteskFamily
 import dev.flippad.ui.theme.RedHatMonoFamily
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -274,7 +275,9 @@ fun GamepadScreen(
     landscapeLocked: Boolean,
     gyroEnabled: Boolean,
     gyroAvailable: Boolean,
-    steeringAngle: Float,
+    steeringAngle: Float = 0f,
+    steeringAngleFlow: StateFlow<Float>? = null,
+    steeringAngleDegFlow: StateFlow<Float>? = null,
     pointerSensitivity: Float,
     scrollSensitivity: Float,
     hapticsEnabled: Boolean,
@@ -712,6 +715,8 @@ fun GamepadScreen(
             SteeringGaugeBar(
                 angle = steeringAngle,
                 angleDeg = steeringAngleDeg,
+                angleFlow = steeringAngleFlow,
+                angleDegFlow = steeringAngleDegFlow,
                 presetTitle = racingPresetLabel,
                 maxAngleDeg = tiltMaxAngleDeg,
                 isCompact = isLandscape,
@@ -822,6 +827,7 @@ fun GamepadScreen(
                         gamepadGyroMode = gamepadGyroMode,
                         gyroEnabled = gyroEnabled,
                         steeringAngle = steeringAngle,
+                        steeringAngleFlow = steeringAngleFlow,
                         pointerSensitivity = pointerSensitivity,
                         scrollSensitivity = scrollSensitivity,
                         hapticsEnabled = hapticsEnabled,
@@ -1048,6 +1054,7 @@ private fun RenderGamepadControl(
     onTrackpadMouseDelta: (Int, Int, Int, Int) -> Unit,
     onTrackpadTapClick: (Int) -> Unit,
     onQuickMenu: () -> Unit,
+    steeringAngleFlow: StateFlow<Float>? = null,
 ) {
     val (baseW, baseH) = baseSizeDp(cfg.id, isLandscape)
     val scaledW = baseW * cfg.scale
@@ -1061,6 +1068,7 @@ private fun RenderGamepadControl(
                 AnalogStickPad(
                     label = if (tiltOwnsLeftStick) "TILT" else glyphLabels.ls,
                     externalX = if (tiltOwnsLeftStick) steeringAngle else 0f,
+                    externalXFlow = if (tiltOwnsLeftStick) steeringAngleFlow else null,
                     size = scaledW,
                     accent = if (tiltOwnsLeftStick) FlipPadColors.StatusCyanOled else FlipPadColors.LedAmberCore,
                     hapticsEnabled = hapticsEnabled && !tiltOwnsLeftStick,
@@ -1551,12 +1559,34 @@ private fun AbxyDiamond(
 private fun SteeringGaugeBar(
     angle: Float,
     angleDeg: Float = 0f,
+    angleFlow: StateFlow<Float>? = null,
+    angleDegFlow: StateFlow<Float>? = null,
     presetTitle: String = "gt racing",
     maxAngleDeg: Float = 42f,
     isCompact: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val clamped = angle.coerceIn(-1f, 1f)
+    val liveAngleState = remember { mutableFloatStateOf(angle) }
+    val liveAngleDegState = remember { mutableFloatStateOf(angleDeg) }
+    LaunchedEffect(angleFlow) {
+        if (angleFlow != null) {
+            angleFlow.collect { v -> liveAngleState.floatValue = v }
+        }
+    }
+    LaunchedEffect(angleDegFlow) {
+        if (angleDegFlow != null) {
+            angleDegFlow.collect { v -> liveAngleDegState.floatValue = v }
+        }
+    }
+    LaunchedEffect(angle, angleFlow) {
+        if (angleFlow == null) liveAngleState.floatValue = angle
+    }
+    LaunchedEffect(angleDeg, angleDegFlow) {
+        if (angleDegFlow == null) liveAngleDegState.floatValue = angleDeg
+    }
+
+    val clamped = liveAngleState.floatValue.coerceIn(-1f, 1f)
+    val displayDeg = liveAngleDegState.floatValue
     val leftVu = if (clamped < 0f) abs(clamped) else 0f
     val rightVu = if (clamped > 0f) clamped else 0f
     val needleColor = if (abs(clamped) >= 0.92f) FlipPadColors.LedAmberCore else FlipPadColors.OledInk
@@ -1665,7 +1695,7 @@ private fun SteeringGaugeBar(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = String.format("%+.1f° steer", angleDeg),
+                        text = String.format("%+.1f° steer", displayDeg),
                         color = if (abs(clamped) >= 0.92f) FlipPadColors.OledAmber else FlipPadColors.OledInkSecondary,
                         fontFamily = RedHatMonoFamily,
                         fontSize = 10.5.sp,

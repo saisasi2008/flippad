@@ -30,6 +30,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -106,7 +107,7 @@ class UsbAdbTransport(
     private fun nowMs(): Long = System.nanoTime() / 1_000_000L
 
     override fun connect(target: String?) {
-        val port = target?.toIntOrNull()?.takeIf { it in 1..65535 } ?: portProvider().coerceIn(1, 65535)
+        val port = parsePortTarget(target, portProvider())
         wantConnected = true
         stopSessionOnly()
 
@@ -179,19 +180,39 @@ class UsbAdbTransport(
     }
 
     override fun disconnect() {
-        // Best-effort release-all flush synchronously before tearing down USB socket
-        if (_status.value.state == LinkState.CONNECTED && output != null && !sendExecutor.isShutdown) {
-            runCatching {
-                sendExecutor.submit {
-                    writeMessageLocked(WireMessage.Mouse())
-                    writeMessageLocked(WireMessage.Key())
-                    writeMessageLocked(WireMessage.Gamepad(seq = gamepadSeq.incrementAndGet()))
-                }.get(60L, TimeUnit.MILLISECONDS)
-            }
-        }
+        // Best-effort release-all flush asynchronously without blocking Main thread!
+        val sock = socket
+        val out = output
+        val needsRelease = _status.value.state == LinkState.CONNECTED && sock != null && out != null
         wantConnected = false
         connectedHostName = null
-        stopSessionOnly()
+        if (needsRelease && !sendExecutor.isShutdown) {
+            stopHeartbeat()
+            stopGamepadPump()
+            clearMouseQueue()
+            sessionJob?.cancel()
+            sessionJob = null
+            socket = null
+            output = null
+            val submitted = runCatching {
+                sendExecutor.execute {
+                    try {
+                        synchronized(writeLock) {
+                            runCatching { WireCodec.writeFrame(out!!, WireMessage.Mouse()) }
+                            runCatching { WireCodec.writeFrame(out!!, WireMessage.Key()) }
+                            runCatching { WireCodec.writeFrame(out!!, WireMessage.Gamepad(seq = gamepadSeq.incrementAndGet())) }
+                        }
+                    } finally {
+                        runCatching { sock?.close() }
+                    }
+                }
+            }.isSuccess
+            if (!submitted) {
+                runCatching { sock?.close() }
+            }
+        } else {
+            stopSessionOnly()
+        }
         _status.value = TransportStatus(
             mode = mode,
             state = LinkState.IDLE,
@@ -220,6 +241,9 @@ class UsbAdbTransport(
         val shouldSchedule = synchronized(mouseLock) {
             if (hasPendingMouse && state.buttons != pendingMouseButtons) {
                 while (hasPendingMouse) {
+                    if (mouseEdgeQueue.size >= 64) {
+                        mouseEdgeQueue.removeFirst()
+                    }
                     mouseEdgeQueue.addLast(drainPendingMouseLocked())
                 }
             }
@@ -245,7 +269,10 @@ class UsbAdbTransport(
             }
         }
         if (shouldSchedule) {
-            sendExecutor.execute { flushMouseQueue() }
+            runCatching { sendExecutor.execute { flushMouseQueue() } }
+                .onFailure {
+                    synchronized(mouseLock) { mouseFlushQueued = false }
+                }
         }
     }
 
@@ -374,10 +401,14 @@ class UsbAdbTransport(
         gamepadDirty.set(false)
     }
 
+    internal fun handleIncomingForTest(msg: WireMessage) = handleIncoming(msg)
+
     private fun handleIncoming(msg: WireMessage) {
         when (msg) {
             is WireMessage.Welcome -> {
                 if (!msg.pinOk) {
+                    wantConnected = false
+                    stopSessionOnly()
                     _status.value = TransportStatus(
                         mode = mode,
                         state = LinkState.ERROR,
@@ -434,8 +465,12 @@ class UsbAdbTransport(
 
     private fun sendMessageAsync(msg: WireMessage) {
         if (output == null || sendExecutor.isShutdown) return
-        sendExecutor.execute {
-            writeMessageLocked(msg)
+        try {
+            sendExecutor.execute {
+                writeMessageLocked(msg)
+            }
+        } catch (_: RejectedExecutionException) {
+            // Executor shut down concurrently during release().
         }
     }
 
@@ -527,5 +562,16 @@ class UsbAdbTransport(
         private const val MOTION_MIN_INTERVAL_US = 9_500L
         private const val MAX_WIRE_MOUSE_DELTA = 2_000
         private const val MAX_WIRE_SCROLL_DELTA = 24
+
+        internal fun parsePortTarget(target: String?, fallbackPort: Int): Int {
+            val safeFallback = fallbackPort.coerceIn(1, 65535)
+            val trimmed = target?.trim()?.takeIf { it.isNotEmpty() } ?: return safeFallback
+            trimmed.toIntOrNull()?.takeIf { it in 1..65535 }?.let { return it }
+            val colonIdx = trimmed.lastIndexOf(':')
+            if (colonIdx in 0 until trimmed.lastIndex) {
+                trimmed.substring(colonIdx + 1).toIntOrNull()?.takeIf { it in 1..65535 }?.let { return it }
+            }
+            return safeFallback
+        }
     }
 }

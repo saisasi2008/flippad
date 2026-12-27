@@ -103,14 +103,13 @@ fun FlipPadRoot(
     val gamepadEditMode by viewModel.gamepadEditMode.collectAsStateWithLifecycle()
     val selectedControlId by viewModel.selectedControlId.collectAsStateWithLifecycle()
     val activeMode by viewModel.activeMode.collectAsStateWithLifecycle()
+    val usbSubMode by viewModel.usbSubMode.collectAsStateWithLifecycle()
     val status by viewModel.status.collectAsStateWithLifecycle()
     val batteryLevel by viewModel.batteryLevel.collectAsStateWithLifecycle()
     val airMouseActive by viewModel.airMouseActive.collectAsStateWithLifecycle()
     val tiltSteeringActive by viewModel.tiltSteeringActive.collectAsStateWithLifecycle()
     val clutchActive by viewModel.clutchActive.collectAsStateWithLifecycle()
     val sensorHealth by viewModel.sensorHealth.collectAsStateWithLifecycle()
-    val steeringAngle by viewModel.steeringAngle.collectAsStateWithLifecycle()
-    val steeringAngleDeg by viewModel.steeringAngleDeg.collectAsStateWithLifecycle()
     val landscapeLocked by viewModel.landscapeLocked.collectAsStateWithLifecycle()
     val bondedHosts by viewModel.bondedHosts.collectAsStateWithLifecycle()
     val btHasPermission by viewModel.btHasPermission.collectAsStateWithLifecycle()
@@ -126,6 +125,7 @@ fun FlipPadRoot(
     val diagnosticsLog by viewModel.diagnosticsLog.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
     val pendingQrConnect by viewModel.pendingQrConnect.collectAsStateWithLifecycle()
+    val pendingSharedText by viewModel.pendingSharedText.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val dismissedUpdateVersion by viewModel.updateBannerDismissedVersion.collectAsStateWithLifecycle()
     val dismissedPopupVersion by viewModel.updatePopupDismissedVersion.collectAsStateWithLifecycle()
@@ -176,7 +176,7 @@ fun FlipPadRoot(
         else -> selectedTab.oledTitle
     }
     val topVuLevel = when {
-        isTiltModeActive -> abs(steeringAngle).coerceIn(0.1f, 1f)
+        isTiltModeActive -> 0.55f
         status.state == LinkState.CONNECTED -> {
             val rtt = status.rttMs
             if (rtt != null) (1f - rtt / 120f).coerceIn(0.28f, 0.78f) else 0.45f
@@ -397,8 +397,8 @@ fun FlipPadRoot(
                                         sensorHealth = sensorHealth,
                                         sensorKind = viewModel.motionEngine.sensorKind,
                                         btGamepadUnsupported = btGamepadUnsupported,
-                                        steeringAngle = steeringAngle,
-                                        steeringAngleDeg = steeringAngleDeg,
+                                        steeringAngleFlow = viewModel.steeringAngle,
+                                        steeringAngleDegFlow = viewModel.steeringAngleDeg,
                                         racingPresetLabel = settings.racingGyroPreset.label.lowercase(),
                                         tiltMaxAngleDeg = settings.tiltMaxAngleDeg,
                                         switchSwapFaceButtons = settings.switchSwapFaceButtons,
@@ -452,6 +452,7 @@ fun FlipPadRoot(
                                     onKeyTap = viewModel::tapKey,
                                     onSendText = viewModel::sendText,
                                     onQuickChip = viewModel::sendQuickChip,
+                                    onImeReplace = viewModel::replaceImeText,
                                     onUpdateImeQuickBar = { list ->
                                         viewModel.updateSettings { it.copy(imeQuickBarKeys = list) }
                                     },
@@ -477,6 +478,7 @@ fun FlipPadRoot(
 
                                 FlipPadTab.LINK -> LinkScreen(
                                     activeMode = activeMode,
+                                    usbSubMode = usbSubMode,
                                     status = status,
                                     settings = settings,
                                     bondedHosts = bondedHosts,
@@ -490,6 +492,7 @@ fun FlipPadRoot(
                                     isScanning = isScanning,
                                     diagnosticsLog = diagnosticsLog,
                                     onSwitchMode = viewModel::switchMode,
+                                    onSelectUsbSubMode = viewModel::setUsbSubMode,
                                     onConnect = viewModel::connect,
                                     onDisconnect = viewModel::disconnect,
                                     onRequestBtPermission = onRequestBtPermission,
@@ -631,8 +634,47 @@ fun FlipPadRoot(
             )
         }
 
+        // Dialog 1b: Confirm Shared Text (ACTION_SEND) before typing on PC
+        pendingSharedText?.let { shared ->
+            AlertDialog(
+                onDismissRequest = viewModel::dismissSharedText,
+                containerColor = FlipPadColors.Ceramic,
+                titleContentColor = FlipPadColors.InkPrimary,
+                textContentColor = FlipPadColors.InkSecondary,
+                title = {
+                    Text(
+                        text = "Send shared text to PC?",
+                        fontFamily = HankenGroteskFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 16.sp,
+                    )
+                },
+                text = {
+                    Text(
+                        text = shared.take(240),
+                        fontFamily = RedHatMonoFamily,
+                        fontSize = 11.sp,
+                        color = FlipPadColors.InkPrimary,
+                        maxLines = 6,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = viewModel::confirmSharedText) {
+                        Text("TYPE TEXT", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = viewModel::dismissSharedText) {
+                        Text("CANCEL", color = FlipPadColors.InkSecondary, fontFamily = HankenGroteskFamily)
+                    }
+                },
+            )
+        }
+
         // Dialog 2: Update Available
         if (pendingQrConnect == null &&
+            pendingSharedText == null &&
             shouldShowAvailablePopup(updateState, dismissedPopupVersion)
         ) {
             val avail = updateState as UpdateState.Available
@@ -730,6 +772,7 @@ fun FlipPadRoot(
 
         // Dialog 3: Active Update Progress / Verifying / Countdown / Permission
         if (pendingQrConnect == null &&
+            pendingSharedText == null &&
             shouldShowUpdatingPopup(updateState, updateCancelledForSession)
         ) {
             val activeState = updateState

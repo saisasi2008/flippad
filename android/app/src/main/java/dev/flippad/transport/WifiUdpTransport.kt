@@ -42,6 +42,7 @@ import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -268,27 +269,57 @@ class WifiUdpTransport(
     }
 
     override fun disconnect() {
-        // Best-effort release-all flush synchronously before tearing down socket so held keys never stick on PC
+        // Best-effort release-all flush asynchronously without blocking Main thread!
         val sock = socket
         val addr = targetAddress
         val port = targetPort
-        if (_status.value.state == LinkState.CONNECTED && sock != null && addr != null && !sendExecutor.isShutdown) {
-            runCatching {
-                sendExecutor.submit {
-                    sendPacket(sock, addr, port, WireMessage.Mouse())
-                    sendPacket(sock, addr, port, WireMessage.Key())
-                    sendPacket(sock, addr, port, WireMessage.Gamepad(seq = gamepadSeq.incrementAndGet()))
-                }.get(60L, TimeUnit.MILLISECONDS)
-            }
-        }
+        val needsRelease = _status.value.state == LinkState.CONNECTED && sock != null && addr != null
         wantConnected = false
         _pendingApproval.value = null
         targetHostId = null
         lastSentAuthToken = false
         lastSentPin = false
-        stopLoopsOnly()
-        cryptoSession = null
-        connectedHostName = null
+        if (needsRelease && !sendExecutor.isShutdown) {
+            // Detach loops first while closing socket after release flush completes on executor
+            connectJob?.cancel()
+            rxJob?.cancel()
+            heartbeatJob?.cancel()
+            gamepadPumpJob?.cancel()
+            connectJob = null
+            rxJob = null
+            heartbeatJob = null
+            gamepadPumpJob = null
+            latestGamepadState.set(GamepadState.NEUTRAL)
+            gamepadDirty.set(false)
+            gamepadReleaseBurst.set(0)
+            clearMouseQueue()
+            releaseWifiLock(lowLatencyWifiLock)
+            lowLatencyWifiLock = null
+            val releaseSession = cryptoSession
+            socket = null
+            cryptoSession = null
+            connectedHostName = null
+            val submitted = runCatching {
+                sendExecutor.execute {
+                    try {
+                        if (releaseSession == null || releaseSession.isEstablished()) {
+                            sendPacketWithSession(sock!!, addr!!, port, WireMessage.Mouse(), releaseSession)
+                            sendPacketWithSession(sock, addr, port, WireMessage.Key(), releaseSession)
+                            sendPacketWithSession(sock, addr, port, WireMessage.Gamepad(seq = gamepadSeq.incrementAndGet()), releaseSession)
+                        }
+                    } finally {
+                        runCatching { sock?.close() }
+                    }
+                }
+            }.isSuccess
+            if (!submitted) {
+                runCatching { sock?.close() }
+            }
+        } else {
+            stopLoopsOnly()
+            cryptoSession = null
+            connectedHostName = null
+        }
         _status.value = TransportStatus(
             mode = mode,
             state = LinkState.IDLE,
@@ -323,6 +354,9 @@ class WifiUdpTransport(
         val shouldSchedule = synchronized(mouseLock) {
             if (hasPendingMouse && state.buttons != pendingMouseButtons) {
                 while (hasPendingMouse) {
+                    if (mouseEdgeQueue.size >= 64) {
+                        mouseEdgeQueue.removeFirst()
+                    }
                     mouseEdgeQueue.addLast(drainPendingMouseLocked())
                 }
             }
@@ -348,7 +382,10 @@ class WifiUdpTransport(
             }
         }
         if (shouldSchedule) {
-            sendExecutor.execute { flushMouseQueue(sock, addr, port) }
+            runCatching { sendExecutor.execute { flushMouseQueue(sock, addr, port) } }
+                .onFailure {
+                    synchronized(mouseLock) { mouseFlushQueued = false }
+                }
         }
     }
 
@@ -657,6 +694,12 @@ class WifiUdpTransport(
         }
     }
 
+    internal fun handleIncomingForTest(msg: WireMessage) = handleIncoming(msg)
+
+    internal fun setCryptoSessionForTest(session: FlipPadCryptoSession?) {
+        cryptoSession = session
+    }
+
     private fun handleIncoming(msg: WireMessage) {
         when (msg) {
             is WireMessage.PairPending -> {
@@ -741,8 +784,8 @@ class WifiUdpTransport(
                 }
 
                 var encrypted = false
+                val session = cryptoSession
                 if (!msg.pubKey.isNullOrBlank()) {
-                    val session = cryptoSession
                     if (session != null) {
                         val fpToCheck = expectedFp.ifEmpty { serverFp }
                         val sigValid = !msg.idPubKey.isNullOrBlank() &&
@@ -788,6 +831,19 @@ class WifiUdpTransport(
                         }
                         encrypted = true
                     }
+                } else if (session != null) {
+                    // Fail closed when client requested ECDH (or peer is pinned) and host omitted pubKey
+                    log("Wi-Fi Welcome missing ECDH pubKey — failing closed (refusing unencrypted session)")
+                    wantConnected = false
+                    cryptoSession = null
+                    _status.value = TransportStatus(
+                        mode = mode,
+                        state = LinkState.ERROR,
+                        label = "Encryption required",
+                        detail = "${msg.hostName} did not complete ECDH key exchange.",
+                    )
+                    stopLoopsOnly()
+                    return
                 }
 
                 connectedHostName = msg.hostName
@@ -874,6 +930,7 @@ class WifiUdpTransport(
                 authToken = savedToken,
                 pubKey = session?.publicKeySpkiB64,
                 fp = session?.fingerprint,
+                rotateToken = savedToken != null,
             )
         )
     }
@@ -883,8 +940,12 @@ class WifiUdpTransport(
         val addr = targetAddress ?: return
         val port = targetPort
         if (sendExecutor.isShutdown) return
-        sendExecutor.execute {
-            sendPacket(sock, addr, port, msg)
+        try {
+            sendExecutor.execute {
+                sendPacket(sock, addr, port, msg)
+            }
+        } catch (_: RejectedExecutionException) {
+            // Executor shut down concurrently during release().
         }
     }
 
@@ -895,10 +956,19 @@ class WifiUdpTransport(
     }
 
     private fun sendPacket(sock: DatagramSocket, addr: InetAddress, port: Int, msg: WireMessage) {
+        sendPacketWithSession(sock, addr, port, msg, cryptoSession)
+    }
+
+    private fun sendPacketWithSession(
+        sock: DatagramSocket,
+        addr: InetAddress,
+        port: Int,
+        msg: WireMessage,
+        session: FlipPadCryptoSession?,
+    ) {
         if (sock.isClosed) return
         synchronized(txLock) {
             try {
-                val session = cryptoSession
                 val isHandshake = msg is WireMessage.Hello || msg is WireMessage.Discover
                 val bytes = if (!isHandshake && session != null) {
                     if (!session.isEstablished()) {
@@ -1135,9 +1205,11 @@ class WifiUdpTransport(
                     val isStale = nowMs() - lastRxMs.get() > STALE_TIMEOUT_MS
                     if (curState != LinkState.CONNECTED || isStale) {
                         log("Wi-Fi network available — auto-reconnecting")
+                        val savedTarget = lastRequestedTarget
+                        val savedHostId = targetHostId
                         scope.launch {
                             delay(500L)
-                            if (wantConnected) connect(lastRequestedTarget)
+                            if (wantConnected) connect(savedTarget, expectedHostId = savedHostId)
                         }
                     }
                 }

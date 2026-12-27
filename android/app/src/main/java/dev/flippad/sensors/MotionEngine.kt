@@ -110,8 +110,13 @@ class MotionEngine(
 
     private var sensorThread: HandlerThread? = null
     private var sensorHandler: Handler? = null
+    @Volatile
     private var activeAirMouse = false
+
+    @Volatile
     private var activeTiltSteering = false
+
+    @Volatile
     private var activeExtraAccelForDsu = false
     private var activeSamplingPeriodUs = 10_000
 
@@ -296,6 +301,7 @@ class MotionEngine(
     private var hybridSteerDeg = 0f
     private var lastSteerFilterTsNs = 0L
     private var emaGyroFsHz = 200f
+    @Volatile
     private var activeVqfTilt = false
     private var dRotAccX = 0f
     private var dRotAccY = 0f
@@ -492,7 +498,7 @@ class MotionEngine(
             val mgr = sensorManager ?: return
             val handler = sensorHandler ?: return
             if (!_isRunning.value || !activeAirMouse) return
-            if (wantExtra && !activeExtraAccelForDsu && gameRotSensor != null) {
+            if (wantExtra && !activeExtraAccelForDsu && !activeVqfTilt && gameRotSensor != null) {
                 val extra = accelSensor ?: gravitySensor
                 if (extra != null) {
                     val ok = mgr.registerListener(this, extra, activeSamplingPeriodUs, 0, handler)
@@ -757,8 +763,12 @@ class MotionEngine(
                             anyRegistered = true
                             val rawAcc = accelSensor ?: gravitySensor
                             if (wantTilt && rawAcc != null) {
-                                useVqfTilt = true
-                                registerSafe(rawAcc, period)
+                                val accOk = registerSafe(rawAcc, period)
+                                if (accOk) {
+                                    useVqfTilt = true
+                                } else if (gameRotSensor != null) {
+                                    registerSafe(gameRotSensor, period)
+                                }
                             } else {
                                 val attSensor = gameRotSensor ?: rawAcc
                                 if (attSensor != null) {
@@ -942,12 +952,16 @@ class MotionEngine(
     }
 
     private fun postOrRun(action: Runnable) {
-        val handler = synchronized(lifecycleLock) {
-            if (_isRunning.value) sensorHandler else null
+        val posted = synchronized(lifecycleLock) {
+            val handler = if (_isRunning.value) sensorHandler else null
+            if (handler != null) {
+                handler.post(action)
+                true
+            } else {
+                false
+            }
         }
-        if (handler != null) {
-            handler.post(action)
-        } else {
+        if (!posted) {
             action.run()
         }
     }
@@ -1156,11 +1170,17 @@ class MotionEngine(
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
         if (sensor == null) return
         val unreliable = accuracy == SensorManager.SENSOR_STATUS_UNRELIABLE
+        var emitCalAbort = false
         synchronized(stateLock) {
             if (sensor.type == Sensor.TYPE_GYROSCOPE ||
                 sensor.type == Sensor.TYPE_GYROSCOPE_UNCALIBRATED
             ) {
                 gyroUnreliable = unreliable
+                if (unreliable && calibrationRequested) {
+                    calibrationRequested = false
+                    calibrator.reset()
+                    emitCalAbort = true
+                }
             } else {
                 attitudeUnreliable = unreliable
                 if (unreliable) {
@@ -1174,6 +1194,9 @@ class MotionEngine(
             if (_isRunning.value) {
                 updateHealthFromFlagsLocked()
             }
+        }
+        if (emitCalAbort) {
+            calibrationListener?.onCalibrationEvent(CalibrationEvent.MOVED_ABORTED)
         }
     }
 

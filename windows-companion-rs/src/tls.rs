@@ -43,7 +43,9 @@ use x509_cert::serial_number::SerialNumber;
 use x509_cert::spki::SubjectPublicKeyInfoOwned;
 use x509_cert::time::Validity;
 
-use crate::crypto::{atomic_write_json, format_iso8601_utc_now};
+use crate::crypto::{
+    atomic_write_json, format_iso8601_utc_now, protect_secret_for_disk, unprotect_secret_from_disk,
+};
 use crate::protocol::NetworkInfo;
 
 const TLS_CA_FILE: &str = "tls-ca.json";
@@ -309,8 +311,10 @@ fn load_or_create_ca(
         }
     }
 
-    let (ca, record) = generate_root_ca(host_id, host_name)?;
+    let (ca, mut record) = generate_root_ca(host_id, host_name)?;
     if let Some(path) = ca_path {
+        record.private_key_pem = protect_secret_for_disk(&record.private_key_pem)
+            .map_err(|e| format!("failed to protect CA private key: {e}"))?;
         let bytes = serde_json::to_vec_pretty(&record)
             .map_err(|e| format!("failed to serialize tls-ca.json: {e}"))?;
         atomic_write_json(path, &bytes)
@@ -334,7 +338,9 @@ fn load_ca_from_file(path: &Path, expected_host_name: &str) -> Result<RootCaMate
     let record: TlsCaRecord =
         serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
 
-    let secret = SecretKey::from_pkcs8_pem(&record.private_key_pem)
+    let (plain_key_pem, needs_migration) = unprotect_secret_from_disk(&record.private_key_pem)
+        .map_err(|e| format!("failed to unprotect CA private key: {e}"))?;
+    let secret = SecretKey::from_pkcs8_pem(&plain_key_pem)
         .map_err(|e| format!("invalid CA private key PEM: {e}"))?;
     let signing_key = SigningKey::from(&secret);
 
@@ -373,6 +379,18 @@ fn load_ca_from_file(path: &Path, expected_host_name: &str) -> Result<RootCaMate
     let fingerprint = format_sha256_fingerprint(&cert_der);
     let subject = cert.tbs_certificate.subject;
     let spki = cert.tbs_certificate.subject_public_key_info;
+
+    if needs_migration {
+        let mut migrated = record.clone();
+        if let Ok(protected) = protect_secret_for_disk(&plain_key_pem) {
+            migrated.private_key_pem = protected;
+            if let Ok(bytes) = serde_json::to_vec_pretty(&migrated)
+                && let Err(err) = atomic_write_json(path, &bytes)
+            {
+                eprintln!("[tls] Failed to migrate {} to DPAPI: {err}", path.display());
+            }
+        }
+    }
 
     Ok(RootCaMaterial {
         cert_der,
@@ -994,6 +1012,29 @@ mod windows_impl {
             return Err(format!("NCryptImportKey failed: 0x{:08X}", status as u32));
         }
 
+        struct CngKeyGuard {
+            key_handle: NCRYPT_KEY_HANDLE,
+            prov_handle: NCRYPT_PROV_HANDLE,
+        }
+        impl Drop for CngKeyGuard {
+            fn drop(&mut self) {
+                // SAFETY: Any non-zero handle still owned by this guard was created above and
+                // has not been transferred to `NamedCngKey`.
+                unsafe {
+                    if self.key_handle != 0 {
+                        let _ = NCryptDeleteKey(self.key_handle, NCRYPT_SILENT_FLAG);
+                    }
+                    if self.prov_handle != 0 {
+                        let _ = NCryptFreeObject(self.prov_handle);
+                    }
+                }
+            }
+        }
+        let mut cng_guard = CngKeyGuard {
+            key_handle,
+            prov_handle,
+        };
+
         // Restrict CNG key usage to signing (matches working Windows ECDSA server certs).
         let usage = (windows_sys::Win32::Security::Cryptography::NCRYPT_ALLOW_DECRYPT_FLAG
             | NCRYPT_ALLOW_SIGNING_FLAG)
@@ -1032,11 +1073,6 @@ mod windows_impl {
         };
         if ok == 0 {
             let err = io::Error::last_os_error();
-            // SAFETY: Both handles were created above; remove the temporary key container.
-            unsafe {
-                let _ = NCryptDeleteKey(key_handle, NCRYPT_SILENT_FLAG);
-                let _ = NCryptFreeObject(prov_handle);
-            }
             return Err(format!(
                 "CertSetCertificateContextProperty(CERT_KEY_PROV_INFO_PROP_ID) failed: {err}"
             ));
@@ -1050,10 +1086,12 @@ mod windows_impl {
             .add_cert(&cert, schannel::cert_store::CertAdd::Always)
             .map_err(|e| format!("Memory store add_cert failed: {e}"))?;
 
+        let owned_key = std::mem::take(&mut cng_guard.key_handle);
+        let owned_prov = std::mem::take(&mut cng_guard.prov_handle);
         let holder = NamedCngKey {
             cert: store_cert.clone(),
-            key_handle,
-            prov_handle,
+            key_handle: owned_key,
+            prov_handle: owned_prov,
             _store: store,
         };
 

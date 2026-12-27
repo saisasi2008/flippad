@@ -1,6 +1,7 @@
 package dev.flippad.transport
 
 import dev.flippad.data.HostProfile
+import dev.flippad.domain.LinkState
 import dev.flippad.domain.PerAppMacroProfiles
 import dev.flippad.domain.TargetOs
 import org.json.JSONObject
@@ -127,5 +128,55 @@ class FlipPadWiredV2Test {
         assertNull(PerAppMacroProfiles.matchForProcess("notepad.exe"))
         assertNull(PerAppMacroProfiles.matchForProcess(null))
         assertNotNull(JSONObject().put("ok", true))
+    }
+
+    @Test
+    fun wifiWelcomeWithoutPubKeyFailsClosedWhenCryptoSessionActive() {
+        val transport = WifiUdpTransport(hostProvider = { "127.0.0.1" }, pinProvider = { "" })
+        try {
+            transport.setCryptoSessionForTest(FlipPadCryptoSession())
+            transport.handleIncomingForTest(
+                WireMessage.Welcome(
+                    hostName = "Test-PC",
+                    os = "windows",
+                    version = "1.0.10",
+                    pinOk = true,
+                    pubKey = null,
+                )
+            )
+            assertEquals(LinkState.ERROR, transport.status.value.state)
+            assertEquals("Encryption required", transport.status.value.label)
+        } finally {
+            transport.release()
+        }
+    }
+
+    @Test
+    fun usbAdbParsePortTargetAcceptsHostPortAndPlainPort() {
+        assertEquals(37284, UsbAdbTransport.parsePortTarget(null, 37284))
+        assertEquals(37284, UsbAdbTransport.parsePortTarget("", 37284))
+        assertEquals(40123, UsbAdbTransport.parsePortTarget("40123", 37284))
+        assertEquals(45678, UsbAdbTransport.parsePortTarget("127.0.0.1:45678", 37284))
+        assertEquals(37284, UsbAdbTransport.parsePortTarget("127.0.0.1:99999", 37284))
+        assertEquals(37284, UsbAdbTransport.parsePortTarget("invalid", 37284))
+    }
+
+    @Test
+    fun usbAdbWelcomePinRejectedTransitionsToErrorAndClearsWantConnected() {
+        val transport = UsbAdbTransport(port = 37284)
+        try {
+            transport.handleIncomingForTest(
+                WireMessage.Welcome(
+                    hostName = "Test-PC",
+                    os = "windows",
+                    version = "1.0.10",
+                    pinOk = false,
+                )
+            )
+            assertEquals(LinkState.ERROR, transport.status.value.state)
+            assertEquals("PIN rejected by PC companion", transport.status.value.detail)
+        } finally {
+            transport.release()
+        }
     }
 }

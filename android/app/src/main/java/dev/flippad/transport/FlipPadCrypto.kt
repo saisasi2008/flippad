@@ -61,26 +61,28 @@ class FlipPadCryptoSession {
         } finally {
             sharedSecret.fill(0)
         }
-        txSeq.set(0)
         synchronized(rxWindowLock) {
             rxHighWater = 0
             rxWindowMask = 0L
         }
-        sessionKeySpec = try {
-            SecretKeySpec(derivedKey, "AES")
-        } finally {
-            derivedKey.fill(0)
+        synchronized(txCipherLock) {
+            txSeq.set(0)
+            sessionKeySpec = try {
+                SecretKeySpec(derivedKey, "AES")
+            } finally {
+                derivedKey.fill(0)
+            }
         }
     }
 
     fun encryptJson(payload: JSONObject): JSONObject {
-        val keySpec = sessionKeySpec ?: error("FlipPadCryptoSession not established")
-        val seq = txSeq.incrementAndGet()
-        require(seq > 0) { "TX sequence space exhausted; rekey required" }
         val iv = ByteArray(IV_LENGTH).also { random.nextBytes(it) }
-        val aad = ByteBuffer.allocate(4).putInt(seq).array()
-
+        val seq: Int
         val out = synchronized(txCipherLock) {
+            val keySpec = sessionKeySpec ?: error("FlipPadCryptoSession not established")
+            seq = txSeq.incrementAndGet()
+            require(seq > 0) { "TX sequence space exhausted; rekey required" }
+            val aad = ByteBuffer.allocate(4).putInt(seq).array()
             val cipher = txCipher ?: Cipher.getInstance("AES/GCM/NoPadding").also { txCipher = it }
             cipher.init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(TAG_BITS, iv))
             cipher.updateAAD(aad)
@@ -251,6 +253,10 @@ object ConnectUriParser {
         val lan = uri.getQueryParameter("lan").orEmpty().trim()
         val ts = uri.getQueryParameter("ts").orEmpty().trim()
         if (lan.isEmpty() && ts.isEmpty()) return null
+        val fp = uri.getQueryParameter("fp").orEmpty().trim()
+        val fpHexLen = fp.count { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        val fpValidChars = fp.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' }
+        if (fpHexLen < 16 || !fpValidChars) return null
         return ParsedConnectUri(
             hostName = uri.getQueryParameter("host").orEmpty().ifBlank { "FlipPad PC" },
             lanIp = lan,
@@ -258,7 +264,7 @@ object ConnectUriParser {
             port = uri.getQueryParameter("port")?.toIntOrNull()?.coerceIn(1, 65535) ?: 37284,
             webPort = uri.getQueryParameter("web")?.toIntOrNull()?.coerceIn(1, 65535) ?: 37285,
             pin = uri.getQueryParameter("pin").orEmpty().trim(),
-            fingerprint = uri.getQueryParameter("fp").orEmpty().trim(),
+            fingerprint = fp,
         )
     }
 }

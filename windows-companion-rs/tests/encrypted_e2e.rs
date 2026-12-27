@@ -137,10 +137,10 @@ async fn server_negotiates_ecdh_udp_session_auth_token_qr_and_devices() -> TestR
         assert_eq!(plain_reply["t"], "telemetry");
         assert_eq!(plain_reply["app"], "dry-run");
 
-        // Reconnect using persistent authToken WITHOUT PIN
-        let sock2 = UdpSocket::bind("127.0.0.1:0").await?;
-        let welcome2 = send_udp_and_recv(
-            &sock2,
+        // Plaintext downgrade (omitting pubKey for an ECDH-paired device) must be rejected.
+        let sock_downgrade = UdpSocket::bind("127.0.0.1:0").await?;
+        let downgraded = send_udp_and_recv(
+            &sock_downgrade,
             ports.udp,
             &json!({
                 "t": "hello",
@@ -151,7 +151,62 @@ async fn server_negotiates_ecdh_udp_session_auth_token_qr_and_devices() -> TestR
             }),
         )
         .await?;
+        assert_eq!(downgraded["pinOk"], false);
+
+        // Reconnect using persistent authToken + fresh ephemeral ECDH pubKey + rotateToken WITHOUT PIN.
+        let sock2 = UdpSocket::bind("127.0.0.1:0").await?;
+        let phone_session2 = EncryptedSession::new();
+        let welcome2 = send_udp_and_recv(
+            &sock2,
+            ports.udp,
+            &json!({
+                "t": "hello",
+                "name": "Test Phone",
+                "proto": 1,
+                "deviceId": "test-phone-1",
+                "authToken": auth_token,
+                "pubKey": phone_session2.public_key_spki_b64(),
+                "rotateToken": true,
+            }),
+        )
+        .await?;
         assert_eq!(welcome2["pinOk"], true);
+        let rotated_token = welcome2["authToken"]
+            .as_str()
+            .ok_or("missing rotated welcome.authToken")?;
+        assert_ne!(rotated_token, auth_token);
+
+        // Presenting the rotated token retires the old token immediately.
+        let sock3 = UdpSocket::bind("127.0.0.1:0").await?;
+        let phone_session3 = EncryptedSession::new();
+        let welcome3 = send_udp_and_recv(
+            &sock3,
+            ports.udp,
+            &json!({
+                "t": "hello",
+                "name": "Test Phone",
+                "proto": 1,
+                "deviceId": "test-phone-1",
+                "authToken": rotated_token,
+                "pubKey": phone_session3.public_key_spki_b64(),
+            }),
+        )
+        .await?;
+        assert_eq!(welcome3["pinOk"], true);
+        let stale_reply = send_udp_and_recv(
+            &sock3,
+            ports.udp,
+            &json!({
+                "t": "hello",
+                "name": "Test Phone",
+                "proto": 1,
+                "deviceId": "test-phone-1",
+                "authToken": auth_token,
+                "pubKey": EncryptedSession::new().public_key_spki_b64(),
+            }),
+        )
+        .await?;
+        assert_eq!(stale_reply["pinOk"], false);
 
         // 3. /api/devices lists and revokes paired device
         let dev_list = http_request(ports.web, "GET", "/api/devices", None).await?;

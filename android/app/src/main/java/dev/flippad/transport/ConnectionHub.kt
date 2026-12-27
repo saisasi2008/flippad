@@ -1,6 +1,7 @@
 package dev.flippad.transport
 
 import android.content.Context
+import android.hardware.usb.UsbAccessory
 import dev.flippad.bluetooth.BluetoothHidManager
 import dev.flippad.data.FlipPadPrefs
 import dev.flippad.data.HostProfile
@@ -32,8 +33,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/** Sub-mode under USB Cable transport: Direct AOA (no USB debugging) or legacy ADB TCP tunnel. */
+enum class UsbSubMode(val label: String) {
+    AOA("AOA (NO ADB)"),
+    ADB("ADB TUNNEL"),
+}
+
 /**
- * Single orchestrating hub uniting Bluetooth HID, Wi-Fi/Tailscale UDP, and USB-ADB TCP.
+ * Single orchestrating hub uniting Bluetooth HID, Wi-Fi/Tailscale UDP, and USB (AOA / ADB).
  * Forwards live link status, maintains a bounded 200-line diagnostics ring buffer, monitors
  * battery level, persists HostProfiles (TOFU fingerprints + authTokens), merges passive LAN
  * beacons, tracks foreground PC app telemetry for PerAppMacroProfiles, and guarantees Deck
@@ -154,6 +161,30 @@ class ConnectionHub(
         log = { appendLog("USB", it) },
     )
 
+    val usbAoa: UsbAoaTransport = UsbAoaTransport(
+        context = appContext,
+        onTelemetryReceived = { telemetry ->
+            val app = telemetry.app?.trim().orEmpty()
+            if (app.isNotEmpty()) {
+                _foregroundAppName.value = app
+                val matched = PerAppMacroProfiles.matchForProcess(app)
+                if (_activeAppProfile.value?.id != matched?.id) {
+                    _activeAppProfile.value = matched
+                    if (matched != null) {
+                        appendLog("DECK", "Auto-switched macro profile -> ${matched.label} ($app)")
+                    }
+                }
+            }
+        },
+        onClipboardReceived = { text ->
+            _pcClipboardText.value = text
+        },
+        log = { appendLog("USB-AOA", it) },
+    )
+
+    private val _usbSubMode = MutableStateFlow(UsbSubMode.AOA)
+    val usbSubMode: StateFlow<UsbSubMode> = _usbSubMode.asStateFlow()
+
     val pendingApproval: StateFlow<PendingPairApproval?> = wifi.pendingApproval
 
     val batteryMonitor: BatteryMonitor = BatteryMonitor(appContext)
@@ -171,14 +202,14 @@ class ConnectionHub(
     init {
         batteryMonitor.start()
         bluetooth.setLogCallback { appendLog("BT", it) }
-        // Start zero-Tailscale nearby PC discovery immediately so PCs appear in 1 tap.
-        wifi.startPassiveDiscovery(prefs.currentSettings().wifiPort)
-        appendLog("HUB", "ConnectionHub initialized (BT HID default + passive LAN discovery)")
+        // passive LAN beacons will start lazily when switching to WIFI_UDP.
+        appendLog("HUB", "ConnectionHub initialized (BT HID default)")
 
         // Forward status updates from whichever transport is currently active.
         scope.launch { bluetooth.status.collect { if (_activeMode.value == TransportMode.BLUETOOTH_HID) onStatusUpdate(it) } }
         scope.launch { wifi.status.collect { if (_activeMode.value == TransportMode.WIFI_UDP) onStatusUpdate(it) } }
-        scope.launch { usb.status.collect { if (_activeMode.value == TransportMode.USB_ADB) onStatusUpdate(it) } }
+        scope.launch { usb.status.collect { if (_activeMode.value == TransportMode.USB_ADB && _usbSubMode.value == UsbSubMode.ADB) onStatusUpdate(it) } }
+        scope.launch { usbAoa.status.collect { if (_activeMode.value == TransportMode.USB_ADB && _usbSubMode.value == UsbSubMode.AOA) onStatusUpdate(it) } }
 
         // Forward battery updates to the active transport whenever the level changes.
         scope.launch {
@@ -219,10 +250,50 @@ class ConnectionHub(
         }
     }
 
+    private fun activeUsbTransport(): FlipPadTransport = when (_usbSubMode.value) {
+        UsbSubMode.AOA -> usbAoa
+        UsbSubMode.ADB -> usb
+    }
+
     private fun activeTransport(): FlipPadTransport = when (_activeMode.value) {
         TransportMode.BLUETOOTH_HID -> bluetooth
         TransportMode.WIFI_UDP -> wifi
-        TransportMode.USB_ADB -> usb
+        TransportMode.USB_ADB -> activeUsbTransport()
+    }
+
+    fun setUsbSubMode(subMode: UsbSubMode) {
+        val prev = _usbSubMode.value
+        if (prev == subMode) return
+        when (prev) {
+            UsbSubMode.AOA -> usbAoa.disconnect()
+            UsbSubMode.ADB -> usb.disconnect()
+        }
+        _usbSubMode.value = subMode
+        if (_activeMode.value == TransportMode.USB_ADB) {
+            _status.value = activeUsbTransport().status.value
+        }
+        appendLog("HUB", "Switched USB sub-mode -> ${subMode.label}")
+    }
+
+    fun onUsbAccessoryAttached(accessory: UsbAccessory?) {
+        setUsbSubMode(UsbSubMode.AOA)
+        switchMode(TransportMode.USB_ADB)
+        if (accessory != null) {
+            usbAoa.onAccessoryAttached(accessory)
+        } else {
+            usbAoa.connect(null)
+        }
+    }
+
+    fun sendMotion(tsUs: Long, axG: Float, ayG: Float, azG: Float, gxDps: Float, gyDps: Float, gzDps: Float) {
+        when (_activeMode.value) {
+            TransportMode.WIFI_UDP -> wifi.sendMotion(tsUs, axG, ayG, azG, gxDps, gyDps, gzDps)
+            TransportMode.USB_ADB -> when (_usbSubMode.value) {
+                UsbSubMode.AOA -> usbAoa.sendMotion(tsUs, axG, ayG, azG, gxDps, gyDps, gzDps)
+                UsbSubMode.ADB -> usb.sendMotion(tsUs, axG, ayG, azG, gxDps, gyDps, gzDps)
+            }
+            TransportMode.BLUETOOTH_HID -> Unit
+        }
     }
 
     fun switchMode(newMode: TransportMode) {
@@ -231,14 +302,17 @@ class ConnectionHub(
         // Cleanly disconnect outgoing network transport so stale sessions never linger
         when (prevMode) {
             TransportMode.WIFI_UDP -> wifi.disconnect()
-            TransportMode.USB_ADB -> usb.disconnect()
+            TransportMode.USB_ADB -> {
+                usb.disconnect()
+                usbAoa.disconnect()
+            }
             TransportMode.BLUETOOTH_HID -> Unit
         }
         _activeMode.value = newMode
         _status.value = when (newMode) {
             TransportMode.BLUETOOTH_HID -> bluetooth.status.value
             TransportMode.WIFI_UDP -> wifi.status.value
-            TransportMode.USB_ADB -> usb.status.value
+            TransportMode.USB_ADB -> activeUsbTransport().status.value
         }
         if (newMode == TransportMode.WIFI_UDP) {
             wifi.startPassiveDiscovery(prefs.currentSettings().wifiPort)
@@ -338,7 +412,10 @@ class ConnectionHub(
     fun requestPcClipboard() {
         when (_activeMode.value) {
             TransportMode.WIFI_UDP -> wifi.requestPcClipboard()
-            TransportMode.USB_ADB -> usb.requestPcClipboard()
+            TransportMode.USB_ADB -> when (_usbSubMode.value) {
+                UsbSubMode.AOA -> usbAoa.requestPcClipboard()
+                UsbSubMode.ADB -> usb.requestPcClipboard()
+            }
             TransportMode.BLUETOOTH_HID -> Unit
         }
     }
@@ -347,7 +424,10 @@ class ConnectionHub(
         if (text.isEmpty()) return
         when (_activeMode.value) {
             TransportMode.WIFI_UDP -> wifi.pushPcClipboard(text)
-            TransportMode.USB_ADB -> usb.pushPcClipboard(text)
+            TransportMode.USB_ADB -> when (_usbSubMode.value) {
+                UsbSubMode.AOA -> usbAoa.pushPcClipboard(text)
+                UsbSubMode.ADB -> usb.pushPcClipboard(text)
+            }
             TransportMode.BLUETOOTH_HID -> Unit
         }
     }
@@ -379,7 +459,10 @@ class ConnectionHub(
         if (mode != TransportMode.BLUETOOTH_HID && DeckCommandFallback.isNativeSystemCommand(normalized)) {
             when (mode) {
                 TransportMode.WIFI_UDP -> wifi.sendSystemCommand(normalized)
-                TransportMode.USB_ADB -> usb.sendSystemCommand(normalized)
+                TransportMode.USB_ADB -> when (_usbSubMode.value) {
+                    UsbSubMode.AOA -> usbAoa.sendSystemCommand(normalized)
+                    UsbSubMode.ADB -> usb.sendSystemCommand(normalized)
+                }
                 TransportMode.BLUETOOTH_HID -> Unit
             }
             return
@@ -442,6 +525,7 @@ class ConnectionHub(
         batteryMonitor.stop()
         wifi.release()
         usb.release()
+        usbAoa.release()
         scope.cancel()
     }
 
