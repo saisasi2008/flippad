@@ -4462,7 +4462,7 @@ code{{font:500 12px/1.3 var(--mono);background:var(--ceramic-lo);border-radius:4
       <p class="back">Or return to <a href="{http_url}">HTTP Controller ({chrome_origin})</a> (touchpad, keyboard &amp; gamepad buttons work without HTTPS).</p>
     </div>
   </div>
-  <div class="engraved">flippad [v1.0.9]</div>
+  <div class="engraved">flippad [v1.0.10]</div>
 </div>
 </body>
 </html>

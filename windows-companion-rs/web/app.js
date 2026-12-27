@@ -1578,7 +1578,7 @@
           clearAlert();
           setStatus('ok', 'WEB');
           $('authBanner')?.classList.add('hidden');
-          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.9'})`;
+          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.10'})`;
           if ($('pairStatus')) $('pairStatus').textContent = status;
           logDiag('WS', status);
           send({ t: 'telemetry' });
@@ -1696,7 +1696,7 @@
       const info = await res.json();
       activeHostInfo = info;
       if ($('infoHost')) $('infoHost').textContent = info.hostName || '-';
-      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.9'}`;
+      if ($('infoOs')) $('infoOs').textContent = `${info.os || 'windows'} v${info.version || '1.0.10'}`;
       if ($('infoLan')) $('infoLan').textContent = (info.lanIps && info.lanIps.length) ? info.lanIps.join(', ') : '-';
       if ($('infoTs')) $('infoTs').textContent = info.tailscaleIp || 'Not detected';
       if ($('infoGamepad')) $('infoGamepad').textContent = info.vigem ? `ViGEmBus (${info.gamepadMode})` : `Keyboard (${info.gamepadMode})`;
@@ -1720,6 +1720,7 @@
     send({ t: 'key', mod, keys });
   }
 
+  let resetPadMatrix = () => {};
   function releaseAllInputs() {
     stopLinkCalibration();
     stopGyroAir(true);
@@ -1736,6 +1737,7 @@
     if (scrollStrip) scrollStrip.classList.remove('active');
     if (scrollThumb) scrollThumb.classList.add('hidden');
     if (reticleLayer) reticleLayer.replaceChildren();
+    resetPadMatrix();
     document.querySelectorAll('.tp-glow').forEach((g) => { g.style.opacity = '0'; });
     document.querySelectorAll('.steam-trackpad.active').forEach((p) => p.classList.remove('active'));
     activeDpadPointers.clear();
@@ -2124,16 +2126,229 @@
   let padMomentumTimer = null;
   let padLastVelY = 0, padLastScrollTs = 0;
 
-  function renderReticles() {
-    if (!reticleLayer) return;
-    reticleLayer.replaceChildren();
+  // Concept A: Phosphor Matrix OLED touch feedback (zero idle CPU, DPR-sharp, reduced-motion aware)
+  const padMatrixCanvas = $('padMatrixCanvas');
+  const padMatrixCtx = padMatrixCanvas ? padMatrixCanvas.getContext('2d') : null;
+  const MATRIX_PITCH = 14;
+  const matrixCells = new Map();
+  const matrixLastPos = new Map();
+  const matrixPulses = [];
+  let matrixRafId = 0;
+  let matrixLastTs = 0;
+  let matrixW = 0;
+  let matrixH = 0;
+  let matrixDpr = 1;
+  const matrixReducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)');
+
+  function resizePadMatrix() {
+    if (!padMatrixCanvas || !touchpad) return;
     const rect = touchpad.getBoundingClientRect();
-    for (const p of padPointers.values()) {
-      const ring = el('div', 'touch-reticle');
-      ring.style.left = `${p.x - rect.left}px`;
-      ring.style.top = `${p.y - rect.top}px`;
-      reticleLayer.appendChild(ring);
+    if (rect.width <= 0 || rect.height <= 0) return;
+    matrixW = rect.width;
+    matrixH = rect.height;
+    matrixDpr = Math.min(window.devicePixelRatio || 1, 2);
+    padMatrixCanvas.width = Math.round(rect.width * matrixDpr);
+    padMatrixCanvas.height = Math.round(rect.height * matrixDpr);
+    drawPadMatrix(performance.now(), 0);
+  }
+  if (typeof ResizeObserver === 'function' && touchpad) {
+    new ResizeObserver(resizePadMatrix).observe(touchpad);
+  }
+
+  function stampMatrixAt(lx, ly, radiusCells = 2, maxDist = 2.55) {
+    const gx = Math.round(lx / MATRIX_PITCH);
+    const gy = Math.round(ly / MATRIX_PITCH);
+    for (let oy = -radiusCells; oy <= radiusCells; oy++) {
+      for (let ox = -radiusCells; ox <= radiusCells; ox++) {
+        const d = Math.hypot(ox, oy);
+        if (d <= maxDist - 0.2) {
+          const key = `${gx + ox},${gy + oy}`;
+          const boost = Math.max(0, 1 - d / maxDist);
+          const prev = matrixCells.get(key) || 0;
+          if (boost > prev) matrixCells.set(key, boost);
+        }
+      }
     }
+  }
+
+  function stampMatrixSegment(from, to) {
+    if (!from) {
+      stampMatrixAt(to.x, to.y);
+      return;
+    }
+    const dist = Math.hypot(to.x - from.x, to.y - from.y);
+    const count = Math.max(1, Math.min(16, Math.floor(dist / (MATRIX_PITCH * 0.45))));
+    for (let i = 1; i <= count; i++) {
+      const t = i / count;
+      stampMatrixAt(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+    }
+  }
+
+  function ensureMatrixLoop() {
+    if (matrixRafId || !padMatrixCtx) return;
+    if (matrixReducedMotion && matrixReducedMotion.matches) {
+      drawPadMatrix(performance.now(), 0);
+      return;
+    }
+    matrixLastTs = 0;
+    matrixRafId = requestAnimationFrame(stepPadMatrix);
+  }
+
+  function drawPadMatrix(now, dtSec) {
+    if (!padMatrixCtx || !padMatrixCanvas) return;
+    if (matrixW <= 0 || matrixH <= 0) {
+      const rect = touchpad.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      matrixW = rect.width;
+      matrixH = rect.height;
+      matrixDpr = Math.min(window.devicePixelRatio || 1, 2);
+      padMatrixCanvas.width = Math.round(rect.width * matrixDpr);
+      padMatrixCanvas.height = Math.round(rect.height * matrixDpr);
+    }
+    const isRM = !!(matrixReducedMotion && matrixReducedMotion.matches);
+    const decay = isRM ? 0 : dtSec * 3.8;
+    const ctx = padMatrixCtx;
+    ctx.save();
+    ctx.scale(matrixDpr, matrixDpr);
+    ctx.clearRect(0, 0, matrixW, matrixH);
+
+    // Subtle OLED dot-matrix pixel wake fading white -> warm amber -> off (~260 ms)
+    for (const [key, energy] of matrixCells.entries()) {
+      const next = energy - decay;
+      if (next <= 0.02) {
+        matrixCells.delete(key);
+        continue;
+      }
+      matrixCells.set(key, next);
+      const comma = key.indexOf(',');
+      const px = Number(key.slice(0, comma)) * MATRIX_PITCH;
+      const py = Number(key.slice(comma + 1)) * MATRIX_PITCH;
+      const rad = 1.55 + 2.05 * next;
+      if (padDragLock) {
+        ctx.fillStyle = next > 0.72
+          ? `rgba(255, 90, 26, ${(0.95 * next).toFixed(3)})`
+          : `rgba(255, 191, 117, ${(0.70 * next).toFixed(3)})`;
+      } else if (next > 0.80) {
+        ctx.fillStyle = `rgba(255, 90, 26, ${next.toFixed(3)})`;
+      } else if (next > 0.50) {
+        ctx.fillStyle = `rgba(255, 191, 117, ${(0.76 * next).toFixed(3)})`;
+      } else {
+        ctx.fillStyle = `rgba(242, 242, 238, ${(0.64 * next).toFixed(3)})`;
+      }
+      ctx.beginPath();
+      ctx.arc(px, py, rad, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Pixel-snapped concentric tap/lift wave (16 discrete LEDs, 260 ms)
+    if (!isRM) {
+      for (let i = matrixPulses.length - 1; i >= 0; i--) {
+        const pl = matrixPulses[i];
+        const age = (now - pl.t) / 260;
+        if (age >= 1) {
+          matrixPulses.splice(i, 1);
+          continue;
+        }
+        const ringR = 14 + age * 44;
+        const dotR = 2.2 * (1 - age * 0.4);
+        ctx.fillStyle = pl.hold
+          ? `rgba(255, 90, 26, ${(0.68 * (1 - age)).toFixed(3)})`
+          : `rgba(242, 242, 238, ${(0.58 * (1 - age)).toFixed(3)})`;
+        const steps = 16;
+        for (let s = 0; s < steps; s++) {
+          const ang = (s / steps) * Math.PI * 2;
+          const sx = Math.round((pl.x + Math.cos(ang) * ringR) / MATRIX_PITCH) * MATRIX_PITCH;
+          const sy = Math.round((pl.y + Math.sin(ang) * ringR) / MATRIX_PITCH) * MATRIX_PITCH;
+          ctx.beginPath();
+          ctx.arc(sx, sy, dotR, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    // Razor-tiny domed amber pilot jewel directly under each active finger
+    if (padPointers.size > 0) {
+      const rect = touchpad.getBoundingClientRect();
+      for (const p of padPointers.values()) {
+        const lx = p.x - rect.left;
+        const ly = p.y - rect.top;
+        ctx.fillStyle = '#ff5a1a';
+        ctx.beginPath();
+        ctx.arc(lx, ly, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255, 191, 117, 0.94)';
+        ctx.beginPath();
+        ctx.arc(lx - 0.9, ly - 0.9, 1.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  function stepPadMatrix(ts) {
+    if (!matrixLastTs) matrixLastTs = ts;
+    const dtSec = Math.min(0.048, Math.max(0.001, (ts - matrixLastTs) / 1000));
+    matrixLastTs = ts;
+    drawPadMatrix(ts, dtSec);
+    if (padPointers.size > 0 || matrixCells.size > 0 || matrixPulses.length > 0) {
+      matrixRafId = requestAnimationFrame(stepPadMatrix);
+    } else {
+      matrixRafId = 0;
+      matrixLastTs = 0;
+    }
+  }
+
+  resetPadMatrix = () => {
+    matrixCells.clear();
+    matrixLastPos.clear();
+    matrixPulses.length = 0;
+    if (matrixRafId) {
+      cancelAnimationFrame(matrixRafId);
+      matrixRafId = 0;
+      matrixLastTs = 0;
+    }
+    if (padMatrixCtx && padMatrixCanvas) {
+      padMatrixCtx.setTransform(1, 0, 0, 1, 0, 0);
+      padMatrixCtx.clearRect(0, 0, padMatrixCanvas.width, padMatrixCanvas.height);
+    }
+  };
+
+  function fireMatrixLiftPulse(clientX, clientY, isHold) {
+    if (!touchpad) return;
+    if (matrixReducedMotion && matrixReducedMotion.matches) {
+      matrixCells.clear();
+      drawPadMatrix(performance.now(), 0);
+      return;
+    }
+    const rect = touchpad.getBoundingClientRect();
+    const lx = clientX - rect.left;
+    const ly = clientY - rect.top;
+    stampMatrixAt(lx, ly, 3, 3.4);
+    if (matrixPulses.length >= 4) matrixPulses.shift();
+    matrixPulses.push({ x: lx, y: ly, t: performance.now(), hold: !!isHold });
+    ensureMatrixLoop();
+  }
+
+  function renderReticles() {
+    if (!touchpad || !padMatrixCtx) return;
+    const rect = touchpad.getBoundingClientRect();
+    const isRM = !!(matrixReducedMotion && matrixReducedMotion.matches);
+    if (isRM) matrixCells.clear();
+    const liveIds = new Set();
+    for (const [id, p] of padPointers.entries()) {
+      liveIds.add(id);
+      const cur = { x: p.x - rect.left, y: p.y - rect.top };
+      if (isRM) {
+        stampMatrixAt(cur.x, cur.y);
+      } else {
+        stampMatrixSegment(matrixLastPos.get(id), cur);
+      }
+      matrixLastPos.set(id, cur);
+    }
+    for (const id of matrixLastPos.keys()) {
+      if (!liveIds.has(id)) matrixLastPos.delete(id);
+    }
+    ensureMatrixLoop();
   }
 
   function stopMomentum() {
@@ -2247,7 +2462,12 @@
 
   function endPadPointer(e) {
     if (!padPointers.has(e.pointerId)) return;
+    const lastPt = padPointers.get(e.pointerId);
+    const wasDragLock = padDragLock;
     padPointers.delete(e.pointerId);
+    if (padPointers.size === 0 && lastPt) {
+      fireMatrixLiftPulse(lastPt.x, lastPt.y, wasDragLock);
+    }
     renderReticles();
     if (padPointers.size > 0) return;
 
@@ -5619,6 +5839,6 @@
   }
 
   // ===== Boot =====
-  logDiag('INIT', 'FlipPad Web Controller v1.0.9 ready');
+  logDiag('INIT', 'FlipPad Web Controller v1.0.10 ready');
   refreshInfo().finally(() => connect(false));
 })();

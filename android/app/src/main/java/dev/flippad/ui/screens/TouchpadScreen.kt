@@ -121,16 +121,51 @@ fun TouchpadSurface(
     var dragHoldActive by remember { mutableStateOf(false) }
     var activePointers by remember { mutableIntStateOf(0) }
     val touchPoints = remember { mutableStateListOf<Offset>() }
-    val trailDots = remember { mutableStateListOf<Pair<Offset, Long>>() }
+    val matrixCells = remember { HashMap<Long, Float>(128) }
+    val matrixLastPos = remember { HashMap<Long, Offset>(4) }
     val tapPulses = remember { mutableStateListOf<Triple<Offset, Long, Boolean>>() }
-    var animNowNanos by remember { mutableStateOf(0L) }
-    var touchDownNanos by remember { mutableStateOf(0L) }
-    var wasTouching by remember { mutableStateOf(false) }
+    var matrixHasCells by remember { mutableStateOf(false) }
+    var matrixFrameTick by remember { mutableIntStateOf(0) }
     val reducedMotion = LocalReducedMotion.current
     var velLevelX by remember { mutableFloatStateOf(0f) }
     var velLevelY by remember { mutableFloatStateOf(0f) }
     val density = LocalDensity.current
     val threeFingerThresholdPx = remember(density) { with(density) { 56.dp.toPx() } }
+    val matrixPitchPx = remember(density) { with(density) { 14.dp.toPx() } }
+
+    fun packCellKey(gx: Int, gy: Int): Long =
+        (gx.toLong() shl 32) or (gy.toLong() and 0xFFFFFFFFL)
+
+    fun stampMatrixAt(pos: Offset, radiusCells: Int = 2, maxDist: Float = 2.55f) {
+        val gx = kotlin.math.round(pos.x / matrixPitchPx).toInt()
+        val gy = kotlin.math.round(pos.y / matrixPitchPx).toInt()
+        for (oy in -radiusCells..radiusCells) {
+            for (ox in -radiusCells..radiusCells) {
+                val d = hypot(ox.toFloat(), oy.toFloat())
+                if (d <= maxDist - 0.2f) {
+                    val key = packCellKey(gx + ox, gy + oy)
+                    val boost = (1f - d / maxDist).coerceIn(0f, 1f)
+                    val prev = matrixCells[key] ?: 0f
+                    if (boost > prev) matrixCells[key] = boost
+                }
+            }
+        }
+        matrixHasCells = true
+    }
+
+    fun stampMatrixSegment(from: Offset?, to: Offset) {
+        if (from == null) {
+            stampMatrixAt(to)
+            return
+        }
+        val dist = hypot(to.x - from.x, to.y - from.y)
+        val step = matrixPitchPx * 0.45f
+        val count = (dist / step).toInt().coerceIn(1, 16)
+        for (i in 1..count) {
+            val t = i.toFloat() / count.toFloat()
+            stampMatrixAt(Offset(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t))
+        }
+    }
 
     val latestSens by rememberUpdatedState(pointerSensitivity)
     val latestScrollSens by rememberUpdatedState(scrollSensitivity)
@@ -166,18 +201,25 @@ fun TouchpadSurface(
     }
 
     val hasActiveTouchAnim = !reducedMotion &&
-        (touchPoints.isNotEmpty() || trailDots.isNotEmpty() || tapPulses.isNotEmpty())
+        (touchPoints.isNotEmpty() || matrixHasCells || tapPulses.isNotEmpty())
     LaunchedEffect(hasActiveTouchAnim) {
-        if (!hasActiveTouchAnim) {
-            animNowNanos = 0L
-            return@LaunchedEffect
-        }
+        if (!hasActiveTouchAnim) return@LaunchedEffect
+        var lastNs = 0L
         while (true) {
             val now = withFrameNanos { it }
-            animNowNanos = now
-            trailDots.removeAll { (now - it.second) > 240_000_000L }
-            tapPulses.removeAll { (now - it.second) > 280_000_000L }
-            if (touchPoints.isEmpty() && trailDots.isEmpty() && tapPulses.isEmpty()) break
+            val dtSec = if (lastNs == 0L) 0.016f else ((now - lastNs).coerceIn(1_000_000L, 48_000_000L) / 1_000_000_000f)
+            lastNs = now
+            val decay = dtSec * 3.8f
+            val it = matrixCells.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                val next = entry.value - decay
+                if (next <= 0.02f) it.remove() else entry.setValue(next)
+            }
+            if (matrixCells.isEmpty()) matrixHasCells = false
+            tapPulses.removeAll { (now - it.second) > 260_000_000L }
+            matrixFrameTick += 1
+            if (touchPoints.isEmpty() && matrixCells.isEmpty() && tapPulses.isEmpty()) break
         }
     }
 
@@ -265,6 +307,11 @@ fun TouchpadSurface(
 
                             touchPoints.clear()
                             touchPoints.add(firstDown.position)
+                            matrixLastPos.clear()
+                            matrixLastPos[firstDown.id.value] = firstDown.position
+                            if (reducedMotion) matrixCells.clear()
+                            stampMatrixAt(firstDown.position)
+                            matrixFrameTick += 1
                             activePointers = 1
                             firstDown.consume()
 
@@ -275,21 +322,20 @@ fun TouchpadSurface(
                                     val pressed = event.changes.filter { it.pressed }
                                     activePointers = pressed.size
                                     touchPoints.clear()
-                                    val sampleNow = System.nanoTime()
-                                    if (!wasTouching && pressed.isNotEmpty()) {
-                                        touchDownNanos = sampleNow
-                                        wasTouching = true
-                                    }
-                                    pressed.forEach {
-                                        touchPoints.add(it.position)
-                                        if (!reducedMotion && pressed.size == 1) {
-                                            val lastDot = trailDots.lastOrNull()
-                                            if (lastDot == null || hypot(it.position.x - lastDot.first.x, it.position.y - lastDot.first.y) >= 8f) {
-                                                if (trailDots.size >= 14) trailDots.removeAt(0)
-                                                trailDots.add(it.position to sampleNow)
-                                            }
+                                    if (reducedMotion) matrixCells.clear()
+                                    val liveIds = HashSet<Long>(pressed.size)
+                                    pressed.forEach { change ->
+                                        touchPoints.add(change.position)
+                                        liveIds.add(change.id.value)
+                                        if (reducedMotion) {
+                                            stampMatrixAt(change.position)
+                                        } else {
+                                            stampMatrixSegment(matrixLastPos[change.id.value], change.position)
                                         }
+                                        matrixLastPos[change.id.value] = change.position
                                     }
+                                    matrixLastPos.keys.retainAll(liveIds)
+                                    if (reducedMotion) matrixFrameTick += 1
 
                                     if (pressed.isEmpty()) {
                                         gestureCompleted = true
@@ -424,10 +470,15 @@ fun TouchpadSurface(
                                 if (!reducedMotion && touchPoints.isNotEmpty()) {
                                     val liftNow = System.nanoTime()
                                     val lastPt = touchPoints.first()
+                                    stampMatrixAt(lastPt, radiusCells = 3, maxDist = 3.4f)
                                     if (tapPulses.size >= 4) tapPulses.removeAt(0)
                                     tapPulses.add(Triple(lastPt, liftNow, isDoubleTapDrag))
+                                } else if (reducedMotion) {
+                                    matrixCells.clear()
+                                    matrixHasCells = false
+                                    matrixFrameTick += 1
                                 }
-                                wasTouching = false
+                                matrixLastPos.clear()
                                 activePointers = 0
                                 touchPoints.clear()
                                 velLevelX = 0f
@@ -502,79 +553,55 @@ fun TouchpadSurface(
                         y += step
                     }
 
-                    // OLED phosphor trail dots (fades crisp white -> 0 over 240ms)
-                    val nowNs = if (animNowNanos > 0L) animNowNanos else System.nanoTime()
-                    if (!reducedMotion) {
-                        trailDots.forEach { (pt, tsNs) ->
-                            val age = ((nowNs - tsNs).coerceAtLeast(0L) / 240_000_000f).coerceIn(0f, 1f)
-                            val inv = 1f - age
-                            val r = (1.1f + 2.0f * inv).dp.toPx()
-                            val dotColor = if (dragHoldActive) {
-                                FlipPadColors.OledAmber.copy(alpha = 0.55f * inv * inv)
-                            } else {
-                                FlipPadColors.OledInk.copy(alpha = 0.52f * inv * inv)
-                            }
-                            drawCircle(dotColor, r, pt)
+                    // Concept A: Phosphor Matrix (discrete OLED LED pixels matching the VU columns)
+                    @Suppress("UNUSED_EXPRESSION")
+                    matrixFrameTick
+                    val pitch = matrixPitchPx
+                    val minDotR = 1.55.dp.toPx()
+                    val spanDotR = 2.05.dp.toPx()
+                    matrixCells.forEach { (key, energy) ->
+                        val gx = (key shr 32).toInt()
+                        val gy = key.toInt()
+                        val px = gx * pitch
+                        val py = gy * pitch
+                        val rad = minDotR + spanDotR * energy
+                        val col = when {
+                            dragHoldActive && energy > 0.72f -> FlipPadColors.LedAmberCore.copy(alpha = 0.95f * energy)
+                            dragHoldActive -> FlipPadColors.LedAmberSpec.copy(alpha = 0.70f * energy)
+                            energy > 0.80f -> FlipPadColors.LedAmberCore.copy(alpha = energy)
+                            energy > 0.50f -> FlipPadColors.LedAmberSpec.copy(alpha = 0.76f * energy)
+                            else -> FlipPadColors.OledInk.copy(alpha = 0.64f * energy)
                         }
+                        drawCircle(col, rad, Offset(px, py))
+                    }
 
-                        // Expanding hairline lift/tap pulse rings (280ms crisp shutter)
+                    // Pixel-snapped concentric tap/lift wave (16 discrete dots, 260 ms)
+                    if (!reducedMotion && tapPulses.isNotEmpty()) {
+                        val nowNs = System.nanoTime()
                         tapPulses.forEach { (pt, tsNs, isAmber) ->
-                            val age = ((nowNs - tsNs).coerceAtLeast(0L) / 280_000_000f).coerceIn(0f, 1f)
-                            val ease = 1f - (1f - age) * (1f - age) * (1f - age)
-                            val ringR = (14f + 22f * ease).dp.toPx()
-                            val ringColor = if (isAmber) FlipPadColors.OledAmber else FlipPadColors.OledInk
-                            drawCircle(
-                                color = ringColor.copy(alpha = 0.68f * (1f - ease)),
-                                radius = ringR,
-                                center = pt,
-                                style = Stroke(1.1.dp.toPx()),
-                            )
+                            val age = ((nowNs - tsNs).coerceAtLeast(0L) / 260_000_000f).coerceIn(0f, 1f)
+                            val ringR = (14f + 44f * age).dp.toPx()
+                            val dotR = 2.2.dp.toPx() * (1f - age * 0.4f)
+                            val baseCol = if (isAmber) FlipPadColors.LedAmberCore else FlipPadColors.OledInk
+                            val alpha = (if (isAmber) 0.68f else 0.58f) * (1f - age)
+                            val steps = 16
+                            for (i in 0 until steps) {
+                                val ang = (i.toDouble() / steps) * (Math.PI * 2.0)
+                                val sx = kotlin.math.round((pt.x + kotlin.math.cos(ang).toFloat() * ringR) / pitch) * pitch
+                                val sy = kotlin.math.round((pt.y + kotlin.math.sin(ang).toFloat() * ringR) / pitch) * pitch
+                                drawCircle(baseCol.copy(alpha = alpha), dotR, Offset(sx, sy))
+                            }
                         }
                     }
 
-                    // Active Meris-LVX instrument viewfinder reticle + domed amber LED contact dot
-                    val enterT = if (reducedMotion) 1f else {
-                        val raw = ((nowNs - touchDownNanos).coerceAtLeast(0L) / 140_000_000f).coerceIn(0f, 1f)
-                        1f - (1f - raw) * (1f - raw) * (1f - raw)
-                    }
+                    // Razor-tiny domed amber pilot jewel directly under each active fingertip
+                    val jewelR = 3.2.dp.toPx()
                     touchPoints.forEach { pt ->
-                        val reticleR = (8f + 9f * enterT).dp.toPx()
-                        val tickLen = 5.5.dp.toPx()
-                        val ringColor = if (dragHoldActive) FlipPadColors.OledAmber else FlipPadColors.OledInk
-                        // Subtle tight lens glow strictly around the tiny amber contact jewel
+                        drawCircle(FlipPadColors.LedAmberCore, jewelR, pt)
                         drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(
-                                    FlipPadColors.LedAmberCore.copy(alpha = if (dragHoldActive) 0.42f else 0.28f),
-                                    Color.Transparent,
-                                ),
-                                center = pt,
-                                radius = 14.dp.toPx(),
-                            ),
-                            radius = 14.dp.toPx(),
-                            center = pt,
-                        )
-                        // Crisp monochrome/amber viewfinder ring
-                        drawCircle(
-                            color = ringColor.copy(alpha = 0.82f * enterT),
-                            radius = reticleR,
-                            center = pt,
-                            style = Stroke(1.15.dp.toPx()),
-                        )
-                        // 4 precision orthogonal crosshair ticks around the ring
-                        val tickCol = ringColor.copy(alpha = 0.58f * enterT)
-                        val tickW = 1.dp.toPx()
-                        drawLine(tickCol, Offset(pt.x - reticleR - tickLen, pt.y), Offset(pt.x - reticleR + 1.5.dp.toPx(), pt.y), tickW)
-                        drawLine(tickCol, Offset(pt.x + reticleR - 1.5.dp.toPx(), pt.y), Offset(pt.x + reticleR + tickLen, pt.y), tickW)
-                        drawLine(tickCol, Offset(pt.x, pt.y - reticleR - tickLen), Offset(pt.x, pt.y - reticleR + 1.5.dp.toPx()), tickW)
-                        drawLine(tickCol, Offset(pt.x, pt.y + reticleR - 1.5.dp.toPx()), Offset(pt.x, pt.y + reticleR + tickLen), tickW)
-                        // Tiny domed incandescent amber LED center jewel + specular dot
-                        val dotR = 3.8.dp.toPx()
-                        drawCircle(FlipPadColors.LedAmberCore, dotR, pt)
-                        drawCircle(
-                            color = FlipPadColors.LedAmberSpec.copy(alpha = 0.92f),
-                            radius = dotR * 0.34f,
-                            center = Offset(pt.x - dotR * 0.28f, pt.y - dotR * 0.28f),
+                            color = FlipPadColors.LedAmberSpec.copy(alpha = 0.94f),
+                            radius = jewelR * 0.34f,
+                            center = Offset(pt.x - jewelR * 0.28f, pt.y - jewelR * 0.28f),
                         )
                     }
                 }
