@@ -11,6 +11,9 @@ import dev.flippad.domain.MacroPreset
 import dev.flippad.domain.TargetOs
 import dev.flippad.sensors.GyroFilterMode
 import dev.flippad.sensors.GyroSpace
+import dev.flippad.sensors.SteeringCurveType
+import dev.flippad.sensors.SteeringPlaneMode
+import dev.flippad.sensors.TiltFilterMode
 import dev.flippad.transport.DiscoveredHost
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -59,6 +62,178 @@ enum class GyroActivationMode(val label: String) {
     HOLD_L2_OR_R2("Hold L2/R2"),
 }
 
+/** Seven research-grounded racing gyro presets from `docs/gyro-racing-research.md` §6. */
+enum class RacingGyroPreset(val label: String) {
+    SIM("Sim"),
+    GT_FORZA("GT/Forza"),
+    F1("F1"),
+    ARCADE_KART("Arcade"),
+    DRIFT("Drift"),
+    TRUCK("Truck ±90°"),
+    BED_FLAT("Bed/Flat"),
+    CUSTOM("Custom"),
+}
+
+/** Applies exact tuning constants for [preset] without changing unrelated user settings. */
+fun applyRacingGyroPreset(base: FlipPadSettings, preset: RacingGyroPreset): FlipPadSettings =
+    when (preset) {
+        RacingGyroPreset.SIM -> base.copy(
+            racingGyroPreset = preset,
+            tiltSteeringPlane = SteeringPlaneMode.GRAVITY_HYBRID,
+            tiltVqfTauAccSec = 3.5f,
+            tiltAnchorTauGSec = 1.5f,
+            tiltMaxAngleDeg = 48f,
+            tiltDeadzoneDeg = 0.4f,
+            tiltCurveType = SteeringCurveType.S_CURVE,
+            tiltExponent = 1.35f,
+            tiltSCurveMix = 0.20f,
+            tiltAntiDeadzone = 0.0f,
+            tiltFilterMode = TiltFilterMode.GYRO_ONE_EURO,
+            tiltMinCutoffHz = 1.6f,
+            tiltBeta = 0.10f,
+            tiltMaxCutoffHz = 35.0f,
+            tiltTremorGateDps = 2.0f,
+            tiltRtcBoost = 1.8f,
+            tiltNotchEnabled = true,
+            tiltNotchFreqHz = 25.0f,
+            tiltNotchQ = 2.5f,
+            tiltLeadCompMs = 6.0f,
+        )
+        RacingGyroPreset.GT_FORZA -> base.copy(
+            racingGyroPreset = preset,
+            tiltSteeringPlane = SteeringPlaneMode.GRAVITY_HYBRID,
+            tiltVqfTauAccSec = 3.0f,
+            tiltAnchorTauGSec = 1.2f,
+            tiltMaxAngleDeg = 42f,
+            tiltDeadzoneDeg = 0.6f,
+            tiltCurveType = SteeringCurveType.POWER,
+            tiltExponent = 1.25f,
+            tiltSCurveMix = 0.0f,
+            tiltAntiDeadzone = 0.0f,
+            tiltFilterMode = TiltFilterMode.GYRO_ONE_EURO,
+            tiltMinCutoffHz = 1.8f,
+            tiltBeta = 0.12f,
+            tiltMaxCutoffHz = 38.0f,
+            tiltTremorGateDps = 2.0f,
+            tiltRtcBoost = 1.8f,
+            tiltNotchEnabled = true,
+            tiltNotchFreqHz = 25.0f,
+            tiltNotchQ = 2.5f,
+            tiltLeadCompMs = 6.0f,
+        )
+        RacingGyroPreset.F1 -> base.copy(
+            racingGyroPreset = preset,
+            tiltSteeringPlane = SteeringPlaneMode.GRAVITY_HYBRID,
+            tiltVqfTauAccSec = 3.0f,
+            tiltAnchorTauGSec = 1.2f,
+            tiltMaxAngleDeg = 34f,
+            tiltDeadzoneDeg = 0.3f,
+            tiltCurveType = SteeringCurveType.POWER,
+            tiltExponent = 1.05f,
+            tiltSCurveMix = 0.0f,
+            tiltAntiDeadzone = 0.0f,
+            tiltFilterMode = TiltFilterMode.GYRO_ONE_EURO,
+            tiltMinCutoffHz = 2.2f,
+            tiltBeta = 0.18f,
+            tiltMaxCutoffHz = 45.0f,
+            tiltTremorGateDps = 1.5f,
+            tiltRtcBoost = 2.0f,
+            tiltNotchEnabled = true,
+            tiltNotchFreqHz = 30.0f,
+            tiltNotchQ = 2.0f,
+            tiltLeadCompMs = 8.0f,
+        )
+        RacingGyroPreset.ARCADE_KART -> base.copy(
+            racingGyroPreset = preset,
+            tiltSteeringPlane = SteeringPlaneMode.GRAVITY_HYBRID,
+            tiltVqfTauAccSec = 2.0f,
+            tiltAnchorTauGSec = 0.8f,
+            tiltMaxAngleDeg = 36f,
+            tiltDeadzoneDeg = 1.5f,
+            tiltCurveType = SteeringCurveType.POWER,
+            tiltExponent = 1.15f,
+            tiltSCurveMix = 0.0f,
+            tiltAntiDeadzone = 0.0f,
+            tiltFilterMode = TiltFilterMode.GYRO_ONE_EURO,
+            tiltMinCutoffHz = 1.5f,
+            tiltBeta = 0.09f,
+            tiltMaxCutoffHz = 28.0f,
+            tiltTremorGateDps = 3.0f,
+            tiltRtcBoost = 1.5f,
+            tiltNotchEnabled = true,
+            tiltNotchFreqHz = 25.0f,
+            tiltNotchQ = 2.0f,
+            tiltLeadCompMs = 4.0f,
+        )
+        RacingGyroPreset.DRIFT -> base.copy(
+            racingGyroPreset = preset,
+            tiltSteeringPlane = SteeringPlaneMode.GRAVITY_HYBRID,
+            tiltVqfTauAccSec = 3.5f,
+            tiltAnchorTauGSec = 1.5f,
+            tiltMaxAngleDeg = 55f,
+            tiltDeadzoneDeg = 0.5f,
+            tiltCurveType = SteeringCurveType.POWER,
+            tiltExponent = 1.15f,
+            tiltSCurveMix = 0.0f,
+            tiltAntiDeadzone = 0.0f,
+            tiltFilterMode = TiltFilterMode.GYRO_ONE_EURO,
+            tiltMinCutoffHz = 2.0f,
+            tiltBeta = 0.16f,
+            tiltMaxCutoffHz = 45.0f,
+            tiltTremorGateDps = 2.0f,
+            tiltRtcBoost = 2.5f,
+            tiltNotchEnabled = true,
+            tiltNotchFreqHz = 25.0f,
+            tiltNotchQ = 2.5f,
+            tiltLeadCompMs = 8.0f,
+        )
+        RacingGyroPreset.TRUCK -> base.copy(
+            racingGyroPreset = preset,
+            tiltSteeringPlane = SteeringPlaneMode.GRAVITY_HYBRID,
+            tiltVqfTauAccSec = 3.0f,
+            tiltAnchorTauGSec = 1.5f,
+            tiltMaxAngleDeg = 90f,
+            tiltDeadzoneDeg = 0.8f,
+            tiltCurveType = SteeringCurveType.S_CURVE,
+            tiltExponent = 1.55f,
+            tiltSCurveMix = 0.30f,
+            tiltAntiDeadzone = 0.0f,
+            tiltFilterMode = TiltFilterMode.GYRO_ONE_EURO,
+            tiltMinCutoffHz = 1.2f,
+            tiltBeta = 0.06f,
+            tiltMaxCutoffHz = 24.0f,
+            tiltTremorGateDps = 2.5f,
+            tiltRtcBoost = 1.4f,
+            tiltNotchEnabled = true,
+            tiltNotchFreqHz = 25.0f,
+            tiltNotchQ = 2.5f,
+            tiltLeadCompMs = 0.0f,
+        )
+        RacingGyroPreset.BED_FLAT -> base.copy(
+            racingGyroPreset = preset,
+            tiltSteeringPlane = SteeringPlaneMode.FREE_AXIS_3D,
+            tiltVqfTauAccSec = 3.0f,
+            tiltAnchorTauGSec = 1.5f,
+            tiltMaxAngleDeg = 40f,
+            tiltDeadzoneDeg = 0.8f,
+            tiltCurveType = SteeringCurveType.POWER,
+            tiltExponent = 1.25f,
+            tiltSCurveMix = 0.0f,
+            tiltAntiDeadzone = 0.0f,
+            tiltFilterMode = TiltFilterMode.GYRO_ONE_EURO,
+            tiltMinCutoffHz = 1.6f,
+            tiltBeta = 0.10f,
+            tiltMaxCutoffHz = 32.0f,
+            tiltTremorGateDps = 2.0f,
+            tiltRtcBoost = 1.8f,
+            tiltNotchEnabled = true,
+            tiltNotchFreqHz = 25.0f,
+            tiltNotchQ = 2.5f,
+            tiltLeadCompMs = 4.0f,
+        )
+        RacingGyroPreset.CUSTOM -> base.copy(racingGyroPreset = preset)
+    }
+
 data class FlipPadSettings(
     val targetOs: TargetOs = TargetOs.WINDOWS,
     val descriptorProfile: HidDescriptorProfile = HidDescriptorProfile.COMBO_ALL,
@@ -80,13 +255,32 @@ data class FlipPadSettings(
     val gyroTriggerDampening: Float = 0.35f,
     val gyroClickFreeze: Boolean = true,
     val gamepadGyroMode: GamepadGyroMode = GamepadGyroMode.AIR_MOUSE,
+    val priorNonRacingGyroMode: GamepadGyroMode = GamepadGyroMode.AIR_MOUSE,
     val gyroActivationMode: GyroActivationMode = GyroActivationMode.TOGGLE,
     val gyroAutoSleepFlat: Boolean = false,
     val dsuStreamEnabled: Boolean = false,
-    val tiltMaxAngleDeg: Float = 38f,
-    val tiltDeadzoneDeg: Float = 1.5f,
-    val tiltAntiDeadzone: Float = 0.26f,
-    val tiltExponent: Float = 1.15f,
+    val racingGyroPreset: RacingGyroPreset = RacingGyroPreset.GT_FORZA,
+    val tiltMaxAngleDeg: Float = 42f,
+    val tiltDeadzoneDeg: Float = 0.6f,
+    val tiltAntiDeadzone: Float = 0.0f,
+    val tiltExponent: Float = 1.25f,
+    val tiltCurveType: SteeringCurveType = SteeringCurveType.POWER,
+    val tiltSCurveMix: Float = 0.0f,
+    val tiltInvertSteer: Boolean = false,
+    val tiltSteeringPlane: SteeringPlaneMode = SteeringPlaneMode.GRAVITY_HYBRID,
+    val tiltFilterMode: TiltFilterMode = TiltFilterMode.GYRO_ONE_EURO,
+    val tiltMinCutoffHz: Float = 1.8f,
+    val tiltBeta: Float = 0.12f,
+    val tiltMaxCutoffHz: Float = 38.0f,
+    val tiltTremorGateDps: Float = 2.0f,
+    val tiltRtcBoost: Float = 1.8f,
+    val tiltAnchorTauGSec: Float = 1.2f,
+    val tiltVqfTauAccSec: Float = 3.0f,
+    val tiltNotchEnabled: Boolean = true,
+    val tiltNotchFreqHz: Float = 25.0f,
+    val tiltNotchQ: Float = 2.5f,
+    val tiltLeadCompMs: Float = 6.0f,
+    val tiltConfigVersion: Int = CURRENT_TILT_CONFIG_VERSION,
     val switchSwapFaceButtons: Boolean = false,
     val chordIntervalMs: Long = ChordScheduler.DEFAULT_INTERVAL_MS,
     val hapticsEnabled: Boolean = true,
@@ -106,6 +300,7 @@ data class FlipPadSettings(
     val lastUpdateCheckMs: Long = 0L,
 ) {
     companion object {
+        const val CURRENT_TILT_CONFIG_VERSION = 2
         val DEFAULT_IME_QUICK_BAR_KEYS: List<String> = listOf(
             "Esc", "Tab", "Ctrl", "Alt", "Win",
             "Left", "Down", "Up", "Right",
@@ -481,10 +676,22 @@ class FlipPadPrefs(context: Context) {
         gyroSmoothThresholdDps = s.gyroSmoothThresholdDps.takeIf { it.isFinite() }?.coerceIn(0f, 40f) ?: 4.0f,
         gyroLeadCompMs = s.gyroLeadCompMs.takeIf { it.isFinite() }?.coerceIn(0f, 20f) ?: 0f,
         gyroTriggerDampening = s.gyroTriggerDampening.takeIf { it.isFinite() }?.coerceIn(0f, 0.9f) ?: 0.35f,
-        tiltMaxAngleDeg = s.tiltMaxAngleDeg.takeIf { it.isFinite() }?.coerceIn(15.0f, 90.0f) ?: 38f,
-        tiltDeadzoneDeg = s.tiltDeadzoneDeg.takeIf { it.isFinite() }?.coerceIn(0.0f, 15.0f) ?: 1.5f,
-        tiltAntiDeadzone = s.tiltAntiDeadzone.takeIf { it.isFinite() }?.coerceIn(0.0f, 0.45f) ?: 0.26f,
-        tiltExponent = s.tiltExponent.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.15f,
+        tiltMaxAngleDeg = s.tiltMaxAngleDeg.takeIf { it.isFinite() }?.coerceIn(15.0f, 90.0f) ?: 42f,
+        tiltDeadzoneDeg = s.tiltDeadzoneDeg.takeIf { it.isFinite() }?.coerceIn(0.0f, 15.0f) ?: 0.6f,
+        tiltAntiDeadzone = s.tiltAntiDeadzone.takeIf { it.isFinite() }?.coerceIn(0.0f, 0.45f) ?: 0.0f,
+        tiltExponent = s.tiltExponent.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.25f,
+        tiltSCurveMix = s.tiltSCurveMix.takeIf { it.isFinite() }?.coerceIn(0.0f, 1.0f) ?: 0.0f,
+        tiltMinCutoffHz = s.tiltMinCutoffHz.takeIf { it.isFinite() }?.coerceIn(0.5f, 10.0f) ?: 1.8f,
+        tiltBeta = s.tiltBeta.takeIf { it.isFinite() }?.coerceIn(0.0f, 0.5f) ?: 0.12f,
+        tiltMaxCutoffHz = s.tiltMaxCutoffHz.takeIf { it.isFinite() }?.coerceIn(8.0f, 60.0f) ?: 38.0f,
+        tiltTremorGateDps = s.tiltTremorGateDps.takeIf { it.isFinite() }?.coerceIn(0.0f, 10.0f) ?: 2.0f,
+        tiltRtcBoost = s.tiltRtcBoost.takeIf { it.isFinite() }?.coerceIn(1.0f, 3.5f) ?: 1.8f,
+        tiltAnchorTauGSec = s.tiltAnchorTauGSec.takeIf { it.isFinite() }?.coerceIn(0.3f, 5.0f) ?: 1.2f,
+        tiltVqfTauAccSec = s.tiltVqfTauAccSec.takeIf { it.isFinite() }?.coerceIn(1.0f, 8.0f) ?: 3.0f,
+        tiltNotchFreqHz = s.tiltNotchFreqHz.takeIf { it.isFinite() }?.coerceIn(10.0f, 45.0f) ?: 25.0f,
+        tiltNotchQ = s.tiltNotchQ.takeIf { it.isFinite() }?.coerceIn(0.5f, 8.0f) ?: 2.5f,
+        tiltLeadCompMs = s.tiltLeadCompMs.takeIf { it.isFinite() }?.coerceIn(0.0f, 12.0f) ?: 6.0f,
+        tiltConfigVersion = FlipPadSettings.CURRENT_TILT_CONFIG_VERSION,
         chordIntervalMs = ChordScheduler.clampInterval(s.chordIntervalMs),
         wifiPort = s.wifiPort.coerceIn(1, 65535),
         usbPort = s.usbPort.coerceIn(1, 65535),
@@ -514,13 +721,32 @@ class FlipPadPrefs(context: Context) {
         obj.put("gyroTriggerDampening", s.gyroTriggerDampening.toDouble())
         obj.put("gyroClickFreeze", s.gyroClickFreeze)
         obj.put("gamepadGyroMode", s.gamepadGyroMode.name)
+        obj.put("priorNonRacingGyroMode", s.priorNonRacingGyroMode.name)
         obj.put("gyroActivationMode", s.gyroActivationMode.name)
         obj.put("gyroAutoSleepFlat", s.gyroAutoSleepFlat)
         obj.put("dsuStreamEnabled", s.dsuStreamEnabled)
+        obj.put("racingGyroPreset", s.racingGyroPreset.name)
         obj.put("tiltMaxAngleDeg", s.tiltMaxAngleDeg.toDouble())
         obj.put("tiltDeadzoneDeg", s.tiltDeadzoneDeg.toDouble())
         obj.put("tiltAntiDeadzone", s.tiltAntiDeadzone.toDouble())
         obj.put("tiltExponent", s.tiltExponent.toDouble())
+        obj.put("tiltCurveType", s.tiltCurveType.name)
+        obj.put("tiltSCurveMix", s.tiltSCurveMix.toDouble())
+        obj.put("tiltInvertSteer", s.tiltInvertSteer)
+        obj.put("tiltSteeringPlane", s.tiltSteeringPlane.name)
+        obj.put("tiltFilterMode", s.tiltFilterMode.name)
+        obj.put("tiltMinCutoffHz", s.tiltMinCutoffHz.toDouble())
+        obj.put("tiltBeta", s.tiltBeta.toDouble())
+        obj.put("tiltMaxCutoffHz", s.tiltMaxCutoffHz.toDouble())
+        obj.put("tiltTremorGateDps", s.tiltTremorGateDps.toDouble())
+        obj.put("tiltRtcBoost", s.tiltRtcBoost.toDouble())
+        obj.put("tiltAnchorTauGSec", s.tiltAnchorTauGSec.toDouble())
+        obj.put("tiltVqfTauAccSec", s.tiltVqfTauAccSec.toDouble())
+        obj.put("tiltNotchEnabled", s.tiltNotchEnabled)
+        obj.put("tiltNotchFreqHz", s.tiltNotchFreqHz.toDouble())
+        obj.put("tiltNotchQ", s.tiltNotchQ.toDouble())
+        obj.put("tiltLeadCompMs", s.tiltLeadCompMs.toDouble())
+        obj.put("tiltConfigVersion", s.tiltConfigVersion)
         obj.put("switchSwapFaceButtons", s.switchSwapFaceButtons)
         obj.put("chordIntervalMs", s.chordIntervalMs)
         obj.put("hapticsEnabled", s.hapticsEnabled)
@@ -557,6 +783,28 @@ class FlipPadPrefs(context: Context) {
             defaults.imeQuickBarKeys
         }
 
+        val savedTiltVer = obj.optInt("tiltConfigVersion", 1)
+        val rawAntiDz = obj.optDouble("tiltAntiDeadzone", defaults.tiltAntiDeadzone.toDouble()).toFloat()
+        val rawMaxDeg = obj.optDouble("tiltMaxAngleDeg", defaults.tiltMaxAngleDeg.toDouble()).toFloat()
+        val rawDzDeg = obj.optDouble("tiltDeadzoneDeg", defaults.tiltDeadzoneDeg.toDouble()).toFloat()
+        val rawExp = obj.optDouble("tiltExponent", defaults.tiltExponent.toDouble()).toFloat()
+        // v1->v2 migration: replace legacy hardcoded 0.26 default with analog-clean 0.0 (keep custom values).
+        val migratedAntiDz = if (savedTiltVer < 2 && kotlin.math.abs(rawAntiDz - 0.26f) < 0.005f) {
+            0.0f
+        } else {
+            rawAntiDz
+        }
+        val legacyCustomCurve = savedTiltVer < 2 && (
+            kotlin.math.abs(rawMaxDeg - defaults.tiltMaxAngleDeg) > 0.5f ||
+                kotlin.math.abs(rawDzDeg - defaults.tiltDeadzoneDeg) > 0.1f ||
+                kotlin.math.abs(rawExp - defaults.tiltExponent) > 0.05f
+            )
+        val resolvedRacingPreset = if (legacyCustomCurve && obj.optString("racingGyroPreset").isBlank()) {
+            RacingGyroPreset.CUSTOM
+        } else {
+            enumOrDefault(obj.optString("racingGyroPreset"), defaults.racingGyroPreset)
+        }
+
         return sanitize(
             FlipPadSettings(
                 targetOs = enumOrDefault(obj.optString("targetOs"), defaults.targetOs),
@@ -579,13 +827,32 @@ class FlipPadPrefs(context: Context) {
                 gyroTriggerDampening = obj.optDouble("gyroTriggerDampening", defaults.gyroTriggerDampening.toDouble()).toFloat(),
                 gyroClickFreeze = obj.optBoolean("gyroClickFreeze", defaults.gyroClickFreeze),
                 gamepadGyroMode = enumOrDefault(obj.optString("gamepadGyroMode"), defaults.gamepadGyroMode),
+                priorNonRacingGyroMode = enumOrDefault(obj.optString("priorNonRacingGyroMode"), defaults.priorNonRacingGyroMode),
                 gyroActivationMode = enumOrDefault(obj.optString("gyroActivationMode"), defaults.gyroActivationMode),
                 gyroAutoSleepFlat = obj.optBoolean("gyroAutoSleepFlat", defaults.gyroAutoSleepFlat),
                 dsuStreamEnabled = obj.optBoolean("dsuStreamEnabled", defaults.dsuStreamEnabled),
-                tiltMaxAngleDeg = obj.optDouble("tiltMaxAngleDeg", defaults.tiltMaxAngleDeg.toDouble()).toFloat(),
-                tiltDeadzoneDeg = obj.optDouble("tiltDeadzoneDeg", defaults.tiltDeadzoneDeg.toDouble()).toFloat(),
-                tiltAntiDeadzone = obj.optDouble("tiltAntiDeadzone", defaults.tiltAntiDeadzone.toDouble()).toFloat(),
-                tiltExponent = obj.optDouble("tiltExponent", defaults.tiltExponent.toDouble()).toFloat(),
+                racingGyroPreset = resolvedRacingPreset,
+                tiltMaxAngleDeg = rawMaxDeg,
+                tiltDeadzoneDeg = rawDzDeg,
+                tiltAntiDeadzone = migratedAntiDz,
+                tiltExponent = rawExp,
+                tiltCurveType = enumOrDefault(obj.optString("tiltCurveType"), defaults.tiltCurveType),
+                tiltSCurveMix = obj.optDouble("tiltSCurveMix", defaults.tiltSCurveMix.toDouble()).toFloat(),
+                tiltInvertSteer = obj.optBoolean("tiltInvertSteer", defaults.tiltInvertSteer),
+                tiltSteeringPlane = enumOrDefault(obj.optString("tiltSteeringPlane"), defaults.tiltSteeringPlane),
+                tiltFilterMode = enumOrDefault(obj.optString("tiltFilterMode"), defaults.tiltFilterMode),
+                tiltMinCutoffHz = obj.optDouble("tiltMinCutoffHz", defaults.tiltMinCutoffHz.toDouble()).toFloat(),
+                tiltBeta = obj.optDouble("tiltBeta", defaults.tiltBeta.toDouble()).toFloat(),
+                tiltMaxCutoffHz = obj.optDouble("tiltMaxCutoffHz", defaults.tiltMaxCutoffHz.toDouble()).toFloat(),
+                tiltTremorGateDps = obj.optDouble("tiltTremorGateDps", defaults.tiltTremorGateDps.toDouble()).toFloat(),
+                tiltRtcBoost = obj.optDouble("tiltRtcBoost", defaults.tiltRtcBoost.toDouble()).toFloat(),
+                tiltAnchorTauGSec = obj.optDouble("tiltAnchorTauGSec", defaults.tiltAnchorTauGSec.toDouble()).toFloat(),
+                tiltVqfTauAccSec = obj.optDouble("tiltVqfTauAccSec", defaults.tiltVqfTauAccSec.toDouble()).toFloat(),
+                tiltNotchEnabled = obj.optBoolean("tiltNotchEnabled", defaults.tiltNotchEnabled),
+                tiltNotchFreqHz = obj.optDouble("tiltNotchFreqHz", defaults.tiltNotchFreqHz.toDouble()).toFloat(),
+                tiltNotchQ = obj.optDouble("tiltNotchQ", defaults.tiltNotchQ.toDouble()).toFloat(),
+                tiltLeadCompMs = obj.optDouble("tiltLeadCompMs", defaults.tiltLeadCompMs.toDouble()).toFloat(),
+                tiltConfigVersion = FlipPadSettings.CURRENT_TILT_CONFIG_VERSION,
                 switchSwapFaceButtons = obj.optBoolean("switchSwapFaceButtons", defaults.switchSwapFaceButtons),
                 chordIntervalMs = obj.optLong("chordIntervalMs", defaults.chordIntervalMs),
                 hapticsEnabled = obj.optBoolean("hapticsEnabled", defaults.hapticsEnabled),

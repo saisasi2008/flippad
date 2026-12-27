@@ -64,6 +64,36 @@ enum class FlickSnapMode(val divisions: Int) {
     SNAP_8(8),
 }
 
+/** Steering-plane extraction strategy for tilt steering. */
+enum class SteeringPlaneMode(val label: String) {
+    /** Integrates `-omega_corr,z` and smoothly anchors to gravity `atan2(gx, -gy) - theta0` with flatness & pitch-rate gates. */
+    GRAVITY_HYBRID("HYBRID"),
+    /** Direct gravity projection `atan2(gx, -gy) - theta0` blended smoothly to twist near horizontal. */
+    GRAVITY_WHEEL("WHEEL"),
+    /** Body-frame quaternion swing-twist around screen-normal Z with continuous unwrap (bed/reclined safe). */
+    FREE_AXIS_3D("3D FREE"),
+}
+
+/** Low-latency smoothing filter used for tilt steering angles. */
+enum class TiltFilterMode(val label: String) {
+    /** Gyro-velocity-driven 1st-order One-Euro filter with counter-steer / return-to-center boost. */
+    GYRO_ONE_EURO("1€ GYRO"),
+    /** Accela-inspired nonlinear deadzone/velocity spline smoothing (quiet straights, fast whips). */
+    ACCELA("ACCELA"),
+    /** Unfiltered calibrated steering angle. */
+    RAW("RAW"),
+}
+
+/** Steering response curve applied after inner deadzone normalization. */
+enum class SteeringCurveType(val label: String) {
+    /** Power / gamma curve `u^exponent`. */
+    POWER("POWER"),
+    /** Blended power + cubic Hermite S-curve `(1 - mix)*u^exp + mix*(u^2*(3 - 2u))`. */
+    S_CURVE("S-CURVE"),
+    /** Pure linear `u` (direct 1:1 wheel feel). */
+    LINEAR("LINEAR"),
+}
+
 /**
  * Discrete-time One-Euro Filter (Casiez, Roussel & Vogel, CHI 2012).
  * Uses low cutoff frequency during slow micro-movements to eliminate hand tremor,
@@ -287,6 +317,687 @@ class TieredSmoothingFilter2D(
 
     companion object {
         const val MAX_SAMPLES = 64
+    }
+}
+
+/**
+ * Causal zero-allocation Hampel / MAD outlier spike filter (Davies & Gather 1993).
+ *
+ * Excises single-sample chassis tap impulses without smearing energy into subsequent samples
+ * and without adding lookahead delay. Keeps raw values in the sliding window so genuine fast
+ * steps break through cleanly.
+ */
+class HampelFilter1D(
+    windowSize: Int = 5,
+    @Volatile var kappa: Float = 3.5f,
+    @Volatile var floor: Float = 0.14f,
+) {
+    private val n = windowSize.coerceIn(3, 9)
+    private val mid = n / 2
+    private val ring = FloatArray(n)
+    private val scratch = FloatArray(n)
+    private val devScratch = FloatArray(n)
+    private var head = 0
+    private var count = 0
+
+    fun filter(x: Float): Float {
+        if (!x.isFinite()) return if (count > 0) ring[(head - 1 + n) % n] else 0f
+        ring[head] = x
+        head = (head + 1) % n
+        if (count < n) {
+            count++
+            return x
+        }
+
+        for (i in 0 until n) scratch[i] = ring[i]
+        insertionSort(scratch, n)
+        val median = scratch[mid]
+
+        for (i in 0 until n) devScratch[i] = abs(ring[i] - median)
+        insertionSort(devScratch, n)
+        val mad = devScratch[mid]
+        val sigma = max(MAD_SCALE * mad, floor.coerceAtLeast(1e-5f))
+        return if (abs(x - median) > kappa.coerceAtLeast(1f) * sigma) median else x
+    }
+
+    fun reset() {
+        head = 0
+        count = 0
+        for (i in 0 until n) {
+            ring[i] = 0f
+            scratch[i] = 0f
+            devScratch[i] = 0f
+        }
+    }
+
+    private fun insertionSort(arr: FloatArray, len: Int) {
+        for (i in 1 until len) {
+            val key = arr[i]
+            var j = i - 1
+            while (j >= 0 && arr[j] > key) {
+                arr[j + 1] = arr[j]
+                j--
+            }
+            arr[j + 1] = key
+        }
+    }
+
+    companion object {
+        private const val MAD_SCALE = 1.4826f
+    }
+}
+
+/**
+ * Zero-allocation RBJ cookbook biquad notch filter (Direct Form II Transposed).
+ * Suppresses tap chassis resonance (~25 Hz) and aliased LRA haptic hum (170-230 Hz @ 200 Hz -> 30 Hz)
+ * with only ~2.5-3.0 ms phase lag inside the 1-4 Hz steering band.
+ */
+class BiquadNotchFilter(
+    @Volatile var centerHz: Float = 25.0f,
+    @Volatile var q: Float = 2.2f,
+) {
+    private var b0 = 1f
+    private var b1 = 0f
+    private var b2 = 0f
+    private var a1 = 0f
+    private var a2 = 0f
+    private var z1 = 0f
+    private var z2 = 0f
+    private var lastFs = -1f
+    private var lastF0 = -1f
+    private var lastQ = -1f
+    private var initialized = false
+
+    fun filter(x: Float, fsHz: Float): Float {
+        if (!x.isFinite()) return 0f
+        val fs = fsHz.takeIf { it.isFinite() }?.coerceIn(20f, 1000f) ?: return x
+        val f0 = centerHz.takeIf { it.isFinite() }?.coerceAtLeast(5f) ?: return x
+        // Nyquist safety guard: cleanly bypass when notch center approaches/exceeds Nyquist (e.g. 50/60 Hz fallback).
+        if (f0 >= 0.40f * fs) {
+            if (initialized) reset()
+            return x
+        }
+        val qVal = q.takeIf { it.isFinite() }?.coerceIn(0.5f, 12f) ?: 2.2f
+        if (abs(fs - lastFs) > 1.0f || abs(f0 - lastF0) > 0.25f || abs(qVal - lastQ) > 0.05f) {
+            updateCoeffs(f0, qVal, fs)
+        }
+        if (!initialized) {
+            z1 = (1f - b0) * x
+            z2 = (b2 - a2) * x
+            initialized = true
+            return x
+        }
+        val y = b0 * x + z1
+        z1 = b1 * x - a1 * y + z2
+        z2 = b2 * x - a2 * y
+        return if (y.isFinite()) y else x
+    }
+
+    fun reset() {
+        z1 = 0f
+        z2 = 0f
+        initialized = false
+    }
+
+    private fun updateCoeffs(f0: Float, qVal: Float, fs: Float) {
+        val w0 = (2.0 * PI * f0) / fs
+        val cosW0 = cos(w0)
+        val alpha = sin(w0) / (2.0 * qVal)
+        val invA0 = 1.0 / (1.0 + alpha)
+        b0 = invA0.toFloat()
+        b1 = (-2.0 * cosW0 * invA0).toFloat()
+        b2 = b0
+        a1 = b1
+        a2 = ((1.0 - alpha) * invA0).toFloat()
+        lastFs = fs
+        lastF0 = f0
+        lastQ = qVal
+    }
+}
+
+/**
+ * Zero-allocation 2nd-order Butterworth LPF (DF2T) with fixed-rate coefficient management
+ * used inside [Vqf6DFusion] for inertial-frame accel filtering and rest detection.
+ */
+private class FixedBw2LowPass3D(private var tauSec: Float) {
+    private var b0 = 1.0
+    private var b1 = 0.0
+    private var b2 = 0.0
+    private var a1 = 0.0
+    private var a2 = 0.0
+    private var coeffDt = -1.0
+    private var coeffTau = -1.0
+    private var z1x = 0.0; private var z2x = 0.0
+    private var z1y = 0.0; private var z2y = 0.0
+    private var z1z = 0.0; private var z2z = 0.0
+    private var sumX = 0.0; private var sumY = 0.0; private var sumZ = 0.0
+    private var warmTime = 0.0
+    private var warmCount = 0
+    private var initialized = false
+    var outX = 0f; private set
+    var outY = 0f; private set
+    var outZ = 0f; private set
+
+    fun setTau(nextTau: Float) {
+        tauSec = nextTau.coerceIn(0.05f, 30f)
+    }
+
+    fun filter(x: Float, y: Float, z: Float, dtSec: Float, nominalDtSec: Double, warmupSec: Double = 0.5) {
+        val tau = tauSec.toDouble()
+        if (coeffDt <= 0.0 || abs(nominalDtSec - coeffDt) / coeffDt > 0.12 || abs(tau - coeffTau) > 1e-3) {
+            updateCoeffs(tau, nominalDtSec)
+        }
+        val dx = x.toDouble(); val dy = y.toDouble(); val dz = z.toDouble()
+        if (!initialized) {
+            warmCount++
+            warmTime += dtSec.toDouble()
+            sumX += dx; sumY += dy; sumZ += dz
+            val mx = sumX / warmCount
+            val my = sumY / warmCount
+            val mz = sumZ / warmCount
+            outX = mx.toFloat(); outY = my.toFloat(); outZ = mz.toFloat()
+            if (warmTime >= warmupSec) {
+                z1x = (1.0 - b0) * mx; z2x = (b2 - a2) * mx
+                z1y = (1.0 - b0) * my; z2y = (b2 - a2) * my
+                z1z = (1.0 - b0) * mz; z2z = (b2 - a2) * mz
+                initialized = true
+            }
+            return
+        }
+        val yx = b0 * dx + z1x; z1x = b1 * dx - a1 * yx + z2x; z2x = b2 * dx - a2 * yx
+        val yy = b0 * dy + z1y; z1y = b1 * dy - a1 * yy + z2y; z2y = b2 * dy - a2 * yy
+        val yz = b0 * dz + z1z; z1z = b1 * dz - a1 * yz + z2z; z2z = b2 * dz - a2 * yz
+        outX = if (yx.isFinite()) yx.toFloat() else x
+        outY = if (yy.isFinite()) yy.toFloat() else y
+        outZ = if (yz.isFinite()) yz.toFloat() else z
+    }
+
+    fun reset() {
+        z1x = 0.0; z2x = 0.0
+        z1y = 0.0; z2y = 0.0
+        z1z = 0.0; z2z = 0.0
+        sumX = 0.0; sumY = 0.0; sumZ = 0.0
+        warmTime = 0.0
+        warmCount = 0
+        initialized = false
+        outX = 0f; outY = 0f; outZ = 0f
+    }
+
+    private fun updateCoeffs(tau: Double, dt: Double) {
+        val fc = (SQRT2 / (2.0 * PI * tau)).coerceIn(0.005, 0.42 / dt)
+        val k = kotlin.math.tan(PI * fc * dt)
+        val k2 = k * k
+        val norm = 1.0 / (1.0 + SQRT2 * k + k2)
+        b0 = k2 * norm
+        b1 = 2.0 * b0
+        b2 = b0
+        a1 = 2.0 * (k2 - 1.0) * norm
+        a2 = (1.0 - SQRT2 * k + k2) * norm
+        coeffDt = dt
+        coeffTau = tau
+    }
+
+    companion object {
+        private const val SQRT2 = 1.4142135623730951
+    }
+}
+
+/**
+ * Clean original Kotlin implementation of magnetic-free 6D IMU orientation & bias fusion
+ * based on Laidig & Seel (2023), *Information Fusion* 91:187-204 (arXiv:2203.17024).
+ *
+ * Units:
+ * - Gyroscope input `(wx, wy, wz)`: **rad/s** in screen-aligned frame S (+x right, +y up, +z out).
+ * - Accelerometer input `(ax, ay, az)`: **m/s²** in screen-aligned frame S (specific force, upward at rest).
+ * - Output quaternion `qSE`: `[w, x, y, z]` transforming vectors from S into 6D world frame E (+z up).
+ * - Output gravity unit vector `(gravDownX, gravDownY, gravDownZ)`: points **down** in frame S
+ *   (so upright phone has `(0, -1, 0)` and CW right turn gives `gravDownX > 0`).
+ *
+ * Handles variable Android callback rates safely by tracking smoothed `nominalDt` and only
+ * recomputing fixed-rate BW2 coefficients when rate shifts >12%.
+ */
+class Vqf6DFusion(
+    @Volatile var tauAccSec: Float = 3.0f,
+    private val restMinTSec: Float = 1.5f,
+    private val restThGyrRadS: Float = 2.0f * MotionMath.DEG_TO_RAD,
+    private val restThAccMs2: Float = 0.5f,
+    private val biasSigmaInitRadS: Float = 0.5f * MotionMath.DEG_TO_RAD,
+    private val biasSigmaRestRadS: Float = 0.03f * MotionMath.DEG_TO_RAD,
+    private val biasSigmaMotionRadS: Float = 0.10f * MotionMath.DEG_TO_RAD,
+    private val biasForgettingTimeSec: Float = 100.0f,
+    private val biasClipRadS: Float = 5.0f * MotionMath.DEG_TO_RAD,
+    private val disturbanceThreshMs2: Float = 3.5f,
+) {
+    // Strapdown gyro quaternion I <- S, and inclination correction E <- I
+    private var gqw = 1.0; private var gqx = 0.0; private var gqy = 0.0; private var gqz = 0.0
+    private var aqw = 1.0; private var aqx = 0.0; private var aqy = 0.0; private var aqz = 0.0
+
+    // Combined 6D orientation E <- S in [w, x, y, z]
+    val qSE = FloatArray(4).apply { this[0] = 1f }
+
+    // Downward gravity unit vector in screen frame S
+    var gravDownX: Float = 0f; private set
+    var gravDownY: Float = -1f; private set
+    var gravDownZ: Float = 0f; private set
+
+    // Bias-corrected angular rate in rad/s (screen frame S)
+    var corrWx: Float = 0f; private set
+    var corrWy: Float = 0f; private set
+    var corrWz: Float = 0f; private set
+
+    // Estimated 3-axis gyro bias in rad/s (screen frame S)
+    var biasX: Float = 0f; private set
+    var biasY: Float = 0f; private set
+    var biasZ: Float = 0f; private set
+
+    var isResting: Boolean = false; private set
+    var isInitialized: Boolean = false; private set
+
+    // Diagonal bias covariance P_i (rad/s)^2
+    private var pVarX = 0.0
+    private var pVarY = 0.0
+    private var pVarZ = 0.0
+
+    private val accInertialLp = FixedBw2LowPass3D(tauAccSec)
+    private val restGyrLp = FixedBw2LowPass3D(0.5f)
+    private val restAccLp = FixedBw2LowPass3D(0.5f)
+
+    private var nominalDt = 0.005
+    private var restTimerSec = 0f
+    private var elapsedSec = 0f
+    private var accFastInitDone = false
+    private var accLpValid = false
+    private var motionBiasAccumX = 0.0
+    private var motionBiasAccumY = 0.0
+    private var motionBiasAccumZ = 0.0
+    private var motionBiasDtSum = 0.0
+
+    init {
+        val p0 = (biasSigmaInitRadS.toDouble()) * (biasSigmaInitRadS.toDouble())
+        pVarX = p0; pVarY = p0; pVarZ = p0
+    }
+
+    fun setInitialBiasRadPerSec(bx: Float, by: Float, bz: Float) {
+        biasX = bx.takeIf { it.isFinite() }?.coerceIn(-biasClipRadS, biasClipRadS) ?: 0f
+        biasY = by.takeIf { it.isFinite() }?.coerceIn(-biasClipRadS, biasClipRadS) ?: 0f
+        biasZ = bz.takeIf { it.isFinite() }?.coerceIn(-biasClipRadS, biasClipRadS) ?: 0f
+    }
+
+    fun reset() {
+        gqw = 1.0; gqx = 0.0; gqy = 0.0; gqz = 0.0
+        aqw = 1.0; aqx = 0.0; aqy = 0.0; aqz = 0.0
+        qSE[0] = 1f; qSE[1] = 0f; qSE[2] = 0f; qSE[3] = 0f
+        gravDownX = 0f; gravDownY = -1f; gravDownZ = 0f
+        corrWx = 0f; corrWy = 0f; corrWz = 0f
+        accInertialLp.reset()
+        restGyrLp.reset()
+        restAccLp.reset()
+        restTimerSec = 0f
+        elapsedSec = 0f
+        nominalDt = 0.005
+        accFastInitDone = false
+        accLpValid = false
+        isResting = false
+        isInitialized = false
+        motionBiasAccumX = 0.0; motionBiasAccumY = 0.0; motionBiasAccumZ = 0.0
+        motionBiasDtSum = 0.0
+        val p0 = biasSigmaInitRadS.toDouble() * biasSigmaInitRadS.toDouble()
+        pVarX = p0; pVarY = p0; pVarZ = p0
+    }
+
+    fun update(
+        wxRawRadS: Float,
+        wyRawRadS: Float,
+        wzRawRadS: Float,
+        axMs2: Float,
+        ayMs2: Float,
+        azMs2: Float,
+        dtSec: Float,
+    ) {
+        if (!wxRawRadS.isFinite() || !wyRawRadS.isFinite() || !wzRawRadS.isFinite() ||
+            !axMs2.isFinite() || !ayMs2.isFinite() || !azMs2.isFinite() ||
+            !dtSec.isFinite() || dtSec <= 0f
+        ) {
+            return
+        }
+        val dt = dtSec.coerceIn(0.0005f, 0.05f)
+        val dtD = dt.toDouble()
+        if (!isInitialized) {
+            nominalDt = dtD
+            isInitialized = true
+        } else {
+            nominalDt += 0.05 * (dtD - nominalDt)
+        }
+        elapsedSec += dt
+
+        // 1. Subtract current gyro bias & integrate strapdown quaternion I <- S
+        val wx = wxRawRadS - biasX
+        val wy = wyRawRadS - biasY
+        val wz = wzRawRadS - biasZ
+        corrWx = wx; corrWy = wy; corrWz = wz
+
+        val wNorm = sqrt((wx * wx + wy * wy + wz * wz).toDouble())
+        val angle = wNorm * dtD
+        val dqw: Double; val dqx: Double; val dqy: Double; val dqz: Double
+        if (angle > 1e-6) {
+            val half = 0.5 * angle
+            val s = sin(half) / wNorm
+            dqw = cos(half); dqx = wx * s; dqy = wy * s; dqz = wz * s
+        } else {
+            dqw = 1.0; dqx = 0.5 * wx * dtD; dqy = 0.5 * wy * dtD; dqz = 0.5 * wz * dtD
+        }
+        val ngw = gqw * dqw - gqx * dqx - gqy * dqy - gqz * dqz
+        val ngx = gqw * dqx + gqx * dqw + gqy * dqz - gqz * dqy
+        val ngy = gqw * dqy - gqx * dqz + gqy * dqw + gqz * dqx
+        val ngz = gqw * dqz + gqx * dqy - gqy * dqx + gqz * dqw
+        val gn = sqrt(ngw * ngw + ngx * ngx + ngy * ngy + ngz * ngz).coerceAtLeast(1e-12)
+        gqw = ngw / gn; gqx = ngx / gn; gqy = ngy / gn; gqz = ngz / gn
+
+        // 2. Rest detection (sensor-frame BW2 reference @ tau=0.5s)
+        restGyrLp.filter(wxRawRadS, wyRawRadS, wzRawRadS, dt, nominalDt, warmupSec = 0.15)
+        restAccLp.filter(axMs2, ayMs2, azMs2, dt, nominalDt, warmupSec = 0.15)
+        val gDev = sqrt(
+            (wxRawRadS - restGyrLp.outX).let { it * it } +
+                (wyRawRadS - restGyrLp.outY).let { it * it } +
+                (wzRawRadS - restGyrLp.outZ).let { it * it }
+        )
+        val aDev = sqrt(
+            (axMs2 - restAccLp.outX).let { it * it } +
+                (ayMs2 - restAccLp.outY).let { it * it } +
+                (azMs2 - restAccLp.outZ).let { it * it }
+        )
+        val maxLpGyr = max(abs(restGyrLp.outX), max(abs(restGyrLp.outY), abs(restGyrLp.outZ)))
+        if (elapsedSec > 0.15f && gDev < restThGyrRadS && aDev < restThAccMs2 && maxLpGyr < biasClipRadS) {
+            restTimerSec += dt
+        } else {
+            restTimerSec = 0f
+        }
+        isResting = restTimerSec >= restMinTSec
+
+        // 3. Rotate specific force into inertial frame I and BW2 low-pass filter (disturbance gated)
+        val aNorm = sqrt((axMs2 * axMs2 + ayMs2 * ayMs2 + azMs2 * azMs2).toDouble())
+        val disturbed = abs(aNorm - ShoeGlrtDetector.STANDARD_GRAVITY.toDouble()) > disturbanceThreshMs2.toDouble()
+        if (aNorm > 1.0) {
+            val ax = axMs2.toDouble(); val ay = ayMs2.toDouble(); val az = azMs2.toDouble()
+            // Rotate v by gq: v' = v + 2*w*(q_v x v) + 2*(q_v x (q_v x v))
+            val cx1 = gqy * az - gqz * ay
+            val cy1 = gqz * ax - gqx * az
+            val cz1 = gqx * ay - gqy * ax
+            val cx2 = gqy * cz1 - gqz * cy1
+            val cy2 = gqz * cx1 - gqx * cz1
+            val cz2 = gqx * cy1 - gqy * cx1
+            val aix = (ax + 2.0 * (gqw * cx1 + cx2)).toFloat()
+            val aiy = (ay + 2.0 * (gqw * cy1 + cy2)).toFloat()
+            val aiz = (az + 2.0 * (gqw * cz1 + cz2)).toFloat()
+
+            // Fast startup convergence on initial samples; freeze/slow LP during violent linear shocks
+            val effectiveTau = when {
+                !accFastInitDone && elapsedSec < 0.5f -> 0.25f
+                disturbed && accLpValid -> (tauAccSec * 4.0f).coerceAtLeast(10f)
+                else -> tauAccSec
+            }
+            if (elapsedSec >= 0.5f) accFastInitDone = true
+            accInertialLp.setTau(effectiveTau)
+            if (!disturbed || !accLpValid) {
+                accInertialLp.filter(aix, aiy, aiz, dt, nominalDt, warmupSec = 0.5)
+                accLpValid = true
+            }
+        }
+
+        // 4. Trig-free inclination correction into world frame E (+z vertical up)
+        var deltaEx = 0.0
+        var deltaEy = 0.0
+        if (accLpValid) {
+            val lpx = accInertialLp.outX.toDouble()
+            val lpy = accInertialLp.outY.toDouble()
+            val lpz = accInertialLp.outZ.toDouble()
+            val lpNorm = sqrt(lpx * lpx + lpy * lpy + lpz * lpz)
+            if (lpNorm > 1.0) {
+                val c1x = aqy * lpz - aqz * lpy
+                val c1y = aqz * lpx - aqx * lpz
+                val c1z = aqx * lpy - aqy * lpx
+                val c2x = aqy * c1z - aqz * c1y
+                val c2y = aqz * c1x - aqx * c1z
+                val c2z = aqx * c1y - aqy * c1x
+                val aex = (lpx + 2.0 * (aqw * c1x + c2x)) / lpNorm
+                val aey = (lpy + 2.0 * (aqw * c1y + c2y)) / lpNorm
+                val aez = (lpz + 2.0 * (aqw * c1z + c2z)) / lpNorm
+
+                val qwCorr: Double
+                val qxCorr: Double
+                val qyCorr: Double
+                if (aez <= -0.999999) {
+                    qwCorr = 0.0; qxCorr = 1.0; qyCorr = 0.0
+                } else {
+                    qwCorr = sqrt(max(0.0, 0.5 * (aez + 1.0)))
+                    val inv2w = 0.5 / qwCorr.coerceAtLeast(1e-6)
+                    qxCorr = aey * inv2w
+                    qyCorr = -aex * inv2w
+                }
+                val naw = qwCorr * aqw - qxCorr * aqx - qyCorr * aqy
+                val nax = qwCorr * aqx + qxCorr * aqw + qyCorr * aqz
+                val nay = qwCorr * aqy - qxCorr * aqz + qyCorr * aqw
+                val naz = qwCorr * aqz + qxCorr * aqy - qyCorr * aqx
+                val an = sqrt(naw * naw + nax * nax + nay * nay + naz * naz).coerceAtLeast(1e-12)
+                aqw = naw / an; aqx = nax / an; aqy = nay / an; aqz = naz / an
+
+                // Inclination correction angle vector (E frame) for motion bias observation
+                deltaEx = 2.0 * qxCorr
+                deltaEy = 2.0 * qyCorr
+            }
+        }
+
+        // 5. Combined 6D quaternion qSE = aq * gq
+        val cw = aqw * gqw - aqx * gqx - aqy * gqy - aqz * gqz
+        val cx = aqw * gqx + aqx * gqw + aqy * gqz - aqz * gqy
+        val cy = aqw * gqy - aqx * gqz + aqy * gqw + aqz * gqx
+        val cz = aqw * gqz + aqx * gqy - aqy * gqx + aqz * gqw
+        val cn = sqrt(cw * cw + cx * cx + cy * cy + cz * cz).coerceAtLeast(1e-12)
+        val sw = cw / cn; val sx = cx / cn; val sy = cy / cn; val sz = cz / cn
+        qSE[0] = sw.toFloat(); qSE[1] = sx.toFloat(); qSE[2] = sy.toFloat(); qSE[3] = sz.toFloat()
+
+        // Gravity unit vector pointing DOWN in screen frame S: qSE* * [0, 0, -1] * qSE
+        val gxDown = -2.0 * (sx * sz - sw * sy)
+        val gyDown = -2.0 * (sy * sz + sw * sx)
+        val gzDown = -(sw * sw - sx * sx - sy * sy + sz * sz)
+        val gdn = sqrt(gxDown * gxDown + gyDown * gyDown + gzDown * gzDown).coerceAtLeast(1e-6)
+        gravDownX = (gxDown / gdn).toFloat()
+        gravDownY = (gyDown / gdn).toFloat()
+        gravDownZ = (gzDown / gdn).toFloat()
+
+        // 6. Dual-mode Kalman gyro bias estimation (process noise + rest update + motion update)
+        val qStep = ((biasSigmaMotionRadS * biasSigmaMotionRadS).toDouble() / biasForgettingTimeSec.toDouble()) * dtD
+        pVarX += qStep; pVarY += qStep; pVarZ += qStep
+
+        if (isResting) {
+            val rVar = biasSigmaRestRadS.toDouble() * biasSigmaRestRadS.toDouble()
+            val ex = (restGyrLp.outX - biasX).toDouble().coerceIn(-biasClipRadS.toDouble(), biasClipRadS.toDouble())
+            val ey = (restGyrLp.outY - biasY).toDouble().coerceIn(-biasClipRadS.toDouble(), biasClipRadS.toDouble())
+            val ez = (restGyrLp.outZ - biasZ).toDouble().coerceIn(-biasClipRadS.toDouble(), biasClipRadS.toDouble())
+            val kx = pVarX / (pVarX + rVar)
+            val ky = pVarY / (pVarY + rVar)
+            val kz = pVarZ / (pVarZ + rVar)
+            biasX = (biasX + kx * ex).toFloat().coerceIn(-biasClipRadS, biasClipRadS)
+            biasY = (biasY + ky * ey).toFloat().coerceIn(-biasClipRadS, biasClipRadS)
+            biasZ = (biasZ + kz * ez).toFloat().coerceIn(-biasClipRadS, biasClipRadS)
+            pVarX *= (1.0 - kx)
+            pVarY *= (1.0 - ky)
+            pVarZ *= (1.0 - kz)
+            // Reset motion bias accumulator while resting
+            motionBiasAccumX = 0.0; motionBiasAccumY = 0.0; motionBiasAccumZ = 0.0
+            motionBiasDtSum = 0.0
+        } else if (accFastInitDone && !disturbed) {
+            // Project inclination correction rate (-deltaE / dt) back into sensor frame S:
+            // qSE* * [0, -deltaEx, -deltaEy, 0] * qSE
+            val rx = -deltaEx / dtD
+            val ry = -deltaEy / dtD
+            val c1x = (-sy) * 0.0 - (-sz) * ry
+            val c1y = (-sz) * rx - (-sx) * 0.0
+            val c1z = (-sx) * ry - (-sy) * rx
+            val c2x = (-sy) * c1z - (-sz) * c1y
+            val c2y = (-sz) * c1x - (-sx) * c1z
+            val c2z = (-sx) * c1y - (-sy) * c1x
+            val bMeasSx = rx + 2.0 * (sw * c1x + c2x)
+            val bMeasSy = ry + 2.0 * (sw * c1y + c2y)
+            val bMeasSz = 2.0 * (sw * c1z + c2z)
+
+            motionBiasAccumX += bMeasSx * dtD
+            motionBiasAccumY += bMeasSy * dtD
+            motionBiasAccumZ += bMeasSz * dtD
+            motionBiasDtSum += dtD
+
+            if (motionBiasDtSum >= 0.10) {
+                // Only observe components orthogonal to gravity (unobservable vertical axis protected!)
+                val invSum = 1.0 / motionBiasDtSum
+                val errX = (motionBiasAccumX * invSum).coerceIn(-biasClipRadS.toDouble(), biasClipRadS.toDouble())
+                val errY = (motionBiasAccumY * invSum).coerceIn(-biasClipRadS.toDouble(), biasClipRadS.toDouble())
+                val errZ = (motionBiasAccumZ * invSum).coerceIn(-biasClipRadS.toDouble(), biasClipRadS.toDouble())
+                val obsX = (1.0 - (gxDown / gdn) * (gxDown / gdn)).coerceIn(0.0, 1.0)
+                val obsY = (1.0 - (gyDown / gdn) * (gyDown / gdn)).coerceIn(0.0, 1.0)
+                val obsZ = (1.0 - (gzDown / gdn) * (gzDown / gdn)).coerceIn(0.0, 1.0)
+                val rMotion = (biasSigmaMotionRadS.toDouble() * biasSigmaMotionRadS.toDouble()) * 16.0
+                val kx = (obsX * pVarX) / (obsX * pVarX + rMotion)
+                val ky = (obsY * pVarY) / (obsY * pVarY + rMotion)
+                val kz = (obsZ * pVarZ) / (obsZ * pVarZ + rMotion)
+                biasX = (biasX + kx * errX).toFloat().coerceIn(-biasClipRadS, biasClipRadS)
+                biasY = (biasY + ky * errY).toFloat().coerceIn(-biasClipRadS, biasClipRadS)
+                biasZ = (biasZ + kz * errZ).toFloat().coerceIn(-biasClipRadS, biasClipRadS)
+                pVarX *= (1.0 - kx * 0.5)
+                pVarY *= (1.0 - ky * 0.5)
+                pVarZ *= (1.0 - kz * 0.5)
+                motionBiasAccumX = 0.0; motionBiasAccumY = 0.0; motionBiasAccumZ = 0.0
+                motionBiasDtSum = 0.0
+            }
+        }
+    }
+}
+
+/**
+ * Gyro-velocity-driven 1st-order One-Euro Filter with counter-steer / return-to-center asymmetry.
+ *
+ * Eliminates both the 80 ms derivative LPF delay and DF2T biquad state-bump transients by driving
+ * `fc = clamp((minCutoffHz + beta * max(0, |omegaSteer| - tremorGateDps)) * gAsym, minCutoffHz, maxCutoffHz)`
+ * directly from MEMS angular velocity `omegaSteer = -omega_corr,z` (deg/s).
+ * Boosts cutoff by [rtcBoost] (1.5x-2.5x) when moving toward center or reversing sign.
+ */
+class GyroOneEuroFilter1D(
+    @Volatile var minCutoffHz: Float = 1.8f,
+    @Volatile var beta: Float = 0.12f,
+    @Volatile var maxCutoffHz: Float = 38.0f,
+    @Volatile var tremorGateDps: Float = 2.0f,
+    @Volatile var rtcBoost: Float = 1.8f,
+) {
+    private var yPrev = 0f
+    private var dEst = 0f
+    private var initialized = false
+
+    fun filter(angleDeg: Float, omegaSteerDps: Float, dtSec: Float): Float {
+        if (!angleDeg.isFinite()) return yPrev
+        if (!initialized) {
+            yPrev = angleDeg
+            dEst = 0f
+            initialized = true
+            return angleDeg
+        }
+        if (!dtSec.isFinite() || dtSec <= 0f) return yPrev
+        val dt = dtSec.coerceIn(0.0005f, 0.2f)
+
+        val omega = if (omegaSteerDps.isFinite()) {
+            omegaSteerDps
+        } else {
+            val rawD = (angleDeg - yPrev) / dt
+            val aD = alpha(12f, dt)
+            dEst = aD * rawD + (1f - aD) * dEst
+            dEst
+        }
+        val gate = tremorGateDps.takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 2.0f
+        val omegaEff = max(0f, abs(omega) - gate)
+        val isCounterSteer = (yPrev * omega < 0f) && (abs(omega) > COUNTER_STEER_THRESHOLD_DPS)
+        val asym = if (isCounterSteer) rtcBoost.takeIf { it.isFinite() }?.coerceIn(1.0f, 4.0f) ?: 1.0f else 1.0f
+
+        val fcLow = minCutoffHz.takeIf { it.isFinite() }?.coerceAtLeast(0.25f) ?: 1.8f
+        val fcHigh = max(fcLow, maxCutoffHz.takeIf { it.isFinite() } ?: 38.0f)
+        val betaVal = beta.takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0.12f
+        val fc = ((fcLow + betaVal * omegaEff) * asym).coerceIn(fcLow, fcHigh)
+        val a = alpha(fc, dt)
+        val y = a * angleDeg + (1f - a) * yPrev
+        yPrev = if (y.isFinite()) y else angleDeg
+        return yPrev
+    }
+
+    fun reset(initialDeg: Float = 0f) {
+        yPrev = if (initialDeg.isFinite()) initialDeg else 0f
+        dEst = 0f
+        initialized = false
+    }
+
+    private fun alpha(cutoffHz: Float, dtSec: Float): Float {
+        val tau = 1f / (2f * PI.toFloat() * cutoffHz.coerceAtLeast(1e-3f))
+        return (1f / (1f + tau / dtSec)).coerceIn(0f, 1f)
+    }
+
+    companion object {
+        private const val COUNTER_STEER_THRESHOLD_DPS = 8.0f
+    }
+}
+
+/**
+ * Accela-inspired nonlinear deadzone/velocity spline steering filter (opentrack ISC concept).
+ * Holds micro-tremor rock-still near zero error while snapping rapidly on fast counter-steer whips.
+ * Single-tick step is strictly capped to `|err|` so overshoot is impossible.
+ */
+class AccelaSteeringFilter1D(
+    @Volatile var smoothing: Float = 1.5f,
+    @Volatile var deadzoneDeg: Float = 0.05f,
+    @Volatile var rtcBoost: Float = 1.8f,
+) {
+    private var yPrev = 0f
+    private var initialized = false
+
+    fun filter(targetDeg: Float, dtSec: Float): Float {
+        if (!targetDeg.isFinite()) return yPrev
+        if (!initialized) {
+            yPrev = targetDeg
+            initialized = true
+            return targetDeg
+        }
+        if (!dtSec.isFinite() || dtSec <= 0f) return yPrev
+        val dt = dtSec.coerceIn(0.0005f, 0.2f)
+        val err = targetDeg - yPrev
+        val absErr = abs(err)
+        val dz = deadzoneDeg.takeIf { it.isFinite() }?.coerceIn(0f, 1.0f) ?: 0.05f
+        if (absErr <= dz) return yPrev
+
+        val sm = smoothing.takeIf { it.isFinite() }?.coerceIn(0.1f, 4.0f) ?: 1.5f
+        val scaled = (absErr - dz) / sm
+        val baseRate = evalSpline(scaled)
+        val asym = if (yPrev * err < 0f) rtcBoost.takeIf { it.isFinite() }?.coerceIn(1.0f, 4.0f) ?: 1.0f else 1.0f
+        val step = min(absErr, baseRate * asym * dt)
+        yPrev += sign(err) * step
+        return yPrev
+    }
+
+    fun reset(initialDeg: Float = 0f) {
+        yPrev = if (initialDeg.isFinite()) initialDeg else 0f
+        initialized = false
+    }
+
+    private fun evalSpline(x: Float): Float {
+        if (x <= 0f) return 0f
+        for (i in 1 until KNOT_X.size) {
+            if (x <= KNOT_X[i]) {
+                val t = (x - KNOT_X[i - 1]) / (KNOT_X[i] - KNOT_X[i - 1])
+                return KNOT_Y[i - 1] + t * (KNOT_Y[i] - KNOT_Y[i - 1])
+            }
+        }
+        val last = KNOT_X.lastIndex
+        val slope = (KNOT_Y[last] - KNOT_Y[last - 1]) / (KNOT_X[last] - KNOT_X[last - 1])
+        return KNOT_Y[last] + (x - KNOT_X[last]) * slope
+    }
+
+    companion object {
+        private val KNOT_X = floatArrayOf(0f, 0.5f, 1.0f, 1.5f, 2.5f, 5.0f, 8.0f, 9.0f)
+        private val KNOT_Y = floatArrayOf(0f, 0.4f, 1.5f, 8.0f, 35.0f, 100.0f, 200.0f, 300.0f)
     }
 }
 
@@ -1400,26 +2111,91 @@ object MotionMath {
     }
 
     /**
-     * Step-free rescaled deadzone + response curve + game anti-deadzone compensation for
+     * Smooth cubic Hermite interpolation on `[edge0, edge1]`.
+     */
+    fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+        if (!x.isFinite()) return 0f
+        val span = (edge1 - edge0).takeIf { abs(it) > 1e-6f } ?: return if (x >= edge1) 1f else 0f
+        val t = ((x - edge0) / span).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    /**
+     * Steering-wheel angle (deg) from **downward** gravity vector `(gxDown, gyDown)` in screen
+     * frame S (+x right, +y up, +z out). Neutral upright has `(0, -1, 0)`; CW right turn gives
+     * `gxDown > 0`, returning `+deg`.
+     */
+    fun gravityDownSteerAngleDeg(gxDown: Float, gyDown: Float, zeroAngleRad: Float): Float {
+        if (!gxDown.isFinite() || !gyDown.isFinite() || !zeroAngleRad.isFinite()) return 0f
+        val rawRad = atan2(gxDown.toDouble(), (-gyDown).toDouble()).toFloat()
+        return wrapAngleRad(rawRad - zeroAngleRad) * RAD_TO_DEG
+    }
+
+    /**
+     * Flatness fade weight from `|g_xy|` (`10° -> 25°` tilt from horizontal: `0.174..0.423`).
+     * Eliminates `atan2(0, 0)` singularity when holding phone nearly flat in bed.
+     */
+    fun gravityFlatnessWeight(gxDown: Float, gyDown: Float): Float {
+        if (!gxDown.isFinite() || !gyDown.isFinite()) return 0f
+        return smoothstep(0.174f, 0.423f, hypot(gxDown, gyDown))
+    }
+
+    /**
+     * Local-X pitch-nod gate (`6..20 °/s`). Prevents nodding the phone toward/away from your
+     * face while holding steering lock from kicking the steering angle via gravity projection.
+     */
+    fun pitchRateGateWeight(omegaXDps: Float): Float {
+        if (!omegaXDps.isFinite()) return 0f
+        return 1f - smoothstep(6f, 20f, abs(omegaXDps))
+    }
+
+    /**
+     * One step of `GRAVITY_HYBRID` steering-plane extraction:
+     * integrates `-omega_corr,z` (0° lag, 0° pitch-nod kick) and anchors slowly toward
+     * `atan2(gxDown, -gyDown) - zeroAngleRad` gated by flatness fade and local-X pitch rate.
+     */
+    fun hybridAnchorStepDeg(
+        prevAngleDeg: Float,
+        omegaSteerDps: Float,
+        omegaXDps: Float,
+        gxDown: Float,
+        gyDown: Float,
+        zeroAngleRad: Float,
+        dtSec: Float,
+        anchorTauGSec: Float = 1.2f,
+    ): Float {
+        if (!prevAngleDeg.isFinite() || !dtSec.isFinite() || dtSec <= 0f) return prevAngleDeg
+        val dt = dtSec.coerceIn(0.0005f, 0.1f)
+        val integrated = prevAngleDeg + (if (omegaSteerDps.isFinite()) omegaSteerDps * dt else 0f)
+        val tauG = anchorTauGSec.takeIf { it.isFinite() }?.coerceAtLeast(0.1f) ?: return integrated
+        val wFlat = gravityFlatnessWeight(gxDown, gyDown)
+        val wPitch = pitchRateGateWeight(omegaXDps)
+        val gate = wFlat * wPitch
+        if (gate <= 1e-4f) return integrated
+        val thetaGrav = gravityDownSteerAngleDeg(gxDown, gyDown, zeroAngleRad)
+        val diffDeg = wrapAngleRad((thetaGrav - integrated) * DEG_TO_RAD) * RAD_TO_DEG
+        val alphaG = gate * (1f - exp((-dt / tauG).toDouble()).toFloat())
+        return integrated + alphaG * diffDeg
+    }
+
+    /**
+     * Step-free rescaled deadzone + response curve + optional anti-deadzone compensation for
      * smartphone tilt steering.
      *
-     * Defaults clear Windows `STICK_DEADZONE = 0.25f` (`antiDeadzone = 0.26f`) and widen the
-     * smoothstep blend (`blendWidth = 0.08f`) to eliminate low-angle gain spikes.
-     *
-     * Pipeline order (critical):
-     * 1. Inner deadzone & normalize to `u ∈ [0, 1]`.
-     * 2. Apply response curve `u^exponent` BEFORE anti-deadzone (never after, or `a^γ`
-     *    re-introduces the deadzone!).
-     * 3. Lift non-zero output into `[antiDeadzone, 1.0]` with an optional smooth cubic ramp
-     *    over [blendWidth].
+     * Defaults `antiDeadzone = 0.0f` for true analog outputs (BT HID, ViGEm/XInput, DSU) to avoid
+     * off-center gain spikes. Raise opt-in `antiDeadzone` (5-22%) only for legacy games or binary
+     * keyboard fallbacks; smoothstep blending defaults to `blendWidth = 0.12f`.
      */
     fun applySteeringCurve(
         angleDeg: Float,
-        maxAngleDeg: Float = 38f,
-        deadzoneDeg: Float = 1.5f,
-        exponent: Float = 1.15f,
-        antiDeadzone: Float = 0.26f,
-        blendWidth: Float = 0.08f,
+        maxAngleDeg: Float = 42f,
+        deadzoneDeg: Float = 0.6f,
+        exponent: Float = 1.25f,
+        antiDeadzone: Float = 0.0f,
+        blendWidth: Float = 0.12f,
+        invert: Boolean = false,
+        curveType: SteeringCurveType = SteeringCurveType.POWER,
+        sCurveMix: Float = 0.30f,
     ): Float {
         if (!angleDeg.isFinite()) return 0f
         val maxA = maxAngleDeg.coerceAtLeast(5f)
@@ -1428,12 +2204,21 @@ object MotionMath {
         val mag = abs(v)
         if (mag <= dz) return 0f
         val u = ((mag - dz) / (1f - dz)).coerceIn(0f, 1f)
-        val exp = exponent.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.15f
-        val curved = u.toDouble().pow(exp.toDouble()).toFloat()
+        val exp = exponent.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.25f
+        val curved = when (curveType) {
+            SteeringCurveType.LINEAR -> u
+            SteeringCurveType.POWER -> u.toDouble().pow(exp.toDouble()).toFloat()
+            SteeringCurveType.S_CURVE -> {
+                val p = u.toDouble().pow(exp.toDouble()).toFloat()
+                val s = u * u * (3f - 2f * u)
+                val mix = sCurveMix.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0.30f
+                (1f - mix) * p + mix * s
+            }
+        }
         val anti = antiDeadzone.takeIf { it.isFinite() }?.coerceIn(0f, 0.45f) ?: 0f
         val shaped = if (anti > 0f) {
             val lifted = anti + (1f - anti) * curved
-            val bw = blendWidth.takeIf { it.isFinite() }?.coerceIn(0f, 0.15f) ?: 0f
+            val bw = blendWidth.takeIf { it.isFinite() }?.coerceIn(0f, 0.25f) ?: 0.12f
             if (bw > 1e-4f && u < bw) {
                 val t = (u / bw).coerceIn(0f, 1f)
                 val w = t * t * (3f - 2f * t)
@@ -1444,26 +2229,30 @@ object MotionMath {
         } else {
             curved
         }
-        return (sign(v) * shaped).coerceIn(-1f, 1f)
+        val signed = sign(v) * shaped
+        return (if (invert) -signed else signed).coerceIn(-1f, 1f)
     }
 
     /**
      * Converts angular velocity (`deg/s`) to radial Right-Stick deflection `[-1, 1]` for
      * games that reject simultaneous mouse+gamepad input.
+     * Applies a real radial [deadzoneDegPerSec] so resting drift stays strictly `0f`.
      */
     fun gyroRateToRightStick(
         yawDegPerSec: Float,
         pitchDegPerSec: Float,
         maxTurnRateDegPerSec: Float = 90f,
-        antiDeadzone: Float = 0.24f,
+        antiDeadzone: Float = 0.0f,
         curveGamma: Float = 1.0f,
         maxOutput: Float = 0.98f,
+        deadzoneDegPerSec: Float = 1.5f,
     ): Pair<Float, Float> {
         if (!yawDegPerSec.isFinite() || !pitchDegPerSec.isFinite()) return 0f to 0f
         val mag = hypot(yawDegPerSec, pitchDegPerSec)
-        if (mag <= 1e-4f) return 0f to 0f
-        val maxRate = maxTurnRateDegPerSec.coerceAtLeast(15f)
-        val u = (mag / maxRate).coerceIn(0f, 1f)
+        val dz = deadzoneDegPerSec.takeIf { it.isFinite() }?.coerceIn(0f, 15f) ?: 1.5f
+        if (mag <= dz || mag <= 1e-4f) return 0f to 0f
+        val maxRate = maxTurnRateDegPerSec.coerceAtLeast(dz + 15f)
+        val u = ((mag - dz) / (maxRate - dz)).coerceIn(0f, 1f)
         val gamma = curveGamma.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.0f
         val curved = if (abs(gamma - 1f) < 1e-3f) u else u.toDouble().pow(1.0 / gamma.toDouble()).toFloat()
         val anti = antiDeadzone.takeIf { it.isFinite() }?.coerceIn(0f, 0.45f) ?: 0f

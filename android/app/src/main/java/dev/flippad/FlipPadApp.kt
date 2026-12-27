@@ -6,6 +6,7 @@ import dev.flippad.bluetooth.BluetoothHidManager
 import dev.flippad.data.FlipPadPrefs
 import dev.flippad.sensors.MotionEngine
 import dev.flippad.transport.ConnectionHub
+import dev.flippad.updater.UpdateManager
 
 class FlipPadApp : Application() {
     lateinit var prefs: FlipPadPrefs
@@ -25,6 +26,7 @@ class FlipPadApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        UpdateManager.cleanupCachedUpdates(this)
         prefs = FlipPadPrefs(this)
         bluetooth = BluetoothHidManager(this)
         hub = ConnectionHub(this, bluetooth, prefs)

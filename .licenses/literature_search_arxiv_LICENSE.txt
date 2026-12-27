@@ -1,0 +1,6 @@
+arXiv API Terms of Use Notification
+Recorded: 2026-12-26T23:12:00+05:30
+
+Notice: This project used the literature-search-arxiv skill to search and retrieve papers from arXiv.
+Please review the arXiv API Terms of Use at: https://info.arxiv.org/help/api/index.html
+Always check the individual license of each retrieved paper for any reuse or redistribution restrictions.

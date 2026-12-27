@@ -319,6 +319,29 @@ class UpdateManagerTest {
         assertEquals(listOf(3, 2), abortedTicks)
     }
 
+    @Test
+    fun cleanupUpdatesDirRemovesOnlyFilesInsideUpdatesSubdir() {
+        val tempRoot = java.nio.file.Files.createTempDirectory("flippad-cache-test").toFile()
+        try {
+            val sibling = java.io.File(tempRoot, "keep.txt").apply { writeText("keep") }
+            val updatesDir = java.io.File(tempRoot, "updates").apply { mkdirs() }
+            val apk = java.io.File(updatesDir, APK_ASSET_NAME).apply { writeText("apk") }
+            val part = java.io.File(updatesDir, "app-release.apk.part").apply { writeText("part") }
+            val nested = java.io.File(updatesDir, "nested").apply { mkdirs() }
+            val nestedFile = java.io.File(nested, "tmp").apply { writeText("tmp") }
+
+            UpdateManager.cleanupUpdatesDirIn(tempRoot)
+
+            assertFalse(apk.exists())
+            assertFalse(part.exists())
+            assertFalse(nestedFile.exists())
+            assertFalse(nested.exists())
+            assertTrue(sibling.exists())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
     private fun asset(name: String, url: String, size: Long): JSONObject =
         JSONObject()
             .put("name", name)

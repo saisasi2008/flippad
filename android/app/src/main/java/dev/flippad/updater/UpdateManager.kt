@@ -494,6 +494,7 @@ class UpdateManager(
 
                 val release = selectReleaseAssets(JSONObject(jsonText))
                 if (release == null || !isNewer(release.tagName, BuildConfig.VERSION_NAME)) {
+                    cleanupUpdatesDir()
                     _state.value = UpdateState.UpToDate(now)
                     if (manual) onNotify("FlipPad v${BuildConfig.VERSION_NAME} is up to date")
                     return@launch
@@ -990,12 +991,7 @@ class UpdateManager(
     }.getOrDefault(false)
 
     private fun cleanupUpdatesDir() {
-        runCatching {
-            if (!updatesDir.exists()) return
-            updatesDir.listFiles()?.forEach { file ->
-                if (file.isDirectory) file.deleteRecursively() else file.delete()
-            }
-        }
+        cleanupUpdatesDirIn(appContext.cacheDir)
     }
 
     private fun cleanupPartFile() {
@@ -1020,5 +1016,30 @@ class UpdateManager(
         is java.net.SocketTimeoutException -> "Connection timed out"
         is java.net.UnknownHostException -> "Offline or DNS unavailable"
         else -> t.message?.take(120)?.ifBlank { null } ?: t.javaClass.simpleName
+    }
+
+    companion object {
+        /**
+         * Deletes temporary downloaded APK/part files strictly inside `<cacheDir>/updates/`.
+         * Safe to call from `Application.onCreate()` and `UpdateCleanupReceiver`.
+         */
+        fun cleanupCachedUpdates(context: Context) {
+            cleanupUpdatesDirIn(context.applicationContext.cacheDir)
+        }
+
+        internal fun cleanupUpdatesDirIn(cacheDir: File) {
+            runCatching {
+                val updatesDir = File(cacheDir, UPDATES_SUBDIR)
+                if (!updatesDir.exists()) return
+                val canonicalRoot = cacheDir.canonicalPath + File.separator
+                val canonicalTarget = updatesDir.canonicalPath
+                if (!canonicalTarget.startsWith(canonicalRoot)) return
+                updatesDir.listFiles()?.forEach { file ->
+                    val canonicalChild = file.canonicalPath
+                    if (!canonicalChild.startsWith(canonicalTarget + File.separator)) return@forEach
+                    if (file.isDirectory) file.deleteRecursively() else file.delete()
+                }
+            }
+        }
     }
 }

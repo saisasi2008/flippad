@@ -68,7 +68,9 @@ import dev.flippad.data.FlipPadSettings
 import dev.flippad.data.GamepadGyroMode
 import dev.flippad.data.GyroActivationMode
 import dev.flippad.data.HostProfile
+import dev.flippad.data.RacingGyroPreset
 import dev.flippad.data.UpdateMode
+import dev.flippad.data.applyRacingGyroPreset
 import dev.flippad.domain.BondedHost
 import dev.flippad.domain.HidDescriptorProfile
 import dev.flippad.domain.LinkState
@@ -78,6 +80,9 @@ import dev.flippad.domain.TransportStatus
 import dev.flippad.sensors.GyroFilterMode
 import dev.flippad.sensors.GyroSpace
 import dev.flippad.sensors.MotionEngine
+import dev.flippad.sensors.SteeringCurveType
+import dev.flippad.sensors.SteeringPlaneMode
+import dev.flippad.sensors.TiltFilterMode
 import dev.flippad.transport.DiscoveredHost
 import dev.flippad.transport.PendingPairApproval
 import dev.flippad.ui.components.HardwareCard
@@ -1006,23 +1011,26 @@ fun LinkScreen(
                     Spacer(Modifier.height(4.dp))
                 }
                 if (tiltSteeringAvailable) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("RACING PRESETS", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
                     Spacer(Modifier.height(4.dp))
-                    Text("TILT PRESETS", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
-                    Spacer(Modifier.height(4.dp))
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         listOf(
-                            "F1 ±30°" to 30f,
-                            "GT ±38°" to 38f,
-                            "DRIFT ±50°" to 50f,
-                            "TRUCK ±90°" to 90f,
-                        ).forEach { (presetLabel, maxDeg) ->
-                            val selected = kotlin.math.abs(settings.tiltMaxAngleDeg - maxDeg) < 0.5f
+                            RacingGyroPreset.SIM,
+                            RacingGyroPreset.GT_FORZA,
+                            RacingGyroPreset.F1,
+                            RacingGyroPreset.ARCADE_KART,
+                            RacingGyroPreset.DRIFT,
+                            RacingGyroPreset.TRUCK,
+                            RacingGyroPreset.BED_FLAT,
+                        ).forEach { preset ->
+                            val selected = settings.racingGyroPreset == preset
                             Box(
                                 modifier = Modifier
-                                    .weight(1f)
                                     .clip(RoundedCornerShape(3.dp))
                                     .background(if (selected) FlipPadColors.KeycapPressed else FlipPadColors.KeycapElevated)
                                     .border(
@@ -1030,12 +1038,12 @@ fun LinkScreen(
                                         if (selected) FlipPadColors.FlipperOrange else FlipPadColors.BorderHairline,
                                         RoundedCornerShape(3.dp),
                                     )
-                                    .clickable { onUpdateSettings { it.copy(tiltMaxAngleDeg = maxDeg) } }
-                                    .padding(vertical = 5.dp),
+                                    .clickable { onUpdateSettings { applyRacingGyroPreset(it, preset) } }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = presetLabel,
+                                    text = preset.label.uppercase(),
                                     color = if (selected) FlipPadColors.FlipperOrange else FlipPadColors.TextPrimary,
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.Bold,
@@ -1046,34 +1054,170 @@ fun LinkScreen(
                             }
                         }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    SettingSwitchRow(
+                        label = "Invert Steering",
+                        checked = settings.tiltInvertSteer,
+                        onCheckedChange = { c ->
+                            onUpdateSettings { it.copy(tiltInvertSteer = c) }
+                        },
+                    )
                     Spacer(Modifier.height(4.dp))
+                    Text("STEERING PLANE", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                    Spacer(Modifier.height(4.dp))
+                    SegmentedHardwareTabs(
+                        items = SteeringPlaneMode.entries.map { it.label },
+                        selectedIndex = settings.tiltSteeringPlane.ordinal,
+                        onSelect = { idx ->
+                            onUpdateSettings {
+                                it.copy(
+                                    tiltSteeringPlane = SteeringPlaneMode.entries[idx],
+                                    racingGyroPreset = RacingGyroPreset.CUSTOM,
+                                )
+                            }
+                        },
+                        hapticsEnabled = settings.hapticsEnabled,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text("TILT FILTER", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                    Spacer(Modifier.height(4.dp))
+                    SegmentedHardwareTabs(
+                        items = TiltFilterMode.entries.map { it.label },
+                        selectedIndex = settings.tiltFilterMode.ordinal,
+                        onSelect = { idx ->
+                            onUpdateSettings {
+                                it.copy(
+                                    tiltFilterMode = TiltFilterMode.entries[idx],
+                                    racingGyroPreset = RacingGyroPreset.CUSTOM,
+                                )
+                            }
+                        },
+                        hapticsEnabled = settings.hapticsEnabled,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text("CURVE TYPE", color = FlipPadColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp)
+                    Spacer(Modifier.height(4.dp))
+                    SegmentedHardwareTabs(
+                        items = SteeringCurveType.entries.map { it.label },
+                        selectedIndex = settings.tiltCurveType.ordinal,
+                        onSelect = { idx ->
+                            onUpdateSettings {
+                                it.copy(
+                                    tiltCurveType = SteeringCurveType.entries[idx],
+                                    racingGyroPreset = RacingGyroPreset.CUSTOM,
+                                )
+                            }
+                        },
+                        hapticsEnabled = settings.hapticsEnabled,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(6.dp))
                     LabeledSlider(
                         label = "Tilt Max Angle",
                         valueText = "${settings.tiltMaxAngleDeg.toInt()}°",
                         value = settings.tiltMaxAngleDeg,
                         range = 15f..90f,
-                        onValueChange = { v -> onUpdateSettings { it.copy(tiltMaxAngleDeg = v) } },
+                        onValueChange = { v ->
+                            onUpdateSettings { it.copy(tiltMaxAngleDeg = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
+                        },
                     )
                     LabeledSlider(
                         label = "Tilt Deadzone",
                         valueText = "${String.format("%.1f", settings.tiltDeadzoneDeg)}°",
                         value = settings.tiltDeadzoneDeg,
                         range = 0f..15f,
-                        onValueChange = { v -> onUpdateSettings { it.copy(tiltDeadzoneDeg = v) } },
+                        onValueChange = { v ->
+                            onUpdateSettings { it.copy(tiltDeadzoneDeg = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
+                        },
                     )
+                    if (settings.tiltCurveType != SteeringCurveType.LINEAR) {
+                        LabeledSlider(
+                            label = "Tilt Curve",
+                            valueText = String.format("%.2f", settings.tiltExponent),
+                            value = settings.tiltExponent,
+                            range = 0.5f..3.0f,
+                            onValueChange = { v ->
+                                onUpdateSettings { it.copy(tiltExponent = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
+                            },
+                        )
+                    }
+                    if (settings.tiltFilterMode == TiltFilterMode.GYRO_ONE_EURO) {
+                        LabeledSlider(
+                            label = "1€ Responsiveness (β)",
+                            valueText = String.format("%.2f", settings.tiltBeta),
+                            value = settings.tiltBeta,
+                            range = 0.0f..0.40f,
+                            onValueChange = { v ->
+                                onUpdateSettings { it.copy(tiltBeta = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
+                            },
+                        )
+                        LabeledSlider(
+                            label = "1€ Base Cutoff",
+                            valueText = "${String.format("%.1f", settings.tiltMinCutoffHz)} Hz",
+                            value = settings.tiltMinCutoffHz,
+                            range = 0.5f..8.0f,
+                            onValueChange = { v ->
+                                onUpdateSettings { it.copy(tiltMinCutoffHz = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
+                            },
+                        )
+                    }
+                    if (settings.tiltFilterMode != TiltFilterMode.RAW) {
+                        LabeledSlider(
+                            label = "Counter-Steer / RTC Boost",
+                            valueText = "${String.format("%.1f", settings.tiltRtcBoost)}×",
+                            value = settings.tiltRtcBoost,
+                            range = 1.0f..3.0f,
+                            onValueChange = { v ->
+                                onUpdateSettings { it.copy(tiltRtcBoost = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
+                            },
+                        )
+                    }
+                    if (settings.tiltSteeringPlane == SteeringPlaneMode.GRAVITY_HYBRID) {
+                        LabeledSlider(
+                            label = "Gravity Anchor (τ_g)",
+                            valueText = "${String.format("%.1f", settings.tiltAnchorTauGSec)} s",
+                            value = settings.tiltAnchorTauGSec,
+                            range = 0.4f..3.0f,
+                            onValueChange = { v ->
+                                onUpdateSettings { it.copy(tiltAnchorTauGSec = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
+                            },
+                        )
+                    }
+                    SettingSwitchRow(
+                        label = "Vibration / Tap Notch Filter",
+                        checked = settings.tiltNotchEnabled,
+                        onCheckedChange = { c ->
+                            onUpdateSettings { it.copy(tiltNotchEnabled = c, racingGyroPreset = RacingGyroPreset.CUSTOM) }
+                        },
+                    )
+                    if (settings.tiltNotchEnabled) {
+                        LabeledSlider(
+                            label = "Notch Center Freq",
+                            valueText = "${settings.tiltNotchFreqHz.toInt()} Hz",
+                            value = settings.tiltNotchFreqHz,
+                            range = 15f..40f,
+                            onValueChange = { v ->
+                                onUpdateSettings { it.copy(tiltNotchFreqHz = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
+                            },
+                        )
+                    }
                     LabeledSlider(
-                        label = "Game Deadzone Comp.",
+                        label = "Anti-Deadzone (Legacy)",
                         valueText = "${(settings.tiltAntiDeadzone * 100).toInt()}%",
                         value = settings.tiltAntiDeadzone,
                         range = 0f..0.45f,
-                        onValueChange = { v -> onUpdateSettings { it.copy(tiltAntiDeadzone = v) } },
+                        onValueChange = { v ->
+                            onUpdateSettings { it.copy(tiltAntiDeadzone = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
+                        },
                     )
-                    LabeledSlider(
-                        label = "Tilt Curve",
-                        valueText = String.format("%.2f", settings.tiltExponent),
-                        value = settings.tiltExponent,
-                        range = 0.5f..3.0f,
-                        onValueChange = { v -> onUpdateSettings { it.copy(tiltExponent = v) } },
+                    Text(
+                        text = "Use 0% for BT HID, ViGEm/XInput & DSU analog steering. Only raise (5–22%) for legacy games or keyboard A/D fallback.",
+                        color = FlipPadColors.TextMuted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 8.sp,
+                        lineHeight = 11.sp,
                     )
                 }
 

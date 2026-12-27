@@ -317,10 +317,20 @@ fun GamepadScreen(
     val latestOnGamepadState by rememberUpdatedState(onGamepadState)
     val latestGyroEnabled by rememberUpdatedState(gyroEnabled)
     val latestGamepadGyroMode by rememberUpdatedState(gamepadGyroMode)
+    val latestGyroActivationMode by rememberUpdatedState(gyroActivationMode)
+
+    fun isTiltGateOpen(): Boolean = when (latestGyroActivationMode) {
+        GyroActivationMode.TOGGLE -> true
+        GyroActivationMode.HOLD_L2 -> live.lt > 0.20f || (live.buttons and GamepadButtons.LT_BTN) != 0
+        GyroActivationMode.HOLD_R2 -> live.rt > 0.20f || (live.buttons and GamepadButtons.RT_BTN) != 0
+        GyroActivationMode.HOLD_L2_OR_R2 ->
+            live.lt > 0.20f || (live.buttons and GamepadButtons.LT_BTN) != 0 ||
+                live.rt > 0.20f || (live.buttons and GamepadButtons.RT_BTN) != 0
+    }
 
     fun push() {
         val effectiveLx = if (latestGyroEnabled && latestGamepadGyroMode == GamepadGyroMode.TILT_STEER) {
-            latestSteeringProvider().coerceIn(-1f, 1f)
+            if (isTiltGateOpen()) latestSteeringProvider().coerceIn(-1f, 1f) else 0f
         } else {
             live.lx
         }

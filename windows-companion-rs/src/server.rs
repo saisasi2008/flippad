@@ -438,7 +438,7 @@ impl SharedServer {
             "connected": active_clients > 0,
             "activeClients": active_clients,
             "usbAdbDevices": self.usb_adb_devices.load(Ordering::Relaxed),
-            "vigem": false,
+            "vigem": self.input.is_vigem_connected(),
             "dsuEnabled": self.dsu.is_some(),
             "dsuPort": self.dsu.as_ref().map(|d| d.port()),
             "gamepadMode": self.gamepad_mode,
@@ -629,7 +629,7 @@ impl SharedServer {
             "os": "windows",
             "version": SERVER_VERSION,
             "tailscaleIp": self.current_net_info().tailscale_ip,
-            "vigem": false,
+            "vigem": self.input.is_vigem_connected(),
             "fp": self.identity.fingerprint,
             "pinOk": true,
         });
@@ -1080,7 +1080,25 @@ impl SharedServer {
                     btn: strict_u32_field(&msg, "btn").unwrap_or(0),
                     seq: strict_u64_field(&msg, "seq").unwrap_or(0),
                 };
-                self.input.handle_gamepad_for(input_session_id, &gp);
+                let ts_us = strict_u64_field(&msg, "ts").unwrap_or(0);
+                let vel_norm_per_sec = msg
+                    .get("omegaZ")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .map(|oz| {
+                        let lock_deg = msg
+                            .get("lockDeg")
+                            .and_then(Value::as_f64)
+                            .filter(|d| d.is_finite() && *d >= 5.0)
+                            .unwrap_or(42.0);
+                        oz / lock_deg
+                    });
+                self.input.handle_gamepad_with_motion_for(
+                    input_session_id,
+                    &gp,
+                    ts_us,
+                    vel_norm_per_sec,
+                );
                 if let Some(dsu) = &self.dsu {
                     let usb = lock_unpoisoned(ctx_arc).transport == Transport::TcpAdb;
                     let pad = {
@@ -1609,7 +1627,7 @@ impl SharedServer {
                 "os": "windows",
                 "version": SERVER_VERSION,
                 "tailscaleIp": self.current_net_info().tailscale_ip,
-                "vigem": false,
+                "vigem": self.input.is_vigem_connected(),
                 "fp": self.identity.fingerprint,
                 "pinOk": false,
             }),

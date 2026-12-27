@@ -1,6 +1,9 @@
 package dev.flippad.sensors
 
 import android.view.Surface
+import dev.flippad.data.FlipPadSettings
+import dev.flippad.data.RacingGyroPreset
+import dev.flippad.data.applyRacingGyroPreset
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -10,6 +13,7 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 class MotionEngineTest {
 
@@ -287,5 +291,264 @@ class MotionEngineTest {
         val packed = ClickStabilizer.packDeltaPair(-0.3625f, 1.125f)
         assertEquals(-0.3625f, MotionEngine.unpackRollbackX(packed), 0f)
         assertEquals(1.125f, MotionEngine.unpackRollbackY(packed), 0f)
+    }
+
+    // Quaternion helper: Hamilton product q = a * b in [w, x, y, z]
+    private fun quatMul(a: FloatArray, b: FloatArray): FloatArray = floatArrayOf(
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    )
+
+    private fun quatAxisAngle(ax: Float, ay: Float, az: Float, deg: Float): FloatArray {
+        val half = (deg * MotionMath.DEG_TO_RAD) * 0.5f
+        val s = sin(half.toDouble()).toFloat()
+        val c = cos(half.toDouble()).toFloat()
+        return floatArrayOf(c, ax * s, ay * s, az * s)
+    }
+
+    // Rotate vector v by conjugate q* (world -> sensor)
+    private fun worldToSensor(qES: FloatArray, wx: Float, wy: Float, wz: Float): FloatArray {
+        val qw = qES[0]; val qx = -qES[1]; val qy = -qES[2]; val qz = -qES[3]
+        val c1x = qy * wz - qz * wy
+        val c1y = qz * wx - qx * wz
+        val c1z = qx * wy - qy * wx
+        val c2x = qy * c1z - qz * c1y
+        val c2y = qz * c1x - qx * c1z
+        val c2z = qx * c1y - qy * c1x
+        return floatArrayOf(
+            wx + 2f * (qw * c1x + c2x),
+            wy + 2f * (qw * c1y + c2y),
+            wz + 2f * (qw * c1z + c2z),
+        )
+    }
+
+    // World->Sensor rotation where upright phone maps +Y -> +Z (world up), +Z -> -Y (facing player)
+    private fun uprightBaseQuat(): FloatArray = quatAxisAngle(1f, 0f, 0f, 90f)
+
+    @Test
+    fun vqf6DSignConventionMatchesAllThreeSteeringModes() {
+        val vqf = Vqf6DFusion(tauAccSec = 3.0f)
+        val dt = 0.005f
+        // Upright rest: specific force points UP (+Y in screen frame S)
+        repeat(200) {
+            vqf.update(0f, 0f, 0f, 0f, ShoeGlrtDetector.STANDARD_GRAVITY, 0f, dt)
+        }
+        assertEquals(0f, vqf.gravDownX, 0.02f)
+        assertEquals(-1f, vqf.gravDownY, 0.02f)
+        val qRef = vqf.qSE.copyOf()
+
+        // Rotate phone CW right by +35 deg (negative omega_z around +z facing user)
+        val rateRadS = -35f * MotionMath.DEG_TO_RAD // over 1.0 s
+        var intDeg = 0f
+        for (i in 1..200) {
+            val angleDeg = 35f * (i / 200f)
+            val rad = angleDeg * MotionMath.DEG_TO_RAD
+            val ax = (-sin(rad.toDouble()) * ShoeGlrtDetector.STANDARD_GRAVITY).toFloat()
+            val ay = (cos(rad.toDouble()) * ShoeGlrtDetector.STANDARD_GRAVITY).toFloat()
+            vqf.update(0f, 0f, rateRadS, ax, ay, 0f, dt)
+            intDeg += (-vqf.corrWz * MotionMath.RAD_TO_DEG) * dt
+        }
+        val gravDeg = MotionMath.gravityDownSteerAngleDeg(vqf.gravDownX, vqf.gravDownY, 0f)
+        val twistDeg = -MotionMath.extractRelativeZTwistRad(qRef, vqf.qSE) * MotionMath.RAD_TO_DEG
+        assertEquals(35f, intDeg, 0.5f)
+        assertEquals(35f, gravDeg, 1.0f)
+        assertEquals(35f, twistDeg, 1.0f)
+    }
+
+    @Test
+    fun t5_gravityHybridBlocksLocalXPitchNodAndWorldXReclineCrossTalk() {
+        val dt = 0.005f
+        for (p0 in floatArrayOf(45f, 70f)) {
+            // Neutral pose tilted back p0 deg from vertical: q0 = Rx(90 - p0)
+            val q0 = quatAxisAngle(1f, 0f, 0f, 90f - p0)
+            // First steer +35 deg CW around screen Z: qSteer = q0 * Rz(-35)
+            val qSteer = quatMul(q0, quatAxisAngle(0f, 0f, 1f, -35f))
+            val g0 = worldToSensor(q0, 0f, 0f, -1f)
+            val zeroRad = kotlin.math.atan2(g0[0].toDouble(), (-g0[1]).toDouble()).toFloat()
+
+            // A) Local-X pitch nod +/-20 deg while holding +35 deg steer
+            var theta = 35f
+            var maxErr = 0f
+            for (i in 0 until 400) { // 2.0 s oscillation
+                val t = i * dt
+                val pitchDeg = 20f * sin(2.0 * PI * 0.5 * t).toFloat()
+                val omegaXDps = (20.0 * 2.0 * PI * 0.5 * cos(2.0 * PI * 0.5 * t)).toFloat()
+                val qNow = quatMul(qSteer, quatAxisAngle(1f, 0f, 0f, pitchDeg))
+                val gDown = worldToSensor(qNow, 0f, 0f, -1f)
+                theta = MotionMath.hybridAnchorStepDeg(theta, 0f, omegaXDps, gDown[0], gDown[1], zeroRad, dt, anchorTauGSec = 1.2f)
+                val err = abs(theta - 35f)
+                if (err > maxErr) maxErr = err
+            }
+            assertTrue("Local-X pitch nod leaked $maxErr deg at p0=$p0", maxErr < 2.0f)
+
+            // B) World-X recline +/-20 deg while holding +35 deg steer
+            theta = 35f
+            maxErr = 0f
+            for (i in 0 until 400) {
+                val t = i * dt
+                val reclineDeg = 20f * sin(2.0 * PI * 0.5 * t).toFloat()
+                val qNow = quatMul(quatAxisAngle(1f, 0f, 0f, reclineDeg), qSteer)
+                val gDown = worldToSensor(qNow, 0f, 0f, -1f)
+                theta = MotionMath.hybridAnchorStepDeg(theta, 0f, 0f, gDown[0], gDown[1], zeroRad, dt, anchorTauGSec = 1.2f)
+                val err = abs(theta - 35f)
+                if (err > maxErr) maxErr = err
+            }
+            assertTrue("World-X recline leaked $maxErr deg at p0=$p0", maxErr < 2.0f)
+        }
+    }
+
+    @Test
+    fun t6_gravityHybridRejectsChairSwivelYawAndFlatBedSingularity() {
+        val dt = 0.005f
+        for (p0 in floatArrayOf(45f, 75f)) {
+            val q0 = quatAxisAngle(1f, 0f, 0f, 90f - p0)
+            val g0 = worldToSensor(q0, 0f, 0f, -1f)
+            val zeroRad = kotlin.math.atan2(g0[0].toDouble(), (-g0[1]).toDouble()).toFloat()
+
+            // Chair swivel +45 deg around world vertical (+Z) over 3s (15 deg/s), steer held at 0 deg
+            var theta = 0f
+            var peakLeak = 0f
+            val totalYawSteps = 600
+            for (i in 0 until totalYawSteps) {
+                val yawDeg = 45f * (i / totalYawSteps.toFloat())
+                val qNow = quatMul(quatAxisAngle(0f, 0f, 1f, yawDeg), q0)
+                // World yaw omega_W = (0, 0, +15 deg/s) expressed in sensor frame S
+                val wS = worldToSensor(qNow, 0f, 0f, 15f)
+                val gDown = worldToSensor(qNow, 0f, 0f, -1f)
+                theta = MotionMath.hybridAnchorStepDeg(theta, -wS[2], wS[0], gDown[0], gDown[1], zeroRad, dt, anchorTauGSec = 0.15f)
+                if (abs(theta) > peakLeak) peakLeak = abs(theta)
+            }
+            // Wait 10 s settled -> must pull right back to ~0 deg
+            val qEnd = quatMul(quatAxisAngle(0f, 0f, 1f, 45f), q0)
+            val gEnd = worldToSensor(qEnd, 0f, 0f, -1f)
+            repeat(2000) {
+                theta = MotionMath.hybridAnchorStepDeg(theta, 0f, 0f, gEnd[0], gEnd[1], zeroRad, dt, anchorTauGSec = 1.2f)
+            }
+            assertTrue("Chair swivel peak leak too high ($peakLeak deg) at p0=$p0", peakLeak < (if (p0 <= 50f) 3.0f else 10.0f))
+            assertTrue("Chair swivel settled error too high ($theta deg) at p0=$p0", abs(theta) < (if (p0 <= 50f) 0.5f else 1.5f))
+        }
+
+        // Also confirm realistic tauG=1.2s at p0=45 settles to ~0 deg (vs permanent +28.28 deg on z-only!)
+        val q45 = quatAxisAngle(1f, 0f, 0f, 45f)
+        val g45 = worldToSensor(q45, 0f, 0f, -1f)
+        val z45 = kotlin.math.atan2(g45[0].toDouble(), (-g45[1]).toDouble()).toFloat()
+        var th45 = 0f
+        for (i in 0 until 600) {
+            val qN = quatMul(quatAxisAngle(0f, 0f, 1f, 45f * (i / 600f)), q45)
+            val wS = worldToSensor(qN, 0f, 0f, 15f)
+            val gD = worldToSensor(qN, 0f, 0f, -1f)
+            th45 = MotionMath.hybridAnchorStepDeg(th45, -wS[2], wS[0], gD[0], gD[1], z45, dt, anchorTauGSec = 1.2f)
+        }
+        val g45End = worldToSensor(quatMul(quatAxisAngle(0f, 0f, 1f, 45f), q45), 0f, 0f, -1f)
+        repeat(2000) {
+            th45 = MotionMath.hybridAnchorStepDeg(th45, 0f, 0f, g45End[0], g45End[1], z45, dt, anchorTauGSec = 1.2f)
+        }
+        assertTrue("Realistic tauG=1.2s swivel should settle < 0.5 deg, got $th45", abs(th45) < 0.5f)
+
+        // Flat-bed singularity transition (p0 -> 89 deg): zero NaN / jump
+        val qFlat = quatAxisAngle(1f, 0f, 0f, 1f) // 89 deg from vertical
+        val gFlat = worldToSensor(qFlat, 0f, 0f, -1f)
+        assertEquals(0f, MotionMath.gravityFlatnessWeight(gFlat[0], gFlat[1]), 1e-6f)
+        val afterFlat = MotionMath.hybridAnchorStepDeg(25f, 0f, 0f, gFlat[0], gFlat[1], 0f, dt, anchorTauGSec = 1.2f)
+        assertTrue(afterFlat.isFinite())
+        assertEquals(25f, afterFlat, 1e-5f)
+    }
+
+    @Test
+    fun t7_vqf6DTracks10MinuteThermalGyroBiasDrift() {
+        val vqf = Vqf6DFusion(tauAccSec = 3.0f)
+        val dt = 0.005f // 200 Hz -> 120,000 samples = 600 s
+        val g = ShoeGlrtDetector.STANDARD_GRAVITY
+        // Start with 0 -> +0.8 deg/s ramp on X/Y/Z over 600s, plus two 2s rest pauses at t=300s and t=595s
+        var qTrue = uprightBaseQuat()
+        var motionOnlyErrDps = 0f
+        var restBiasErrDps = 0f
+
+        val steps = 120_000
+        for (i in 0 until steps) {
+            val t = i * dt
+            val biasDps = 0.8f * (t / 600f)
+            val biasRadS = biasDps * MotionMath.DEG_TO_RAD
+            val inRest = (t in 300f..302.5f) || (t >= 595f)
+            val trueWx = if (inRest) 0f else (15f * sin(2.0 * PI * 0.4 * t)).toFloat() * MotionMath.DEG_TO_RAD
+            val trueWy = if (inRest) 0f else (10f * sin(2.0 * PI * 0.25 * t)).toFloat() * MotionMath.DEG_TO_RAD
+            val trueWz = if (inRest) 0f else (20f * sin(2.0 * PI * 0.5 * t)).toFloat() * MotionMath.DEG_TO_RAD
+
+            // Integrate true orientation qTrue = qTrue * dQ
+            val wNorm = sqrt(trueWx * trueWx + trueWy * trueWy + trueWz * trueWz)
+            if (wNorm > 1e-6f) {
+                val half = 0.5f * wNorm * dt
+                val s = sin(half.toDouble()).toFloat() / wNorm
+                qTrue = quatMul(qTrue, floatArrayOf(cos(half.toDouble()).toFloat(), trueWx * s, trueWy * s, trueWz * s))
+                val n = sqrt(qTrue[0] * qTrue[0] + qTrue[1] * qTrue[1] + qTrue[2] * qTrue[2] + qTrue[3] * qTrue[3])
+                for (k in 0..3) qTrue[k] /= n
+            }
+            val aTrue = worldToSensor(qTrue, 0f, 0f, g)
+            vqf.update(trueWx + biasRadS, trueWy + biasRadS, trueWz + biasRadS, aTrue[0], aTrue[1], aTrue[2], dt)
+
+            if (i == 59_000) { // t = 295 s, motion-only before first rest
+                val errX = abs(vqf.biasX * MotionMath.RAD_TO_DEG - biasDps)
+                val errZ = abs(vqf.biasZ * MotionMath.RAD_TO_DEG - biasDps)
+                motionOnlyErrDps = maxOf(errX, errZ)
+            }
+            if (i == steps - 1) {
+                val errX = abs(vqf.biasX * MotionMath.RAD_TO_DEG - biasDps)
+                val errY = abs(vqf.biasY * MotionMath.RAD_TO_DEG - biasDps)
+                val errZ = abs(vqf.biasZ * MotionMath.RAD_TO_DEG - biasDps)
+                restBiasErrDps = maxOf(errX, maxOf(errY, errZ))
+            }
+        }
+        assertTrue("Expected rest bias error <= 0.08 deg/s after 10 min ramp, got $restBiasErrDps", restBiasErrDps <= 0.08f)
+        assertTrue("Expected motion-only bias error <= 0.25 deg/s, got $motionOnlyErrDps", motionOnlyErrDps <= 0.25f)
+    }
+
+    @Test
+    fun t8_vqf6DResistsLateralLinearAccelerationShakeBurst() {
+        val vqf = Vqf6DFusion(tauAccSec = 3.0f)
+        val dt = 0.005f
+        val g = ShoeGlrtDetector.STANDARD_GRAVITY
+        // Settle upright for 1 s, then tilt to +20 deg and settle 1 s
+        val rad = 20f * MotionMath.DEG_TO_RAD
+        val axBase = (-sin(rad.toDouble()) * g).toFloat()
+        val ayBase = (cos(rad.toDouble()) * g).toFloat()
+        repeat(400) {
+            vqf.update(0f, 0f, 0f, axBase, ayBase, 0f, dt)
+        }
+        val baseDeg = MotionMath.gravityDownSteerAngleDeg(vqf.gravDownX, vqf.gravDownY, 0f)
+        // Inject +/-1.5g 5 Hz lateral shake burst for 300 ms (60 samples)
+        var maxErr = 0f
+        for (i in 0 until 60) {
+            val t = i * dt
+            val shake = (1.5f * g * sin(2.0 * PI * 5.0 * t)).toFloat()
+            vqf.update(0f, 0f, 0f, axBase + shake, ayBase, 0f, dt)
+            val err = abs(MotionMath.gravityDownSteerAngleDeg(vqf.gravDownX, vqf.gravDownY, 0f) - baseDeg)
+            if (err > maxErr) maxErr = err
+        }
+        assertTrue("Expected VQF peak false steer error < 1.5 deg under +/-1.5g shake, got $maxErr", maxErr < 1.5f)
+    }
+
+    @Test
+    fun allSevenRacingPresetsUseZeroAntiDeadzoneAndExpectedPlanes() {
+        val presets = listOf(
+            RacingGyroPreset.SIM,
+            RacingGyroPreset.GT_FORZA,
+            RacingGyroPreset.F1,
+            RacingGyroPreset.ARCADE_KART,
+            RacingGyroPreset.DRIFT,
+            RacingGyroPreset.TRUCK,
+            RacingGyroPreset.BED_FLAT,
+        )
+        val base = FlipPadSettings()
+        for (p in presets) {
+            val s = applyRacingGyroPreset(base, p)
+            assertEquals("Preset $p must default antiDeadzone to 0.0f", 0.0f, s.tiltAntiDeadzone, 1e-6f)
+            assertTrue("Preset $p lock angle out of bounds", s.tiltMaxAngleDeg in 30f..90f)
+            assertTrue("Preset $p rtcBoost out of bounds", s.tiltRtcBoost in 1.2f..3.0f)
+        }
+        assertEquals(SteeringPlaneMode.FREE_AXIS_3D, applyRacingGyroPreset(base, RacingGyroPreset.BED_FLAT).tiltSteeringPlane)
+        assertEquals(90f, applyRacingGyroPreset(base, RacingGyroPreset.TRUCK).tiltMaxAngleDeg, 1e-5f)
+        assertEquals(SteeringCurveType.S_CURVE, applyRacingGyroPreset(base, RacingGyroPreset.TRUCK).tiltCurveType)
     }
 }

@@ -73,6 +73,7 @@ const MAX_TRAILER_LINES: usize = 64;
 const CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 const OPEN_CHECK_COOLDOWN_MS: i64 = 5 * 60 * 1000;
 const STALE_TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const UPDATE_DIR_VERSION_FILE: &str = "flippad-version.txt";
 const INSTALL_SHUTDOWN_DELAY: Duration = Duration::from_millis(350);
 const UPDATE_DIR_PREFIX: &str = "flippad-update-";
 const INSTALLER_ARGS: &[&str] = &["/SILENT", "/CLOSEAPPLICATIONS", "/NORESTART", "/RELAUNCH=1"];
@@ -418,12 +419,19 @@ impl UpdateManager {
             return;
         }
         let active_dir = inner.staged_installer.as_ref().map(|s| s.dir.clone());
+        let current_version = self.current_version.clone();
         tokio::task::spawn_blocking(move || {
-            cleanup_stale_update_dirs(
-                &std::env::temp_dir(),
-                STALE_TEMP_MAX_AGE,
-                active_dir.as_deref(),
-            );
+            for delay_ms in [0u64, 1_000, 3_000] {
+                if delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+                cleanup_stale_update_dirs_for_version(
+                    &std::env::temp_dir(),
+                    STALE_TEMP_MAX_AGE,
+                    Some(&current_version),
+                    active_dir.as_deref(),
+                );
+            }
         });
         let mgr = Arc::clone(self);
         inner.scheduler_handle = Some(tokio::spawn(run_scheduler_loop(mgr)));
@@ -1342,6 +1350,11 @@ fn download_and_verify_release(
     }
 
     verify_staged_file_safety(&temp_guard.dir, &installer_path)?;
+    // Marker enables immediate post-install cleanup on relaunch without waiting 24h.
+    let _ = fs::write(
+        temp_guard.path().join(UPDATE_DIR_VERSION_FILE),
+        rel.version.as_bytes(),
+    );
     let dir = temp_guard.defuse();
     Ok(StagedInstaller {
         dir,
@@ -1518,9 +1531,23 @@ pub fn is_flippad_update_dir_name(name: &str) -> bool {
 
 /// Removes stale `flippad-update-<uuid>` directories older than `max_age` directly under `temp_root`.
 pub fn cleanup_stale_update_dirs(temp_root: &Path, max_age: Duration, skip_dir: Option<&Path>) {
+    cleanup_stale_update_dirs_for_version(temp_root, max_age, None, skip_dir);
+}
+
+/// Removes `flippad-update-<uuid>` directories directly under `temp_root` if either:
+/// - they contain a valid `flippad-version.txt` whose semver is `<= current_version`
+///   (meaning that update or a newer one is already installed), or
+/// - they are older than `max_age` (aborted/orphaned downloads).
+pub fn cleanup_stale_update_dirs_for_version(
+    temp_root: &Path,
+    max_age: Duration,
+    current_version: Option<&str>,
+    skip_dir: Option<&Path>,
+) {
     let Ok(entries) = fs::read_dir(temp_root) else {
         return;
     };
+    let current_ver = current_version.and_then(parse_semver);
     let now = SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -1538,6 +1565,24 @@ pub fn cleanup_stale_update_dirs(temp_root: &Path, max_age: Duration, skip_dir: 
             continue;
         };
         if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let already_installed = current_ver.is_some_and(|cur| {
+            let marker = path.join(UPDATE_DIR_VERSION_FILE);
+            let Ok(m_meta) = fs::symlink_metadata(&marker) else {
+                return false;
+            };
+            if !m_meta.file_type().is_file() || m_meta.file_type().is_symlink() || m_meta.len() > 64
+            {
+                return false;
+            }
+            fs::read_to_string(&marker)
+                .ok()
+                .and_then(|s| parse_semver(s.trim()))
+                .is_some_and(|staged_ver| staged_ver <= cur)
+        });
+        if already_installed {
+            let _ = fs::remove_dir_all(&path);
             continue;
         }
         let Ok(modified) = meta.modified() else {
@@ -2649,6 +2694,22 @@ mod tests {
         cleanup_stale_update_dirs(&root, Duration::ZERO, None);
         assert!(!valid_dir.exists());
         assert!(other_dir.exists());
+
+        // Immediate post-update cleanup removes <= current_version and keeps > current_version.
+        let installed_dir = root.join(format!("{UPDATE_DIR_PREFIX}{}", Uuid::new_v4()));
+        let newer_dir = root.join(format!("{UPDATE_DIR_PREFIX}{}", Uuid::new_v4()));
+        let _ = fs::create_dir_all(&installed_dir);
+        let _ = fs::create_dir_all(&newer_dir);
+        let _ = fs::write(installed_dir.join(UPDATE_DIR_VERSION_FILE), b"1.0.6");
+        let _ = fs::write(newer_dir.join(UPDATE_DIR_VERSION_FILE), b"1.0.7");
+        cleanup_stale_update_dirs_for_version(
+            &root,
+            Duration::from_secs(3600),
+            Some("1.0.6"),
+            None,
+        );
+        assert!(!installed_dir.exists());
+        assert!(newer_dir.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

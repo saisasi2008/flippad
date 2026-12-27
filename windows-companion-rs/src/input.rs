@@ -11,8 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
-    ConsumerAction, GamepadInput, WHEEL_DELTA, consumer_action, diff_bitmask, diff_keys,
-    gamepad_to_keyboard_state_with_hysteresis, is_modifier_vk,
+    ConsumerAction, GamepadInput, WHEEL_DELTA, axis_to_i16_xinput, consumer_action, diff_bitmask,
+    diff_keys, gamepad_buttons, gamepad_to_keyboard_state_with_hysteresis, is_modifier_vk,
+    trigger_to_u8_xinput,
 };
 
 pub type SessionId = u64;
@@ -25,6 +26,246 @@ const MAX_CLIPBOARD_UTF16_UNITS: usize = 8192;
 const DEFAULT_WATCHDOG_MS: u64 = 350;
 const DEFAULT_LOOK_MAX_PX_PER_SEC: f64 = 950.0;
 const LOOK_TICK_INTERVAL: Duration = Duration::from_millis(4); // 250 Hz ultra-smooth camera look
+const STEER_MAX_EXTRAP_SEC: f64 = 0.012; // hard 12 ms velocity extrapolation cap
+const STEER_EXTRAP_DECAY_TAU_SEC: f64 = 0.025;
+const STEER_FAILSAFE_SEC: f64 = 0.150;
+const STEER_REORDER_IDLE_SEC: f64 = 0.250;
+const STEER_INTERP_DELAY_SEC: f64 = 0.004; // gentle 4 ms jitter buffer for 250 Hz analog steering
+const STEER_MAX_VEL_NORM_PER_SEC: f64 = 12.0;
+
+/// Symmetric XInput/ViGEm virtual gamepad report (`i16` sticks clamped to `-32767..=32767`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VirtualGamepadReport {
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+    pub lt: u8,
+    pub rt: u8,
+    pub btn: u32,
+    pub dx: i8,
+    pub dy: i8,
+}
+
+/// Extension point for a runtime-attached ViGEmBus Xbox 360 virtual controller.
+/// Implementations must return `false` from [`VirtualGamepad::is_connected`] when
+/// no kernel driver / virtual pad is actually attached so FlipPad reports `"vigem": false`
+/// truthfully and keeps keyboard fallback active.
+pub trait VirtualGamepad: Send + Sync + std::fmt::Debug {
+    fn is_connected(&self) -> bool;
+    fn update(&self, report: &VirtualGamepadReport);
+    fn reset(&self);
+}
+
+#[derive(Debug, Default)]
+struct NoopVirtualGamepad;
+
+impl VirtualGamepad for NoopVirtualGamepad {
+    fn is_connected(&self) -> bool {
+        false
+    }
+
+    fn update(&self, _report: &VirtualGamepadReport) {}
+
+    fn reset(&self) {}
+}
+
+/// Encodes a [`GamepadInput`] with optional resampled steering `lx` into a symmetric XInput report.
+pub fn encode_virtual_gamepad_report(input: &GamepadInput, steer_lx: f64) -> VirtualGamepadReport {
+    let dx = if input.dx < -0.5 {
+        -1
+    } else if input.dx > 0.5 {
+        1
+    } else {
+        0
+    };
+    let dy = if input.dy < -0.5 {
+        -1
+    } else if input.dy > 0.5 {
+        1
+    } else {
+        0
+    };
+    VirtualGamepadReport {
+        lx: axis_to_i16_xinput(steer_lx),
+        ly: axis_to_i16_xinput(input.ly),
+        rx: axis_to_i16_xinput(input.rx),
+        ry: axis_to_i16_xinput(input.ry),
+        lt: trigger_to_u8_xinput(input.lt, (input.btn & gamepad_buttons::LT_BTN) != 0),
+        rt: trigger_to_u8_xinput(input.rt, (input.btn & gamepad_buttons::RT_BTN) != 0),
+        btn: input.btn,
+        dx,
+        dy,
+    }
+}
+
+/// Lightweight 2-sample host jitter buffer & bounded velocity extrapolator for analog steering.
+///
+/// - Rejects out-of-order timestamps inside the active reorder window (`250 ms`).
+/// - Linearly interpolates between bracketing samples when delayed by `interp_delay`.
+/// - Extrapolates during short packet loss with exponential decay, **hard-capped at `12 ms`**.
+/// - Guards against `0.0` overshoot when velocity returns toward center, and snaps instantly on `0.0`.
+/// - Fails safe to `0.0` after `150 ms` of silence.
+#[derive(Debug, Clone)]
+pub struct SteerResampler {
+    has_sample: bool,
+    has_prev: bool,
+    prev_ts: Option<Instant>,
+    prev_lx: f64,
+    last_ts: Option<Instant>,
+    last_lx: f64,
+    last_vel: f64, // normalized lx / sec
+    interp_delay: Duration,
+}
+
+impl Default for SteerResampler {
+    fn default() -> Self {
+        Self::new(Duration::from_secs_f64(STEER_INTERP_DELAY_SEC))
+    }
+}
+
+impl SteerResampler {
+    pub fn new(interp_delay: Duration) -> Self {
+        Self {
+            has_sample: false,
+            has_prev: false,
+            prev_ts: None,
+            prev_lx: 0.0,
+            last_ts: None,
+            last_lx: 0.0,
+            last_vel: 0.0,
+            interp_delay: interp_delay.min(Duration::from_millis(12)),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.has_sample = false;
+        self.has_prev = false;
+        self.prev_ts = None;
+        self.prev_lx = 0.0;
+        self.last_ts = None;
+        self.last_lx = 0.0;
+        self.last_vel = 0.0;
+    }
+
+    /// Pushes a new steering sample (`lx` in `-1..=1`, optional velocity in normalized units/sec).
+    /// Returns `false` if dropped as out-of-order.
+    pub fn push(
+        &mut self,
+        ts: Instant,
+        raw_lx: f64,
+        explicit_vel_norm_per_sec: Option<f64>,
+    ) -> bool {
+        let lx = if raw_lx.is_finite() {
+            raw_lx.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        if self.has_sample
+            && let Some(last_ts) = self.last_ts
+        {
+            if ts <= last_ts {
+                let stale_gap = last_ts.saturating_duration_since(ts).as_secs_f64();
+                if stale_gap <= STEER_REORDER_IDLE_SEC {
+                    return false;
+                }
+                self.reset();
+            } else if ts.duration_since(last_ts).as_secs_f64() > STEER_REORDER_IDLE_SEC {
+                self.has_prev = false;
+                self.prev_ts = None;
+            }
+        }
+
+        // Instant snap to 0.0 with zero residual velocity or interpolation tail.
+        if lx == 0.0 {
+            self.has_sample = true;
+            self.has_prev = false;
+            self.prev_ts = Some(ts);
+            self.prev_lx = 0.0;
+            self.last_ts = Some(ts);
+            self.last_lx = 0.0;
+            self.last_vel = 0.0;
+            return true;
+        }
+
+        let derived_vel = if self.has_sample
+            && let Some(last_ts) = self.last_ts
+        {
+            let dt = ts.saturating_duration_since(last_ts).as_secs_f64();
+            if (0.001..=STEER_FAILSAFE_SEC).contains(&dt) {
+                ((lx - self.last_lx) / dt)
+                    .clamp(-STEER_MAX_VEL_NORM_PER_SEC, STEER_MAX_VEL_NORM_PER_SEC)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let vel = explicit_vel_norm_per_sec
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-STEER_MAX_VEL_NORM_PER_SEC, STEER_MAX_VEL_NORM_PER_SEC))
+            .unwrap_or(derived_vel);
+
+        if self.has_sample {
+            self.prev_ts = self.last_ts;
+            self.prev_lx = self.last_lx;
+            self.has_prev = true;
+        }
+        self.has_sample = true;
+        self.last_ts = Some(ts);
+        self.last_lx = lx;
+        self.last_vel = vel;
+        true
+    }
+
+    pub fn sample(&self, now: Instant) -> f64 {
+        self.sample_with_delay(now, self.interp_delay)
+    }
+
+    pub fn sample_with_delay(&self, now: Instant, delay: Duration) -> f64 {
+        let (true, Some(last_ts)) = (self.has_sample, self.last_ts) else {
+            return 0.0;
+        };
+        if self.last_lx == 0.0 {
+            return 0.0;
+        }
+        let age_sec = now.saturating_duration_since(last_ts).as_secs_f64();
+        if age_sec > STEER_FAILSAFE_SEC {
+            return 0.0;
+        }
+        let target_ts = now.checked_sub(delay).unwrap_or(now);
+
+        // Interpolate cleanly between bracketing samples during normal jittered delivery.
+        if self.has_prev
+            && let Some(prev_ts) = self.prev_ts
+            && target_ts >= prev_ts
+            && target_ts <= last_ts
+        {
+            let span = last_ts.saturating_duration_since(prev_ts).as_secs_f64();
+            if span > 1e-6 {
+                let frac = (target_ts.saturating_duration_since(prev_ts).as_secs_f64() / span)
+                    .clamp(0.0, 1.0);
+                return (self.prev_lx + (self.last_lx - self.prev_lx) * frac).clamp(-1.0, 1.0);
+            }
+        }
+        if target_ts <= last_ts {
+            return self.last_lx;
+        }
+
+        // Bounded velocity extrapolation on dropped/late packet (hard 12 ms cap, exponential decay).
+        let miss_sec = target_ts.saturating_duration_since(last_ts).as_secs_f64();
+        let dt_extrap = miss_sec.min(STEER_MAX_EXTRAP_SEC);
+        let decay = (-dt_extrap / STEER_EXTRAP_DECAY_TAU_SEC).exp();
+        let mut pred = self.last_lx + self.last_vel * dt_extrap * decay;
+
+        // 0.0 overshoot guard when returning toward center.
+        if (self.last_lx > 0.0 && pred < 0.0) || (self.last_lx < 0.0 && pred > 0.0) {
+            pred = 0.0;
+        }
+        pred.clamp(-1.0, 1.0)
+    }
+}
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const GAMEPAD_SEQ_STALE_WINDOW: Duration = Duration::from_millis(1000);
 const GAMEPAD_SEQ_RESET_IDLE_WINDOW: Duration = Duration::from_millis(250);
@@ -128,6 +369,10 @@ struct InputState {
     next_look_at: Option<Instant>,
     next_watchdog_at: Option<Instant>,
     last_gamepad_at: Option<Instant>,
+    last_gamepad_input: GamepadInput,
+    vigem_session: Option<SessionId>,
+    steer_resampler: SteerResampler,
+    next_vigem_at: Option<Instant>,
     session_gamepad_seq: HashMap<SessionId, (u64, Instant)>,
     session_gamepad_stick_dir: HashMap<SessionId, (i8, i8)>,
 
@@ -152,16 +397,21 @@ impl InputState {
         !self.held_gamepad_vks.is_empty()
             || self.gamepad_look_rx != 0.0
             || self.gamepad_look_ry != 0.0
+            || self.next_vigem_at.is_some()
     }
 
     fn has_background_work(&self) -> bool {
         self.next_look_at.is_some()
+            || self.next_vigem_at.is_some()
             || self.next_watchdog_at.is_some()
             || !self.pending_chords.is_empty()
     }
 
     fn earliest_deadline(&self) -> Option<Instant> {
         let mut earliest = self.next_look_at;
+        if let Some(vt) = self.next_vigem_at {
+            earliest = Some(earliest.map_or(vt, |cur| cur.min(vt)));
+        }
         if let Some(wd) = self.next_watchdog_at {
             earliest = Some(earliest.map_or(wd, |cur| cur.min(wd)));
         }
@@ -187,6 +437,7 @@ struct ControllerInner {
     suppress_os: bool,
     record_events: bool,
     on_event: Option<EventCallback>,
+    virtual_gamepad: Arc<dyn VirtualGamepad>,
     /// Serializes mutating operations and OS emissions. Lock order: `op_lock` -> `state`.
     /// `state` is always dropped before calling `SendInput` / OS dispatch.
     op_lock: Mutex<()>,
@@ -296,10 +547,11 @@ impl ControllerInner {
             }
             let now = Instant::now();
             let look_due = state.next_look_at.is_some_and(|t| now >= t);
+            let vigem_due = state.next_vigem_at.is_some_and(|t| now >= t);
             let watchdog_due = state.next_watchdog_at.is_some_and(|t| now >= t);
             let chord_due = state.pending_chords.iter().any(|c| now >= c.release_at);
 
-            if !look_due && !watchdog_due && !chord_due {
+            if !look_due && !vigem_due && !watchdog_due && !chord_due {
                 match state.earliest_deadline() {
                     None => {
                         if let (Some(ev), Some(_)) = (&self.wake_event, &high_res_timer) {
@@ -366,6 +618,8 @@ impl ControllerInner {
             }
 
             // 2. Gamepad dead-man watchdog.
+            let mut vigem_reset = false;
+            let mut vigem_report: Option<VirtualGamepadReport> = None;
             if state.next_watchdog_at.is_some_and(|t| now >= t) {
                 if !state.has_gamepad_active() {
                     state.next_watchdog_at = None;
@@ -374,12 +628,39 @@ impl ControllerInner {
                     .is_some_and(|last| now.duration_since(last) > self.watchdog_duration)
                 {
                     release_gamepad_locked(&mut state, &mut out);
+                    vigem_reset = self.virtual_gamepad.is_connected();
                 } else {
                     state.next_watchdog_at = Some(now + WATCHDOG_POLL_INTERVAL);
                 }
             }
 
-            // 3. 250 Hz continuous right-stick camera look ticker.
+            // 3. 250 Hz virtual analog steering resampler (only when a VirtualGamepad is attached).
+            if state.next_vigem_at.is_some_and(|t| now >= t) {
+                if !self.virtual_gamepad.is_connected() {
+                    state.next_vigem_at = None;
+                } else {
+                    let smoothed_lx = state.steer_resampler.sample(now);
+                    vigem_report = Some(encode_virtual_gamepad_report(
+                        &state.last_gamepad_input,
+                        smoothed_lx,
+                    ));
+                    let silent = state.last_gamepad_at.is_none_or(|last| {
+                        now.duration_since(last).as_secs_f64() > STEER_FAILSAFE_SEC
+                    });
+                    if silent && state.last_gamepad_input.btn == 0 && smoothed_lx == 0.0 {
+                        state.next_vigem_at = None;
+                    } else {
+                        let scheduled = state.next_vigem_at.unwrap_or(now) + LOOK_TICK_INTERVAL;
+                        state.next_vigem_at = Some(if scheduled <= now {
+                            now + LOOK_TICK_INTERVAL
+                        } else {
+                            scheduled
+                        });
+                    }
+                }
+            }
+
+            // 4. 250 Hz continuous right-stick camera look ticker.
             if state.next_look_at.is_some_and(|t| now >= t) {
                 if state.gamepad_look_rx == 0.0 && state.gamepad_look_ry == 0.0 {
                     state.stop_look_locked();
@@ -412,6 +693,11 @@ impl ControllerInner {
             }
 
             drop(state);
+            if vigem_reset {
+                self.virtual_gamepad.reset();
+            } else if let Some(report) = vigem_report {
+                self.virtual_gamepad.update(&report);
+            }
             self.emit_events(out);
         }
     }
@@ -474,13 +760,19 @@ impl Drop for WinInputController {
 impl WinInputController {
     pub fn new(config: InputConfig) -> Self {
         let record_events = config.dry_run;
-        Self::build(config, None, false, record_events)
+        Self::build(
+            config,
+            None,
+            Arc::new(NoopVirtualGamepad),
+            false,
+            record_events,
+        )
     }
 
     /// Creates a controller that records events (even when `dry_run` is `false`)
     /// without invoking live OS input/clipboard/power APIs.
     pub fn new_recording(config: InputConfig) -> Self {
-        Self::build(config, None, true, true)
+        Self::build(config, None, Arc::new(NoopVirtualGamepad), true, true)
     }
 
     /// Creates a controller with an event observer callback and optional OS suppression
@@ -491,12 +783,34 @@ impl WinInputController {
         suppress_os: bool,
     ) -> Self {
         let record_events = config.dry_run || suppress_os;
-        Self::build(config, Some(on_event), suppress_os, record_events)
+        Self::build(
+            config,
+            Some(on_event),
+            Arc::new(NoopVirtualGamepad),
+            suppress_os,
+            record_events,
+        )
+    }
+
+    /// Creates a controller wired to a runtime-attached [`VirtualGamepad`] backend.
+    pub fn new_with_virtual_gamepad(
+        config: InputConfig,
+        virtual_gamepad: Arc<dyn VirtualGamepad>,
+        suppress_os: bool,
+    ) -> Self {
+        let record_events = config.dry_run || suppress_os;
+        Self::build(config, None, virtual_gamepad, suppress_os, record_events)
+    }
+
+    /// Returns `true` only when a real ViGEmBus / virtual gamepad backend is currently attached.
+    pub fn is_vigem_connected(&self) -> bool {
+        self.inner.virtual_gamepad.is_connected()
     }
 
     fn build(
         config: InputConfig,
         on_event: Option<EventCallback>,
+        virtual_gamepad: Arc<dyn VirtualGamepad>,
         suppress_os: bool,
         record_events: bool,
     ) -> Self {
@@ -529,6 +843,7 @@ impl WinInputController {
             suppress_os,
             record_events,
             on_event,
+            virtual_gamepad,
             op_lock: Mutex::new(()),
             state: Mutex::new(InputState::default()),
             wake_cv: Condvar::new(),
@@ -812,10 +1127,22 @@ impl WinInputController {
     }
 
     pub fn handle_gamepad(&self, input: &GamepadInput) {
-        self.handle_gamepad_for(DEFAULT_SESSION_ID, input);
+        self.handle_gamepad_with_motion_for(DEFAULT_SESSION_ID, input, 0, None);
     }
 
     pub fn handle_gamepad_for(&self, session_id: SessionId, input: &GamepadInput) {
+        self.handle_gamepad_with_motion_for(session_id, input, 0, None);
+    }
+
+    /// Handles a gamepad snapshot with optional monotonic sample timestamp (`ts_us`) and
+    /// normalized steering angular velocity (`vel_norm_per_sec`) for 250 Hz analog resampling.
+    pub fn handle_gamepad_with_motion_for(
+        &self,
+        session_id: SessionId,
+        input: &GamepadInput,
+        _ts_us: u64,
+        vel_norm_per_sec: Option<f64>,
+    ) {
         if self.inner.config.gamepad_mode.eq_ignore_ascii_case("off") {
             return;
         }
@@ -823,6 +1150,8 @@ impl WinInputController {
         let _op = lock_unpoison(&self.inner.op_lock);
         let mut out = Vec::new();
         let mut should_wake = false;
+        let mut immediate_vigem_report: Option<VirtualGamepadReport> = None;
+        let vigem_connected = self.inner.virtual_gamepad.is_connected();
         {
             let mut state = lock_unpoison(&self.inner.state);
             if state.closed {
@@ -845,102 +1174,143 @@ impl WinInputController {
                 state.session_gamepad_seq.insert(session_id, (seq, now));
             }
             state.last_gamepad_at = Some(now);
+            state.last_gamepad_input = input.clone();
 
-            let prev_dir = state
-                .session_gamepad_stick_dir
-                .get(&session_id)
-                .copied()
-                .unwrap_or((0, 0));
-            let (next, next_dir) = gamepad_to_keyboard_state_with_hysteresis(input, prev_dir);
-            if next_dir == (0, 0) {
-                state.session_gamepad_stick_dir.remove(&session_id);
-            } else {
-                state.session_gamepad_stick_dir.insert(session_id, next_dir);
-            }
-            let mut next_map: HashMap<u16, bool> = HashMap::with_capacity(next.keys.len());
-            for k in &next.keys {
-                next_map.entry(k.vk).or_insert(k.ext);
-            }
-
-            let mut up_list: Vec<(u16, bool)> = state
-                .held_gamepad_vks
-                .iter()
-                .filter(|(vk, (_, sessions))| {
-                    sessions.contains(&session_id) && !next_map.contains_key(vk)
-                })
-                .map(|(&vk, &(ext, _))| (vk, ext))
-                .collect();
-            let mut down_list: Vec<(u16, bool)> = next_map
-                .iter()
-                .filter(|(vk, _)| {
-                    !state
-                        .held_gamepad_vks
-                        .get(vk)
-                        .is_some_and(|(_, sessions)| sessions.contains(&session_id))
-                })
-                .map(|(&vk, &ext)| (vk, ext))
-                .collect();
-
-            // Release non-modifiers before modifiers; press modifiers before non-modifiers.
-            up_list.sort_by_key(|&(vk, _)| (is_modifier_vk(vk), vk));
-            down_list.sort_by_key(|&(vk, _)| (!is_modifier_vk(vk), vk));
-
-            for (vk, ext) in up_list {
-                apply_key_locked(
-                    &mut state,
-                    vk,
-                    false,
-                    ext,
-                    KeySource::Gamepad,
-                    session_id,
-                    &mut out,
-                );
-            }
-            for (vk, ext) in down_list {
-                apply_key_locked(
-                    &mut state,
-                    vk,
-                    true,
-                    ext,
-                    KeySource::Gamepad,
-                    session_id,
-                    &mut out,
-                );
-            }
-
-            if self.inner.config.dry_run {
-                if next.look_dx != 0 || next.look_dy != 0 {
-                    out.push(InputEvent::Move {
-                        dx: next.look_dx,
-                        dy: next.look_dy,
-                    });
-                }
-            } else if next.smooth_rx != 0.0 || next.smooth_ry != 0.0 {
-                let was_idle = state.next_look_at.is_none();
-                state.active_look_session = Some(session_id);
-                state.gamepad_look_rx = next.smooth_rx;
-                state.gamepad_look_ry = next.smooth_ry;
-                if was_idle {
-                    state.look_last_tick = Some(now);
-                    state.next_look_at = Some(now + LOOK_TICK_INTERVAL);
-                    should_wake = true;
-                }
-            } else if state.active_look_session.is_none_or(|s| s == session_id) {
-                state.stop_look_locked();
-            }
-
-            if !self.inner.config.dry_run && state.has_gamepad_active() {
-                if state.next_watchdog_at.is_none() {
-                    state.next_watchdog_at = Some(now + WATCHDOG_POLL_INTERVAL);
-                    should_wake = true;
+            if vigem_connected {
+                state.vigem_session = Some(session_id);
+                state.steer_resampler.push(now, input.lx, vel_norm_per_sec);
+                let steer_lx = if input.lx == 0.0 {
+                    0.0
+                } else {
+                    state.steer_resampler.sample(now)
+                };
+                immediate_vigem_report = Some(encode_virtual_gamepad_report(input, steer_lx));
+                if !self.inner.config.dry_run {
+                    let any_active = input.lx != 0.0
+                        || input.ly != 0.0
+                        || input.rx != 0.0
+                        || input.ry != 0.0
+                        || input.lt != 0.0
+                        || input.rt != 0.0
+                        || input.dx != 0.0
+                        || input.dy != 0.0
+                        || input.btn != 0;
+                    if any_active {
+                        if state.next_vigem_at.is_none() {
+                            state.next_vigem_at = Some(now + LOOK_TICK_INTERVAL);
+                            should_wake = true;
+                        }
+                    } else {
+                        state.next_vigem_at = None;
+                    }
+                    if state.next_watchdog_at.is_none() && state.has_gamepad_active() {
+                        state.next_watchdog_at = Some(now + WATCHDOG_POLL_INTERVAL);
+                        should_wake = true;
+                    }
+                    if should_wake || state.has_background_work() {
+                        let _ = self.inner.ensure_worker_locked(&mut state);
+                    }
                 }
             } else {
-                state.next_watchdog_at = None;
-            }
+                let prev_dir = state
+                    .session_gamepad_stick_dir
+                    .get(&session_id)
+                    .copied()
+                    .unwrap_or((0, 0));
+                let (next, next_dir) = gamepad_to_keyboard_state_with_hysteresis(input, prev_dir);
+                if next_dir == (0, 0) {
+                    state.session_gamepad_stick_dir.remove(&session_id);
+                } else {
+                    state.session_gamepad_stick_dir.insert(session_id, next_dir);
+                }
+                let mut next_map: HashMap<u16, bool> = HashMap::with_capacity(next.keys.len());
+                for k in &next.keys {
+                    next_map.entry(k.vk).or_insert(k.ext);
+                }
 
-            if should_wake || state.has_background_work() {
-                let _ = self.inner.ensure_worker_locked(&mut state);
+                let mut up_list: Vec<(u16, bool)> = state
+                    .held_gamepad_vks
+                    .iter()
+                    .filter(|(vk, (_, sessions))| {
+                        sessions.contains(&session_id) && !next_map.contains_key(vk)
+                    })
+                    .map(|(&vk, &(ext, _))| (vk, ext))
+                    .collect();
+                let mut down_list: Vec<(u16, bool)> = next_map
+                    .iter()
+                    .filter(|(vk, _)| {
+                        !state
+                            .held_gamepad_vks
+                            .get(vk)
+                            .is_some_and(|(_, sessions)| sessions.contains(&session_id))
+                    })
+                    .map(|(&vk, &ext)| (vk, ext))
+                    .collect();
+
+                // Release non-modifiers before modifiers; press modifiers before non-modifiers.
+                up_list.sort_by_key(|&(vk, _)| (is_modifier_vk(vk), vk));
+                down_list.sort_by_key(|&(vk, _)| (!is_modifier_vk(vk), vk));
+
+                for (vk, ext) in up_list {
+                    apply_key_locked(
+                        &mut state,
+                        vk,
+                        false,
+                        ext,
+                        KeySource::Gamepad,
+                        session_id,
+                        &mut out,
+                    );
+                }
+                for (vk, ext) in down_list {
+                    apply_key_locked(
+                        &mut state,
+                        vk,
+                        true,
+                        ext,
+                        KeySource::Gamepad,
+                        session_id,
+                        &mut out,
+                    );
+                }
+
+                if self.inner.config.dry_run {
+                    if next.look_dx != 0 || next.look_dy != 0 {
+                        out.push(InputEvent::Move {
+                            dx: next.look_dx,
+                            dy: next.look_dy,
+                        });
+                    }
+                } else if next.smooth_rx != 0.0 || next.smooth_ry != 0.0 {
+                    let was_idle = state.next_look_at.is_none();
+                    state.active_look_session = Some(session_id);
+                    state.gamepad_look_rx = next.smooth_rx;
+                    state.gamepad_look_ry = next.smooth_ry;
+                    if was_idle {
+                        state.look_last_tick = Some(now);
+                        state.next_look_at = Some(now + LOOK_TICK_INTERVAL);
+                        should_wake = true;
+                    }
+                } else if state.active_look_session.is_none_or(|s| s == session_id) {
+                    state.stop_look_locked();
+                }
+
+                if !self.inner.config.dry_run && state.has_gamepad_active() {
+                    if state.next_watchdog_at.is_none() {
+                        state.next_watchdog_at = Some(now + WATCHDOG_POLL_INTERVAL);
+                        should_wake = true;
+                    }
+                } else {
+                    state.next_watchdog_at = None;
+                }
+
+                if should_wake || state.has_background_work() {
+                    let _ = self.inner.ensure_worker_locked(&mut state);
+                }
             }
+        }
+        if let Some(report) = immediate_vigem_report {
+            self.inner.virtual_gamepad.update(&report);
         }
         if should_wake {
             self.inner.notify_wake();
@@ -952,9 +1322,13 @@ impl WinInputController {
     pub fn release_gamepad_only(&self) {
         let _op = lock_unpoison(&self.inner.op_lock);
         let mut out = Vec::new();
+        let reset_vigem = self.inner.virtual_gamepad.is_connected();
         {
             let mut state = lock_unpoison(&self.inner.state);
             release_gamepad_locked(&mut state, &mut out);
+        }
+        if reset_vigem {
+            self.inner.virtual_gamepad.reset();
         }
         self.inner.wake_cv.notify_all();
         self.inner.emit_events(out);
@@ -1150,9 +1524,14 @@ impl WinInputController {
     pub fn release_session(&self, session_id: SessionId) {
         let _op = lock_unpoison(&self.inner.op_lock);
         let mut out = Vec::new();
-        {
+        let reset_vigem = {
             let mut state = lock_unpoison(&self.inner.state);
+            let had_vigem = state.vigem_session == Some(session_id);
             release_session_locked(&mut state, session_id, &mut out);
+            had_vigem && self.inner.virtual_gamepad.is_connected()
+        };
+        if reset_vigem {
+            self.inner.virtual_gamepad.reset();
         }
         self.inner.wake_cv.notify_all();
         self.inner.emit_events(out);
@@ -1161,9 +1540,13 @@ impl WinInputController {
     pub fn release_all(&self) {
         let _op = lock_unpoison(&self.inner.op_lock);
         let mut out = Vec::new();
+        let reset_vigem = self.inner.virtual_gamepad.is_connected();
         {
             let mut state = lock_unpoison(&self.inner.state);
             release_all_locked(&mut state, &mut out);
+        }
+        if reset_vigem {
+            self.inner.virtual_gamepad.reset();
         }
         self.inner.wake_cv.notify_all();
         self.inner.emit_events(out);
@@ -1173,6 +1556,7 @@ impl WinInputController {
         let handle = {
             let _op = lock_unpoison(&self.inner.op_lock);
             let mut out = Vec::new();
+            let reset_vigem = self.inner.virtual_gamepad.is_connected();
             let handle = {
                 let mut state = lock_unpoison(&self.inner.state);
                 if state.closed {
@@ -1182,6 +1566,9 @@ impl WinInputController {
                 state.closed = true;
                 state.worker_handle.take()
             };
+            if reset_vigem {
+                self.inner.virtual_gamepad.reset();
+            }
             self.inner.notify_wake();
             self.inner.emit_events(out);
             handle
@@ -1374,6 +1761,12 @@ fn release_session_locked(
     if state.active_look_session == Some(session_id) {
         state.stop_look_locked();
     }
+    if state.vigem_session == Some(session_id) {
+        state.vigem_session = None;
+        state.next_vigem_at = None;
+        state.steer_resampler.reset();
+        state.last_gamepad_input = GamepadInput::default();
+    }
     if !state.has_gamepad_active() {
         state.next_watchdog_at = None;
     }
@@ -1382,6 +1775,10 @@ fn release_session_locked(
 fn release_gamepad_locked(state: &mut InputState, out: &mut Vec<InputEvent>) {
     state.stop_look_locked();
     state.next_watchdog_at = None;
+    state.next_vigem_at = None;
+    state.vigem_session = None;
+    state.steer_resampler.reset();
+    state.last_gamepad_input = GamepadInput::default();
     state.session_gamepad_seq.clear();
     state.session_gamepad_stick_dir.clear();
 
@@ -1408,6 +1805,10 @@ fn release_all_locked(state: &mut InputState, out: &mut Vec<InputEvent>) {
     state.stop_look_locked();
     state.session_mouse_rem.clear();
     state.next_watchdog_at = None;
+    state.next_vigem_at = None;
+    state.vigem_session = None;
+    state.steer_resampler.reset();
+    state.last_gamepad_input = GamepadInput::default();
     state.pending_chords.clear();
     state.chord_gen = state.chord_gen.wrapping_add(1);
     state.session_gamepad_seq.clear();

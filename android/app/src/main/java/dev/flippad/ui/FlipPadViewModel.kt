@@ -216,12 +216,7 @@ class FlipPadViewModel(
                 return@setMotionDeltaListener
             }
             val nowNs = System.nanoTime()
-            val prevNs = lastDeltaNs.getAndSet(nowNs)
-            val dtSec = if (prevNs > 0L && nowNs > prevNs) {
-                ((nowNs - prevNs) * 1e-9f).coerceIn(0.002f, 0.05f)
-            } else {
-                0.01f
-            }
+            val dtSec = motionEngine.lastGyroDtSec().coerceIn(0.002f, 0.05f)
 
             val tab = _selectedTab.value
             val isPadAirMouse = tab == FlipPadTab.PAD
@@ -247,13 +242,16 @@ class FlipPadViewModel(
             } else if (isGameActive && gameMode == GamepadGyroMode.RIGHT_STICK) {
                 val yawDps = (degX / dtSec) * cur.gyroSensitivity
                 val pitchDps = (degY / dtSec) * cur.gyroSensitivity
+                // Note: MotionEngine tightening v*(|v|/T) < T iff |v| < T, so deadzoneDegPerSec = cur.gyroDeadzone
+                // turns the soft taper below T into a crisp zero floor without double-deadzoning above T.
                 val (rx, ry) = MotionMath.gyroRateToRightStick(
                     yawDegPerSec = yawDps,
                     pitchDegPerSec = pitchDps,
                     maxTurnRateDegPerSec = 90f,
-                    antiDeadzone = 0.24f,
+                    antiDeadzone = 0.0f,
                     curveGamma = 1.0f,
                     maxOutput = 0.98f,
+                    deadzoneDegPerSec = cur.gyroDeadzone,
                 )
                 synchronized(gamepadStateLock) {
                     val next = latestGamepadState.copy(
@@ -340,6 +338,22 @@ class FlipPadViewModel(
             tiltDeadzoneDeg = cur.tiltDeadzoneDeg,
             antiDeadzone = cur.tiltAntiDeadzone,
             exponent = cur.tiltExponent,
+            tiltCurveType = cur.tiltCurveType,
+            tiltSCurveMix = cur.tiltSCurveMix,
+            tiltInvertSteer = cur.tiltInvertSteer,
+            tiltSteeringPlane = cur.tiltSteeringPlane,
+            tiltFilterMode = cur.tiltFilterMode,
+            tiltMinCutoffHz = cur.tiltMinCutoffHz,
+            tiltBeta = cur.tiltBeta,
+            tiltMaxCutoffHz = cur.tiltMaxCutoffHz,
+            tiltTremorGateDps = cur.tiltTremorGateDps,
+            tiltRtcBoost = cur.tiltRtcBoost,
+            tiltAnchorTauGSec = cur.tiltAnchorTauGSec,
+            tiltVqfTauAccSec = cur.tiltVqfTauAccSec,
+            tiltNotchEnabled = cur.tiltNotchEnabled,
+            tiltNotchFreqHz = cur.tiltNotchFreqHz,
+            tiltNotchQ = cur.tiltNotchQ,
+            tiltLeadCompMs = cur.tiltLeadCompMs,
             gyroAccel = cur.gyroAccel,
             gyroSpace = cur.gyroSpace,
             gyroFilterMode = cur.gyroFilterMode,
@@ -364,14 +378,34 @@ class FlipPadViewModel(
         val r2 = state.rt > 0.20f || (state.buttons and GamepadButtons.RT_BTN) != 0
         l2HeldForGyro = l2
         r2HeldForGyro = r2
-        val act = prefs.currentSettings().gyroActivationMode
-        val dampenHeld = when (act) {
-            GyroActivationMode.HOLD_L2 -> r2
-            else -> l2 || r2
+        val cur = prefs.currentSettings()
+        val act = cur.gyroActivationMode
+        val isTilt = cur.gamepadGyroMode == GamepadGyroMode.TILT_STEER
+        // Never apply FPS ADS trigger dampening during racing gas/brake (TILT_STEER)!
+        val dampenHeld = if (isTilt) {
+            false
+        } else {
+            when (act) {
+                GyroActivationMode.HOLD_L2 -> r2
+                else -> l2 || r2
+            }
         }
         motionEngine.setTriggerHeld(dampenHeld)
         if (!isGamepadGyroGateOpen(act)) {
-            zeroRightStickIfActive()
+            if (isTilt) {
+                synchronized(gamepadStateLock) {
+                    if (latestGamepadState.lx != 0f) {
+                        val cleared = latestGamepadState.copy(
+                            lx = 0f,
+                            buttons = faceButtonsMask or paddleButtonsMask,
+                        )
+                        latestGamepadState = cleared
+                        hub.sendGamepad(cleared)
+                    }
+                }
+            } else {
+                zeroRightStickIfActive()
+            }
         }
     }
 
@@ -895,16 +929,19 @@ class FlipPadViewModel(
             (tab == FlipPadTab.PAD || (tab == FlipPadTab.GAME && (gameMode == GamepadGyroMode.AIR_MOUSE || gameMode == GamepadGyroMode.RIGHT_STICK)))
         val needTilt = activeAllowed && _tiltSteeringActive.value && motionEngine.tiltSteeringAvailable &&
             tab == FlipPadTab.GAME && gameMode == GamepadGyroMode.TILT_STEER
-        val startAir = needAirMouse || (wantDsu && motionEngine.airMouseAvailable)
+        // Avoid waking full aim-gyro pipeline when DSU is enabled solely alongside TILT_STEER.
+        val startAir = needAirMouse || (wantDsu && !needTilt && motionEngine.airMouseAvailable)
         val startTilt = needTilt || (wantDsu && motionEngine.tiltSteeringAvailable && !startAir)
         if (!startAir && !startTilt) {
             persistGyroBiasIfChanged()
             motionEngine.stop()
             return false
         }
+        val periodUs = if (needTilt) MotionEngine.MIN_SAMPLING_PERIOD_US else 10_000
         val ok = motionEngine.start(
             includeAirMouse = startAir,
             includeTiltSteering = startTilt,
+            samplingPeriodUs = periodUs,
         )
         if (!ok) {
             if (needAirMouse) _airMouseActive.value = false
@@ -1005,7 +1042,21 @@ class FlipPadViewModel(
         }
         synchronized(gamepadStateLock) {
             faceButtonsMask = state.buttons
-            val merged = state.copy(buttons = faceButtonsMask or paddleButtonsMask)
+            val cur = prefs.currentSettings()
+            val mergedRaw = state.copy(buttons = faceButtonsMask or paddleButtonsMask)
+            val l2 = mergedRaw.lt > 0.20f || (mergedRaw.buttons and GamepadButtons.LT_BTN) != 0
+            val r2 = mergedRaw.rt > 0.20f || (mergedRaw.buttons and GamepadButtons.RT_BTN) != 0
+            val gateOpen = when (cur.gyroActivationMode) {
+                GyroActivationMode.TOGGLE -> true
+                GyroActivationMode.HOLD_L2 -> l2
+                GyroActivationMode.HOLD_R2 -> r2
+                GyroActivationMode.HOLD_L2_OR_R2 -> l2 || r2
+            }
+            val merged = if (cur.gamepadGyroMode == GamepadGyroMode.TILT_STEER && !gateOpen) {
+                mergedRaw.copy(lx = 0f)
+            } else {
+                mergedRaw
+            }
             latestGamepadState = merged
             updateTriggerGyroFlags(merged)
             hub.sendGamepad(merged)
@@ -1136,14 +1187,19 @@ class FlipPadViewModel(
     }
 
     fun changeLayoutPreset(preset: GamepadLayoutPreset) {
-        val prevPreset = settings.value.gamepadLayoutPreset
-        val prevGyroMode = settings.value.gamepadGyroMode
+        val cur = settings.value
+        val prevPreset = cur.gamepadLayoutPreset
+        val prevGyroMode = cur.gamepadGyroMode
         var nextGyroMode = prevGyroMode
+        var nextPriorMode = cur.priorNonRacingGyroMode
         if (prevPreset != preset) {
             if (preset == GamepadLayoutPreset.RACING) {
                 _airMouseActive.value = false
                 zeroRightStickIfActive()
                 resetGyroAccumulators()
+                if (prevGyroMode != GamepadGyroMode.TILT_STEER) {
+                    nextPriorMode = prevGyroMode
+                }
                 nextGyroMode = GamepadGyroMode.TILT_STEER
             } else if (prevPreset == GamepadLayoutPreset.RACING) {
                 _tiltSteeringActive.value = false
@@ -1156,11 +1212,17 @@ class FlipPadViewModel(
                     hub.sendGamepad(cleared)
                 }
                 if (prevGyroMode == GamepadGyroMode.TILT_STEER) {
-                    nextGyroMode = GamepadGyroMode.AIR_MOUSE
+                    nextGyroMode = nextPriorMode
                 }
             }
         }
-        updateSettings { it.copy(gamepadLayoutPreset = preset, gamepadGyroMode = nextGyroMode) }
+        updateSettings {
+            it.copy(
+                gamepadLayoutPreset = preset,
+                gamepadGyroMode = nextGyroMode,
+                priorNonRacingGyroMode = nextPriorMode,
+            )
+        }
     }
 
     fun tapKey(modifiers: Int, usageId: Int) {

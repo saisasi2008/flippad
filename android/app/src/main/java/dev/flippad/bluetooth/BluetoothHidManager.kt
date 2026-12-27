@@ -161,6 +161,7 @@ class BluetoothHidManager(
 
     private val pendingGamepad = AtomicReference<GamepadState?>(null)
     private val gamepadFlushScheduled = AtomicBoolean(false)
+    private val lastGamepadSendNs = AtomicLong(0L)
 
     @Volatile
     private var lastBatteryPercent: Int = 100
@@ -414,8 +415,21 @@ class BluetoothHidManager(
             return
         }
         pendingGamepad.set(state)
-        if (gamepadFlushScheduled.compareAndSet(false, true)) {
+        if (state == GamepadState.NEUTRAL) {
+            // Never delay neutral zero-snap release behind the 125 Hz pacing timer.
+            senderHandler.removeCallbacks(gamepadFlushRunnable)
+            gamepadFlushScheduled.set(true)
             senderHandler.post(gamepadFlushRunnable)
+            return
+        }
+        if (gamepadFlushScheduled.compareAndSet(false, true)) {
+            val elapsedMs = (System.nanoTime() - lastGamepadSendNs.get()) / 1_000_000L
+            val waitMs = (GAMEPAD_FLUSH_PACE_MS - elapsedMs).coerceIn(0L, GAMEPAD_FLUSH_PACE_MS)
+            if (waitMs > 0L && lastGamepadSendNs.get() != 0L) {
+                senderHandler.postDelayed(gamepadFlushRunnable, waitMs)
+            } else {
+                senderHandler.post(gamepadFlushRunnable)
+            }
         }
     }
 
@@ -480,6 +494,8 @@ class BluetoothHidManager(
     private fun clearPendingQueues() {
         senderHandler.removeCallbacks(mouseFlushRunnable)
         mouseFlushScheduled.set(false)
+        senderHandler.removeCallbacks(gamepadFlushRunnable)
+        gamepadFlushScheduled.set(false)
         synchronized(mouseLock) {
             pendingDx = 0
             pendingDy = 0
@@ -632,6 +648,7 @@ class BluetoothHidManager(
     private val gamepadFlushRunnable = Runnable {
         gamepadFlushScheduled.set(false)
         val state = pendingGamepad.getAndSet(null) ?: return@Runnable
+        lastGamepadSendNs.set(System.nanoTime())
         val retries = if (state == GamepadState.NEUTRAL) RELEASE_RETRY_COUNT else 0
         sendReportDirect(
             FlipPadHidDescriptor.REPORT_ID_GAMEPAD,
@@ -1106,6 +1123,7 @@ class BluetoothHidManager(
 
     companion object {
         private const val MOUSE_CHUNK_PACE_MS = 8L
+        private const val GAMEPAD_FLUSH_PACE_MS = 8L // ~125 Hz cap so 200 Hz tilt doesn't flood BT HID
         private const val RELEASE_RETRY_COUNT = 2
         private const val RELEASE_RETRY_DELAY_MS = 18L
     }

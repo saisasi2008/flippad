@@ -15,7 +15,7 @@ use sha1::{Digest as _, Sha1};
 use subtle::ConstantTimeEq as _;
 
 pub const PROTO_VERSION: u32 = 1;
-pub const SERVER_VERSION: &str = "1.0.6";
+pub const SERVER_VERSION: &str = "1.0.7";
 pub const DEFAULT_PORT: u16 = 37_284;
 pub const DEFAULT_WEB_PORT: u16 = 37_285;
 pub const DEFAULT_HTTPS_PORT: u16 = 37_286;
@@ -1052,6 +1052,31 @@ pub fn normalize_trigger(v: f64) -> f64 {
     norm.clamp(0.0, 1.0)
 }
 
+/// Converts a normalized axis (`-1.0..=1.0`) to a symmetric XInput/ViGEm `i16`
+/// (`-32767..=32767`, intentionally avoiding `-32768` left-bias asymmetry).
+/// Values outside `-1.0..=1.0` are clamped directly (no byte-scale heuristic).
+pub fn axis_to_i16_xinput(v: f64) -> i16 {
+    if !v.is_finite() || v == 0.0 {
+        return 0;
+    }
+    let scaled = (v.clamp(-1.0, 1.0) * 32_767.0)
+        .round()
+        .clamp(-32_767.0, 32_767.0) as i16;
+    if scaled == 0 { 0 } else { scaled }
+}
+
+/// Converts a normalized analog trigger (`0.0..=1.0`) or digital press to `0..=255`.
+/// Values outside `0.0..=1.0` are clamped directly (no byte-scale heuristic).
+pub fn trigger_to_u8_xinput(v: f64, digital_pressed: bool) -> u8 {
+    if digital_pressed {
+        return 255;
+    }
+    if !v.is_finite() || v <= 0.0 {
+        return 0;
+    }
+    (v.clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
 /// Applies a scaled radial deadzone and power response curve to an analog stick vector.
 pub fn apply_scaled_radial_deadzone(
     x: f64,
@@ -2007,6 +2032,23 @@ mod tests {
         );
         assert_eq!(d3, (0, 0));
         assert!(s3.keys.is_empty());
+    }
+
+    #[test]
+    fn symmetric_xinput_axis_and_trigger_quantization() {
+        assert_eq!(axis_to_i16_xinput(0.0), 0);
+        assert_eq!(axis_to_i16_xinput(-0.0), 0);
+        assert_eq!(axis_to_i16_xinput(f64::NAN), 0);
+        assert_eq!(axis_to_i16_xinput(1.0), 32_767);
+        assert_eq!(axis_to_i16_xinput(1.5), 32_767);
+        assert_eq!(axis_to_i16_xinput(-1.0), -32_767);
+        assert_eq!(axis_to_i16_xinput(-1.5), -32_767);
+        assert_eq!(axis_to_i16_xinput(0.5), -axis_to_i16_xinput(-0.5));
+        assert_eq!(trigger_to_u8_xinput(0.0, false), 0);
+        assert_eq!(trigger_to_u8_xinput(0.5, false), 128);
+        assert_eq!(trigger_to_u8_xinput(1.0, false), 255);
+        assert_eq!(trigger_to_u8_xinput(0.0, true), 255);
+        assert_eq!(trigger_to_u8_xinput(f64::NAN, false), 0);
     }
 
     #[test]

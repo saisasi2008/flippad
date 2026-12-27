@@ -294,11 +294,14 @@ pub fn encode_data_packet(
     pkt[68..76].copy_from_slice(&motion_ts_us.to_le_bytes());
 
     // [76..88]: acceleration X/Y/Z (f32 LE, in g).
+    // Note: FlipPad Android `MotionEngine.kt` transmits calibrated screen-remapped axes
+    // (+X right, +Y up, +Z out of screen); passed straight through without altering wire signs.
+    // (Cemuhook/Dolphin DS4 reference maps left=+X, down=+Y/up=-Y, fwd=+Z.)
     pkt[76..80].copy_from_slice(&sanitize_f32(motion.ax, 16.0).to_le_bytes());
     pkt[80..84].copy_from_slice(&sanitize_f32(motion.ay, 16.0).to_le_bytes());
     pkt[84..88].copy_from_slice(&sanitize_f32(motion.az, 16.0).to_le_bytes());
 
-    // [88..100]: gyroscope pitch/yaw/roll (f32 LE, in deg/s).
+    // [88..100]: gyroscope pitch/yaw/roll (f32 LE, in deg/s; pitch+, yaw+, roll+).
     pkt[88..92].copy_from_slice(&sanitize_f32(motion.gx, 4000.0).to_le_bytes());
     pkt[92..96].copy_from_slice(&sanitize_f32(motion.gy, 4000.0).to_le_bytes());
     pkt[96..100].copy_from_slice(&sanitize_f32(motion.gz, 4000.0).to_le_bytes());
@@ -384,6 +387,7 @@ struct DsuState {
     gamepad: DsuGamepadState,
     motion: DsuMotionSample,
     last_accel_bits: Option<[u32; 3]>,
+    last_motion_at: Option<Instant>,
     motion_ts_us: u64,
 }
 
@@ -396,6 +400,7 @@ impl DsuState {
             gamepad: DsuGamepadState::default(),
             motion: DsuMotionSample::default(),
             last_accel_bits: None,
+            last_motion_at: None,
             motion_ts_us: 0,
         }
     }
@@ -435,17 +440,25 @@ impl DsuState {
             sanitized.ay.to_bits(),
             sanitized.az.to_bits(),
         ];
-        // Cemuhook spec: update motion timestamp ONLY when acceleration changes.
+        // Cemuhook spec: update motion timestamp ONLY when acceleration changes,
+        // and enforce monotonic non-regression (unless idle > 1 s for client reconnect).
         if self.last_accel_bits != Some(accel_bits) {
             self.last_accel_bits = Some(accel_bits);
-            self.motion_ts_us = if sanitized.ts_us > 0 {
+            let candidate_ts = if sanitized.ts_us > 0 {
                 sanitized.ts_us
             } else {
                 now.duration_since(self.started_at)
                     .as_micros()
                     .min(u128::from(u64::MAX)) as u64
             };
+            let reconnected = self
+                .last_motion_at
+                .is_some_and(|prev| now.saturating_duration_since(prev) > Duration::from_secs(1));
+            if self.motion_ts_us == 0 || candidate_ts > self.motion_ts_us || reconnected {
+                self.motion_ts_us = candidate_ts;
+            }
         }
+        self.last_motion_at = Some(now);
         self.motion = sanitized;
     }
 
@@ -843,6 +856,36 @@ mod tests {
             t0 + Duration::from_millis(20),
         );
         assert_eq!(st.motion_ts_us, 3_000);
+
+        // Out-of-order motion packet with smaller ts_us MUST NOT regress motion_ts_us.
+        st.apply_motion(
+            DsuMotionSample {
+                ts_us: 2_500,
+                ax: 0.12,
+                ay: 0.0,
+                az: 1.0,
+                gx: 1.0,
+                gy: 0.0,
+                gz: 0.0,
+            },
+            t0 + Duration::from_millis(25),
+        );
+        assert_eq!(st.motion_ts_us, 3_000);
+
+        // After >1 s idle (client reconnect/restart), smaller ts_us resets cleanly.
+        st.apply_motion(
+            DsuMotionSample {
+                ts_us: 500,
+                ax: 0.2,
+                ay: 0.0,
+                az: 1.0,
+                gx: 0.0,
+                gy: 0.0,
+                gz: 0.0,
+            },
+            t0 + Duration::from_millis(1_500),
+        );
+        assert_eq!(st.motion_ts_us, 500);
 
         // 5s expiry constant check.
         let addr: SocketAddr = "127.0.0.1:45000".parse().unwrap_or_else(|_| unreachable!());
