@@ -82,6 +82,7 @@ const NET_PROFILE_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RATE_LIMIT_MS: u64 = 300_000;
 const BASE_RATE_LIMIT_MS: u64 = 30_000;
 const PIN_LOCKOUT_THRESHOLD: u32 = 5;
+const PIN_FAILURE_DECAY_MS: u64 = MAX_RATE_LIMIT_MS * 2;
 
 const CSP_HEADER: &str = "default-src 'self'; font-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; base-uri 'none'; frame-ancestors 'none'";
 const CSP_DESKTOP_HEADER: &str = "default-src 'self'; font-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; base-uri 'none'; frame-ancestors 'none'";
@@ -1118,23 +1119,29 @@ impl SharedServer {
             _ => {}
         }
 
-        let (is_trusted, input_session_id) = {
+        let (is_trusted, input_session_id, should_release) = {
+            let st = lock_unpoisoned(&self.state);
             let mut ctx = lock_unpoisoned(ctx_arc);
-            let device_blocked_or_revoked = ctx.device_id.as_deref().is_some_and(|did| {
-                let st = lock_unpoisoned(&self.state);
-                st.registry.is_blocked(did) || st.registry.is_revoked(did)
-            });
+            let device_blocked_or_revoked = ctx
+                .device_id
+                .as_deref()
+                .is_some_and(|did| st.registry.is_blocked(did) || st.registry.is_revoked(did));
             let trusted = !device_blocked_or_revoked
                 && (ctx.authenticated
                     || self.required_pin.is_none()
                     || (ctx.transport == Transport::TcpAdb && ctx.is_loopback));
+            let mut release = false;
             if trusted {
                 ctx.last_auth_at = now_ms();
             } else if device_blocked_or_revoked {
+                release = ctx.authenticated;
                 ctx.authenticated = false;
             }
-            (trusted, ctx.input_session_id)
+            (trusted, ctx.input_session_id, release)
         };
+        if should_release {
+            self.input.release_session(input_session_id);
+        }
         if !is_trusted {
             send_reply(
                 sink,
@@ -1503,7 +1510,9 @@ impl SharedServer {
                 };
             }
             fail.count
-        } else if st.pin_failures.len() >= MAX_PIN_FAILURES {
+        } else if st.pin_failures.len() >= MAX_PIN_FAILURES
+            && st.pin_failures.values().all(|f| f.lock_until > now)
+        {
             // All tracked slots hold active lockouts — fail closed rather than evicting them.
             lock_unpoisoned(ctx_arc).authenticated = false;
             return HelloOutcome {
@@ -2564,7 +2573,9 @@ fn notify_expired_sinks_best_effort(sinks: Vec<ReplySink>, reason: &'static str)
 }
 
 fn prune_pin_failures(failures: &mut HashMap<String, PinFailure>, now: u64) {
-    failures.retain(|_, info| info.lock_until == 0 || info.lock_until > now);
+    failures.retain(|_, info| {
+        info.lock_until > now || now.saturating_sub(info.last_attempt) < PIN_FAILURE_DECAY_MS
+    });
     while failures.len() > MAX_PIN_FAILURES {
         if !evict_oldest_pin_failure(failures, now) {
             break;
@@ -5993,5 +6004,155 @@ mod tests {
         let res = run_command_with_timeout(&mut cmd, Duration::from_millis(250));
         assert!(res.is_none());
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handle_message_revoked_device_releases_held_inputs_and_avoids_lock_inversion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let srv = Arc::new(
+            FlipPadServer::start(ServerConfig {
+                host: String::from("127.0.0.1"),
+                tcp_host: String::from("127.0.0.1"),
+                port: 0,
+                tcp_port: 0,
+                web_port: 0,
+                dsu_port: Some(0),
+                pin: Some(String::from("4242")),
+                dry_run: true,
+                quiet: true,
+                beacon: false,
+                data_dir: None,
+                ..ServerConfig::default()
+            })
+            .await?,
+        );
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+        let peer: SocketAddr = "127.0.0.1:45001".parse()?;
+        let sink = ReplySink::Udp {
+            socket: Arc::clone(&udp),
+            addr: peer,
+        };
+        let dev_id = String::from("dev-lock-test");
+        let sid = 9101u64;
+        let ctx_arc = Arc::new(Mutex::new(ClientCtx {
+            input_session_id: sid,
+            transport: Transport::Udp,
+            remote: peer.to_string(),
+            remote_ip: String::from("127.0.0.1"),
+            is_loopback: true,
+            authenticated: true,
+            name: Some(String::from("Phone")),
+            session: None,
+            device_id: Some(dev_id.clone()),
+            last_seen: now_ms(),
+            last_auth_at: now_ms(),
+        }));
+        {
+            let mut st = lock_unpoisoned(&srv.shared.state);
+            let _ = st
+                .registry
+                .pair_device(Some(&dev_id), Some("Phone"), None, None);
+            st.udp_sessions.insert(peer, Arc::clone(&ctx_arc));
+        }
+
+        // Stress concurrent handle_message and active_clients_count for AB-BA deadlock safety.
+        let shared_a = Arc::clone(&srv.shared);
+        let ctx_a = Arc::clone(&ctx_arc);
+        let sink_a = sink.clone();
+        let task_msg = tokio::spawn(async move {
+            for _ in 0..500 {
+                shared_a
+                    .handle_message(
+                        json!({ "t": "mouse", "dx": 0, "dy": 0 }),
+                        &ctx_a,
+                        SessionKey::Udp(peer),
+                        &sink_a,
+                    )
+                    .await;
+            }
+        });
+        let shared_b = Arc::clone(&srv.shared);
+        let task_count = tokio::spawn(async move {
+            for _ in 0..500 {
+                let _ = shared_b.active_clients_count();
+            }
+        });
+        let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(5), async {
+            (task_msg.await, task_count.await)
+        })
+        .await?;
+        res_a?;
+        res_b?;
+
+        // Revoking an authenticated device clears authenticated and releases held inputs.
+        srv.input()
+            .handle_mouse_for(sid, 0.0, 0.0, 0.0, 0.0, Some(1));
+        assert!(srv.input().has_held_inputs());
+        assert!(
+            lock_unpoisoned(&srv.shared.state)
+                .registry
+                .revoke_device(&dev_id)
+        );
+        srv.shared
+            .handle_message(
+                json!({ "t": "mouse", "dx": 1, "dy": 0 }),
+                &ctx_arc,
+                SessionKey::Udp(peer),
+                &sink,
+            )
+            .await;
+        assert!(!lock_unpoisoned(&ctx_arc).authenticated);
+        assert!(!srv.input().has_held_inputs());
+
+        srv.close_shared().await;
+        Ok(())
+    }
+
+    #[test]
+    fn pin_failure_exponential_backoff_persists_across_lockout_expiry() {
+        let mut failures: HashMap<String, PinFailure> = HashMap::new();
+        let ip = String::from("192.0.2.10");
+        let mut now = 1_000_000u64;
+        let mut count = 0u32;
+
+        // First 4 failures stay unlocked; 5th locks for BASE_RATE_LIMIT_MS (30s).
+        for _ in 0..PIN_LOCKOUT_THRESHOLD {
+            count = record_pin_failure(&mut failures, ip.clone(), count, now);
+        }
+        assert_eq!(count, PIN_LOCKOUT_THRESHOLD);
+        assert_eq!(
+            failures.get(&ip).map(|f| f.lock_until),
+            Some(now + BASE_RATE_LIMIT_MS)
+        );
+
+        // At lockout expiry, entry must persist so backoff doubles (60s -> 120s -> 240s -> 300s).
+        for expected_lock_ms in [
+            60_000u64,
+            120_000,
+            240_000,
+            MAX_RATE_LIMIT_MS,
+            MAX_RATE_LIMIT_MS,
+        ] {
+            let expiry = failures.get(&ip).map_or(now, |f| f.lock_until);
+            now = expiry;
+            prune_pin_failures(&mut failures, now);
+            let prev = failures.get(&ip).map_or(0, |f| f.count);
+            assert_eq!(prev, count, "failure count should survive lockout expiry");
+            count = record_pin_failure(&mut failures, ip.clone(), prev, now);
+            assert_eq!(
+                failures.get(&ip).map(|f| f.lock_until),
+                Some(now + expected_lock_ms)
+            );
+        }
+
+        // After the full idle decay window, expired-lockout and sub-threshold entries are both pruned.
+        let typo_ip = String::from("192.0.2.11");
+        let _ = record_pin_failure(&mut failures, typo_ip.clone(), 0, now);
+        prune_pin_failures(&mut failures, now + PIN_FAILURE_DECAY_MS - 1);
+        assert!(failures.contains_key(&ip));
+        assert!(failures.contains_key(&typo_ip));
+        prune_pin_failures(&mut failures, now + PIN_FAILURE_DECAY_MS);
+        assert!(!failures.contains_key(&ip));
+        assert!(!failures.contains_key(&typo_ip));
     }
 }

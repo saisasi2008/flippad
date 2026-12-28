@@ -1671,7 +1671,6 @@ fn apply_key_locked(
                     .held_kb_vks
                     .entry(vk)
                     .or_insert_with(|| (ext, HashSet::new()));
-                entry.0 = ext;
                 entry.1.insert(session_id);
             } else if let Some((_, sessions)) = state.held_kb_vks.get_mut(&vk) {
                 sessions.remove(&session_id);
@@ -1686,7 +1685,6 @@ fn apply_key_locked(
                     .held_gamepad_vks
                     .entry(vk)
                     .or_insert_with(|| (ext, HashSet::new()));
-                entry.0 = ext;
                 entry.1.insert(session_id);
             } else if let Some((_, sessions)) = state.held_gamepad_vks.get_mut(&vk) {
                 sessions.remove(&session_id);
@@ -1714,11 +1712,11 @@ fn apply_key_locked(
         if still_held {
             return;
         }
-        if state.held_keys.remove(&vk).is_some() {
+        if let Some(held) = state.held_keys.remove(&vk) {
             out.push(InputEvent::Key {
                 vk,
                 down: false,
-                ext,
+                ext: held.ext,
             });
         }
     }
@@ -1792,18 +1790,16 @@ fn release_gamepad_locked(state: &mut InputState, out: &mut Vec<InputEvent>) {
     state.session_gamepad_stick_dir.clear();
 
     if !state.held_gamepad_vks.is_empty() {
-        let mut up_list: Vec<(u16, bool)> = state
-            .held_gamepad_vks
-            .drain()
-            .map(|(vk, (ext, _))| (vk, ext))
-            .collect();
-        up_list.sort_by_key(|&(vk, _)| (is_modifier_vk(vk), vk));
-        for (vk, ext) in up_list {
-            if !state.held_kb_vks.contains_key(&vk) && state.held_keys.remove(&vk).is_some() {
+        let mut up_list: Vec<u16> = state.held_gamepad_vks.drain().map(|(vk, _)| vk).collect();
+        up_list.sort_by_key(|&vk| (is_modifier_vk(vk), vk));
+        for vk in up_list {
+            if !state.held_kb_vks.contains_key(&vk)
+                && let Some(held) = state.held_keys.remove(&vk)
+            {
                 out.push(InputEvent::Key {
                     vk,
                     down: false,
-                    ext,
+                    ext: held.ext,
                 });
             }
         }
@@ -3350,5 +3346,68 @@ mod tests {
             "expected ViGEm watchdog to reset stuck rt=1.0 trigger"
         );
         ctrl.close();
+    }
+
+    #[test]
+    fn shared_vk_enter_uses_key_down_extended_flag_on_release() {
+        let ctrl = WinInputController::new(InputConfig {
+            dry_run: true,
+            ..InputConfig::default()
+        });
+
+        // Single-session: Enter (0x28, ext=false) swapped to Keypad Enter (0x58, ext=true).
+        ctrl.handle_key_for(1, 0, &[0x28]);
+        assert_eq!(
+            ctrl.recorded_events(),
+            vec![InputEvent::Key {
+                vk: 0x0D,
+                down: true,
+                ext: false,
+            }]
+        );
+        ctrl.clear_events();
+        ctrl.handle_key_for(1, 0, &[0x58]);
+        assert!(ctrl.recorded_events().is_empty());
+        ctrl.handle_key_for(1, 0, &[]);
+        assert_eq!(
+            ctrl.recorded_events(),
+            vec![InputEvent::Key {
+                vk: 0x0D,
+                down: false,
+                ext: false,
+            }]
+        );
+        ctrl.clear_events();
+
+        // Multi-session: session 1 presses Enter (ext=false), session 2 presses KP Enter (ext=true).
+        ctrl.handle_key_for(1, 0, &[0x28]);
+        ctrl.handle_key_for(2, 0, &[0x58]);
+        ctrl.clear_events();
+        ctrl.release_session(1);
+        assert!(ctrl.recorded_events().is_empty());
+        ctrl.release_session(2);
+        assert_eq!(
+            ctrl.recorded_events(),
+            vec![InputEvent::Key {
+                vk: 0x0D,
+                down: false,
+                ext: false,
+            }]
+        );
+        ctrl.clear_events();
+
+        // Reverse order: KP Enter (ext=true) pressed first must release with ext=true.
+        ctrl.handle_key_for(1, 0, &[0x58]);
+        ctrl.handle_key_for(1, 0, &[0x28]);
+        ctrl.clear_events();
+        ctrl.handle_key_for(1, 0, &[]);
+        assert_eq!(
+            ctrl.recorded_events(),
+            vec![InputEvent::Key {
+                vk: 0x0D,
+                down: false,
+                ext: true,
+            }]
+        );
     }
 }
