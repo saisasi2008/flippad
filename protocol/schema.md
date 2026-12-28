@@ -1,6 +1,6 @@
 # FlipPad Wire & HID Protocol Schema
 
-Protocol Version: `1` (contract shared by Android app, Windows companion, and Browser/Tailscale controller; Companion `SERVER_VERSION = "1.0.13"`)
+Protocol Version: `1` (contract shared by Android app, Windows companion, and Browser/Tailscale controller; Companion `SERVER_VERSION = "1.0.14"`)
 
 All network transports carry **UTF-8 JSON objects** keyed by `"t"` (message type).  
 Optional fields may be omitted when zero/default unless noted otherwise.
@@ -86,7 +86,7 @@ Optional fields may be omitted when zero/default unless noted otherwise.
   "t": "ecdh_ready",
   "hostId": "a1b2c3d4e5f6",
   "hostName": "DESKTOP-PC",
-  "version": "1.0.13",
+  "version": "1.0.14",
   "fp": "AA:BB:CC:DD:EE:FF:00:11",
   "pubKey": "<base64-server-ephemeral-P256-SPKI-DER>",
   "idPubKey": "<base64-host-identity-P256-SPKI-DER>",
@@ -141,7 +141,7 @@ Optional fields may be omitted when zero/default unless noted otherwise.
   "hostId": "a1b2c3d4e5f6",
   "hostName": "DESKTOP-PC",
   "os": "windows",
-  "version": "1.0.13",
+  "version": "1.0.14",
   "tailscaleIp": null,
   "vigem": false,
   "pinOk": true,

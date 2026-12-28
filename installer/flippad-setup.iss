@@ -1,12 +1,12 @@
 ; FlipPad Windows Companion — Native Rust Single-Binary Installer (Inno Setup 6)
-; Usage: iscc /DAppVersion=1.0.13 /DStageDir=..\stage-rust /DOutputBaseFilename=FlipPad-Rust-Setup-x64 installer\flippad-setup.iss
+; Usage: iscc /DAppVersion=1.0.14 /DStageDir=..\stage-rust /DOutputBaseFilename=FlipPad-Rust-Setup-x64 installer\flippad-setup.iss
 
 #define MyAppName "FlipPad Companion"
 #ifndef AppVersion
   #ifdef MyAppVersion
     #define AppVersion MyAppVersion
   #else
-    #define AppVersion "1.0.13"
+    #define AppVersion "1.0.14"
   #endif
 #endif
 #ifndef StageDir

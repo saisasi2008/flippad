@@ -94,7 +94,7 @@ cargo test --manifest-path windows-companion-rs/Cargo.toml
 cargo clippy --manifest-path windows-companion-rs/Cargo.toml --all-targets -- -D warnings
 
 # Build single-file FlipPad.exe (~2.53 MB) + dist\FlipPad-Rust-Setup-x64.exe (Inno Setup 6)
-powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-windows-rust.ps1 -Version 1.0.13 -OutputBaseFilename FlipPad-Rust-Setup-x64 -Locked
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-windows-rust.ps1 -Version 1.0.14 -OutputBaseFilename FlipPad-Rust-Setup-x64 -Locked
 ```
 
 ### Android App

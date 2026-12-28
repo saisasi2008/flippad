@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const FALLBACK_VERSION = '1.0.13';
+  const FALLBACK_VERSION = '1.0.14';
   const QR_MODES = ['pair', 'web', 'cert', 'download'];
   const QR_LABELS = { pair: 'pair', web: 'web', cert: 'cert', download: 'apk' };
   const UPDATE_MODES = ['auto', 'notify', 'manual'];

@@ -907,7 +907,7 @@ input:focus-visible,
 .ticket-meta {
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--ink-muted);
+  color: var(--oled-micro);
   white-space: nowrap;
 }
 
