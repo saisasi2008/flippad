@@ -615,7 +615,7 @@ impl SharedServer {
         st: &mut ServerState,
         ctx_arc: &Arc<Mutex<ClientCtx>>,
         msg: &Value,
-        trusted_device: Option<SanitizedDevice>,
+        trusted_device: Option<(SanitizedDevice, bool)>,
     ) -> Value {
         let now = now_ms();
         let peer_pub = msg
@@ -674,9 +674,11 @@ impl SharedServer {
         let mut issued_auth_token: Option<String> = None;
         let mut assigned_device_id: Option<String> = None;
 
-        if let Some(trusted) = trusted_device {
+        if let Some((trusted, matched_grace)) = trusted_device {
             if msg.get("rotateToken").and_then(Value::as_bool) == Some(true) {
-                issued_auth_token = st.registry.rotate_token(&trusted.device_id);
+                issued_auth_token = st
+                    .registry
+                    .rotate_token_preserving_grace(&trusted.device_id, matched_grace);
             }
             assigned_device_id = Some(trusted.device_id);
         } else if let Some(dev_id) = msg
@@ -1452,7 +1454,9 @@ impl SharedServer {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let trusted_device = match (raw_dev_id, raw_auth_token) {
-            (Some(d), Some(tok)) => st.registry.verify_token_with_key(d, tok, raw_pub_key),
+            (Some(d), Some(tok)) => st
+                .registry
+                .verify_token_with_key_detailed(d, tok, raw_pub_key),
             _ => None,
         };
         if trusted_device.is_some() {

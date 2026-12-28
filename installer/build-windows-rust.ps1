@@ -1,6 +1,6 @@
 # Builds single-binary Rust FlipPad.exe and dist\<OutputBaseFilename>.exe (Inno Setup 6).
 param(
-    [string]$Version = "1.0.12",
+    [string]$Version = "1.0.13",
     [string]$Target = "x86_64-pc-windows-msvc",
     [switch]$SkipBuild,
     [string]$ExePath = "",

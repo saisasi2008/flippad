@@ -163,12 +163,25 @@ impl DeviceRegistry {
 
     pub fn verify_token(&mut self, device_id: &str, auth_token: &str) -> Option<SanitizedDevice> {
         self.verify_token_inner(device_id, auth_token, None, false)
+            .map(|(dev, _)| dev)
     }
 
     /// Rotates `device_id`'s `authToken`, keeping the previous token hash valid for a short
     /// grace window (`60s`) so a dropped `welcome` packet over UDP/flaky Wi-Fi never locks
     /// the device out. Returns the newly generated plaintext token.
     pub fn rotate_token(&mut self, device_id: &str) -> Option<String> {
+        self.rotate_token_preserving_grace(device_id, false)
+    }
+
+    /// Rotates `device_id`'s `authToken`. When `keep_prev_grace` is `true` (the client
+    /// authenticated via `prev_token_hash` because an earlier rotated `welcome` was dropped),
+    /// keeps the existing `prev_token_hash` intact and refreshes its 60s grace window so
+    /// repeated UDP reconnect retries never evict the only token the client holds.
+    pub fn rotate_token_preserving_grace(
+        &mut self,
+        device_id: &str,
+        keep_prev_grace: bool,
+    ) -> Option<String> {
         let record = self.devices.get_mut(device_id)?;
         if record.revoked || record.blocked {
             return None;
@@ -178,7 +191,9 @@ impl DeviceRegistry {
         let new_token = URL_SAFE_NO_PAD.encode(token_bytes);
         let now_ms = crypto::current_epoch_ms();
         let old_hash = std::mem::replace(&mut record.token_hash, hash_token(&new_token));
-        record.prev_token_hash = Some(old_hash);
+        if !(keep_prev_grace && record.prev_token_hash.is_some()) {
+            record.prev_token_hash = Some(old_hash);
+        }
         record.prev_token_expires_at_ms = Some(now_ms.saturating_add(TOKEN_ROTATION_GRACE_MS));
         let epoch_ms = u64::try_from(now_ms.max(0)).unwrap_or(0);
         record.last_seen_at = crypto::format_iso8601_utc_from_epoch_ms(epoch_ms);
@@ -196,6 +211,18 @@ impl DeviceRegistry {
         presented_pubkey_b64: Option<&str>,
     ) -> Option<SanitizedDevice> {
         self.verify_token_inner(device_id, auth_token, presented_pubkey_b64, true)
+            .map(|(dev, _)| dev)
+    }
+
+    /// Like [`verify_token_with_key`], also returning whether authentication succeeded via
+    /// the rotation grace slot (`matched_grace == true`) rather than the current token hash.
+    pub fn verify_token_with_key_detailed(
+        &mut self,
+        device_id: &str,
+        auth_token: &str,
+        presented_pubkey_b64: Option<&str>,
+    ) -> Option<(SanitizedDevice, bool)> {
+        self.verify_token_inner(device_id, auth_token, presented_pubkey_b64, true)
     }
 
     fn verify_token_inner(
@@ -204,7 +231,7 @@ impl DeviceRegistry {
         auth_token: &str,
         presented_pubkey_b64: Option<&str>,
         enforce_encryption: bool,
-    ) -> Option<SanitizedDevice> {
+    ) -> Option<(SanitizedDevice, bool)> {
         if device_id.is_empty() || auth_token.is_empty() {
             return None;
         }
@@ -254,7 +281,7 @@ impl DeviceRegistry {
         if dirty {
             self.save();
         }
-        Some(sanitized)
+        Some((sanitized, matched_grace))
     }
 
     pub fn rename_device(&mut self, device_id: &str, new_name: &str) -> Option<SanitizedDevice> {
@@ -617,5 +644,47 @@ mod tests {
         let dbg = format!("{:?}", reg.devices.get("rot-phone"));
         assert!(!dbg.contains(&hash_token(&tok1)));
         assert!(!dbg.contains(&hash_token(&tok2)));
+    }
+
+    #[test]
+    fn repeated_grace_retries_do_not_evict_client_token() {
+        let mut reg = DeviceRegistry::in_memory();
+        let (_dev, tok1) =
+            reg.pair_device(Some("udp-retry-phone"), Some("Phone"), Some("spki-1"), None);
+
+        // 1st reconnect matches current token -> rotates to tok2, keeps tok1 in grace.
+        let (_, grace1) = reg
+            .verify_token_with_key_detailed("udp-retry-phone", &tok1, Some("spki-2"))
+            .expect("initial token should match");
+        assert!(!grace1);
+        let tok2 = reg
+            .rotate_token_preserving_grace("udp-retry-phone", grace1)
+            .expect("rotation 1 should succeed");
+
+        // 2nd reconnect (Welcome with tok2 dropped) presents tok1 -> matches grace slot.
+        let (_, grace2) = reg
+            .verify_token_with_key_detailed("udp-retry-phone", &tok1, Some("spki-2"))
+            .expect("tok1 should still match grace slot");
+        assert!(grace2);
+        let tok3 = reg
+            .rotate_token_preserving_grace("udp-retry-phone", grace2)
+            .expect("rotation 2 should succeed");
+        assert_ne!(tok2, tok3);
+
+        // 3rd reconnect (Welcome with tok3 also dropped) MUST still accept tok1!
+        let (_, grace3) = reg
+            .verify_token_with_key_detailed("udp-retry-phone", &tok1, Some("spki-2"))
+            .expect("tok1 must survive repeated grace-preserving rotations");
+        assert!(grace3);
+
+        // Once client receives tok3 and presents it, grace slot clears and tok1 is retired.
+        let (_, grace_final) = reg
+            .verify_token_with_key_detailed("udp-retry-phone", &tok3, Some("spki-3"))
+            .expect("tok3 should authenticate as current");
+        assert!(!grace_final);
+        assert!(
+            reg.verify_token_with_key_detailed("udp-retry-phone", &tok1, Some("spki-4"))
+                .is_none()
+        );
     }
 }

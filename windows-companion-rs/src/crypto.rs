@@ -134,14 +134,14 @@ pub struct EncryptedEnvelope {
 }
 
 /// Per-session ephemeral P-256 ECDH + AES-256-GCM transport state with a
-/// 64-bit sliding anti-replay window.
+/// 128-bit sliding anti-replay window.
 pub struct EncryptedSession {
     secret: SecretKey,
     pub_key_spki_b64: String,
     cipher: Option<Aes256Gcm>,
     tx_seq: u32,
     rx_high_water: u32,
-    rx_window_mask: u64,
+    rx_window_mask: u128,
 }
 
 impl fmt::Debug for EncryptedSession {
@@ -335,7 +335,7 @@ impl EncryptedSession {
         }
         if seq <= self.rx_high_water {
             let delta = self.rx_high_water - seq;
-            if delta >= 64 || (self.rx_window_mask & (1u64 << delta)) != 0 {
+            if delta >= 128 || (self.rx_window_mask & (1u128 << delta)) != 0 {
                 return Err(CryptoError::Replay);
             }
         }
@@ -345,18 +345,18 @@ impl EncryptedSession {
     fn commit_replay_window(&mut self, seq: u32) -> Result<(), CryptoError> {
         if seq > self.rx_high_water {
             let shift = seq - self.rx_high_water;
-            self.rx_window_mask = if shift >= 64 {
-                1u64
+            self.rx_window_mask = if shift >= 128 {
+                1u128
             } else {
-                (self.rx_window_mask << shift) | 1u64
+                (self.rx_window_mask << shift) | 1u128
             };
             self.rx_high_water = seq;
         } else {
             let delta = self.rx_high_water - seq;
-            if delta >= 64 || (self.rx_window_mask & (1u64 << delta)) != 0 {
+            if delta >= 128 || (self.rx_window_mask & (1u128 << delta)) != 0 {
                 return Err(CryptoError::Replay);
             }
-            self.rx_window_mask |= 1u64 << delta;
+            self.rx_window_mask |= 1u128 << delta;
         }
         Ok(())
     }

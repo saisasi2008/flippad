@@ -6,7 +6,7 @@
   #ifdef MyAppVersion
     #define AppVersion MyAppVersion
   #else
-    #define AppVersion "1.0.12"
+    #define AppVersion "1.0.13"
   #endif
 #endif
 #ifndef StageDir

@@ -147,6 +147,8 @@ class WifiUdpTransport(
     @Volatile
     private var cryptoSession: FlipPadCryptoSession? = null
     private val lastRekeyMs = AtomicLong(0L)
+    private val lastHelloSentMs = AtomicLong(0L)
+    private val rateLimitedUntilMs = AtomicLong(0L)
 
     private val txLock = Any()
     private val lastRxMs = AtomicLong(0L)
@@ -238,14 +240,14 @@ class WifiUdpTransport(
                 val sock = DatagramSocket().apply {
                     soTimeout = SOCKET_TIMEOUT_MS
                     broadcast = true
-                    runCatching { sendBufferSize = 8192 }
-                    runCatching { trafficClass = 0xB8 } // DSCP EF (WMM AC_VO) low-latency best-effort
-                        .onFailure { runCatching { trafficClass = 0x10 } }
+                    runCatching { sendBufferSize = 16384 }
                 }
                 socket = sock
                 targetAddress = resolved
                 targetPort = parsedPort
                 lastRxMs.set(nowMs())
+                lastHelloSentMs.set(0L)
+                rateLimitedUntilMs.set(0L)
                 pendingPingTs.set(0L)
                 heartbeatTick.set(0)
                 lowLatencyWifiLock = acquireLowLatencyWifiLock()
@@ -659,9 +661,15 @@ class WifiUdpTransport(
                 delay(HEARTBEAT_INTERVAL_MS)
                 if (!wantConnected) break
 
+                val now = nowMs()
+                val rateUntil = rateLimitedUntilMs.get()
+                if (rateUntil > now) {
+                    continue
+                }
+
                 val activeApproval = _pendingApproval.value
                 val timeoutLimit = if (activeApproval != null) activeApproval.timeoutSec * 1_000L else STALE_TIMEOUT_MS
-                val sinceRx = nowMs() - lastRxMs.get()
+                val sinceRx = now - lastRxMs.get()
                 if (sinceRx > timeoutLimit) {
                     if (activeApproval != null) _pendingApproval.value = null
                     if (_status.value.state != LinkState.CONNECTING) {
@@ -673,8 +681,12 @@ class WifiUdpTransport(
                         label = "Reconnecting $host",
                         detail = "No reply for ${sinceRx / 1000}s",
                     )
-                    // Re-key a fresh ECDH session on reconnect handshake
-                    cryptoSession = runCatching { FlipPadCryptoSession() }.getOrNull()
+                    // Reuse an already-pending unestablished ECDH keypair across retries so a
+                    // delayed Welcome from an earlier Hello still verifies its transcript signature.
+                    val currentSession = cryptoSession
+                    if (currentSession == null || currentSession.isEstablished()) {
+                        cryptoSession = runCatching { FlipPadCryptoSession() }.getOrNull()
+                    }
                     sendHello()
                     delay(retryDelayMs)
                     retryDelayMs = (retryDelayMs * 2L).coerceAtMost(4_000L)
@@ -901,11 +913,22 @@ class WifiUdpTransport(
             }
             is WireMessage.Error -> {
                 log("Wi-Fi server error [${msg.code}]: ${msg.msg}")
-                if (msg.code == "ENC_NOT_READY" || msg.code == "ENC_INVALID" || msg.code == "ENC_REQUIRED" || msg.code == "AUTH_REQUIRED") {
+                if (msg.code == "RATE_LIMITED") {
+                    rateLimitedUntilMs.set(nowMs() + RATE_LIMIT_BACKOFF_MS)
+                    _status.value = TransportStatus(
+                        mode = mode,
+                        state = LinkState.CONNECTING,
+                        label = "Rate limited",
+                        detail = "Waiting 30s before retrying $targetHostRaw",
+                    )
+                } else if (msg.code == "ENC_NOT_READY" || msg.code == "ENC_INVALID" || msg.code == "ENC_REQUIRED" || msg.code == "AUTH_REQUIRED") {
                     val now = nowMs()
                     val prev = lastRekeyMs.get()
                     if (now - prev >= 1_500L && lastRekeyMs.compareAndSet(prev, now)) {
-                        cryptoSession = runCatching { FlipPadCryptoSession() }.getOrNull()
+                        val currentSession = cryptoSession
+                        if (currentSession == null || currentSession.isEstablished()) {
+                            cryptoSession = runCatching { FlipPadCryptoSession() }.getOrNull()
+                        }
                         sendHello()
                     }
                 }
@@ -915,6 +938,7 @@ class WifiUdpTransport(
     }
 
     private fun sendHello() {
+        lastHelloSentMs.set(nowMs())
         val pin = pinProvider().trim().ifEmpty { null }
         val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "FlipPad-Android"
         val session = cryptoSession
@@ -1201,9 +1225,12 @@ class WifiUdpTransport(
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     if (!wantConnected) return
+                    val now = nowMs()
                     val curState = _status.value.state
-                    val isStale = nowMs() - lastRxMs.get() > STALE_TIMEOUT_MS
-                    if (curState != LinkState.CONNECTED || isStale) {
+                    val isStale = now - lastRxMs.get() > STALE_TIMEOUT_MS
+                    val handshakeInFlight = curState == LinkState.CONNECTING &&
+                        (now - lastHelloSentMs.get()) < STALE_TIMEOUT_MS
+                    if ((curState != LinkState.CONNECTED || isStale) && !handshakeInFlight) {
                         log("Wi-Fi network available — auto-reconnecting")
                         val savedTarget = lastRequestedTarget
                         val savedHostId = targetHostId
@@ -1291,6 +1318,7 @@ class WifiUdpTransport(
         private const val SOCKET_TIMEOUT_MS = 500
         private const val HEARTBEAT_INTERVAL_MS = 2_000L
         private const val STALE_TIMEOUT_MS = 8_000L
+        private const val RATE_LIMIT_BACKOFF_MS = 30_000L
         private const val GAMEPAD_KEEPALIVE_MS = 40L
         private const val MOTION_MIN_INTERVAL_US = 9_500L
         private const val MAX_WIRE_MOUSE_DELTA = 2_000

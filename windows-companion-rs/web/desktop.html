@@ -4,11 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#CACCC7" />
-  <link rel="manifest" href="/desktop-manifest.json?v=1.0.12" />
-  <link rel="icon" href="/favicon.ico?v=1.0.12" sizes="any" />
-  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.12" />
-  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.12" />
-  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.12" />
+  <link rel="manifest" href="/desktop-manifest.json?v=1.0.13" />
+  <link rel="icon" href="/favicon.ico?v=1.0.13" sizes="any" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=1.0.13" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=1.0.13" />
+  <link rel="apple-touch-icon" href="/icon-192.png?v=1.0.13" />
   <title>FlipPad Companion</title>
   <style>
     @font-face {
@@ -1909,7 +1909,7 @@
                 <span class="title-dot" id="updateTitleDot" aria-hidden="true"></span>
                 Updates
               </span>
-              <span class="badge-chip" id="updateStatusBadge">v1.0.12</span>
+              <span class="badge-chip" id="updateStatusBadge">v1.0.13</span>
             </div>
 
             <div class="update-body">
@@ -1958,7 +1958,7 @@
     </div>
 
     <div class="chassis-badge-left">anodized studio instrument</div>
-    <div class="chassis-badge-row" id="chassisBadge">flippad [v1.0.12]</div>
+    <div class="chassis-badge-row" id="chassisBadge">flippad [v1.0.13]</div>
   </div>
 
   <!-- Update Popup Modal -->
@@ -2850,7 +2850,7 @@
 
       function refreshUpdateMetaLabel() {
         if (!lastUpdateStatus || !updateMeta) return;
-        const curVer = formatVersionLabel(lastUpdateStatus.currentVersion || (lastInfo && lastInfo.version) || '1.0.12');
+        const curVer = formatVersionLabel(lastUpdateStatus.currentVersion || (lastInfo && lastInfo.version) || '1.0.13');
         const rel = formatRelativeTime(lastUpdateStatus.checkedAt);
         const parts = [];
         if (curVer && lastUpdateStatus.state !== 'idle') parts.push(curVer);
@@ -3035,7 +3035,7 @@
         const state = typeof status.state === 'string' ? status.state : 'idle';
         lastUpdateState = state;
         const mode = normalizeUpdateMode(status.mode);
-        const curVer = formatVersionLabel(status.currentVersion || (lastInfo && lastInfo.version) || '1.0.12');
+        const curVer = formatVersionLabel(status.currentVersion || (lastInfo && lastInfo.version) || '1.0.13');
         const latestVer = formatVersionLabel(status.latestVersion);
         const busy = isUpdateBusy(state);
         const cancelled = status.cancelled === true;
@@ -3057,7 +3057,7 @@
         }
 
         if (updateTitleDot) updateTitleDot.classList.toggle('danger', state === 'error');
-        let badgeText = curVer || 'v1.0.12';
+        let badgeText = curVer || 'v1.0.13';
         let badgeClass = 'badge-chip';
         if (state === 'checking') badgeText = 'Checking…';
         else if (state === 'up_to_date') { badgeText = 'Up to date'; badgeClass = 'badge-chip secure'; }
@@ -3289,7 +3289,7 @@
           const pend = await pendRes.json();
           const devs = await devRes.json();
           if (seq !== refreshSeq) return;
-          const version = info.version || '1.0.12';
+          const version = info.version || '1.0.13';
           const port = info.port || 37284;
           lastInfo = info;
           if (updateData) {

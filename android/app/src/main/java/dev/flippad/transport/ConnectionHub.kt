@@ -3,6 +3,7 @@ package dev.flippad.transport
 import android.content.Context
 import android.hardware.usb.UsbAccessory
 import dev.flippad.bluetooth.BluetoothHidManager
+import dev.flippad.bluetooth.BluetoothHidService
 import dev.flippad.data.FlipPadPrefs
 import dev.flippad.data.HostProfile
 import dev.flippad.domain.AppMacroProfile
@@ -248,6 +249,18 @@ class ConnectionHub(
         if (!wasConnected && next.state == LinkState.CONNECTED) {
             activeTransport().sendBattery(batteryMonitor.level.value)
         }
+        if (_activeMode.value == TransportMode.WIFI_UDP) {
+            if (next.state == LinkState.CONNECTED) {
+                // Pause passive LAN beacon/mDNS/MulticastLock while actively connected to reduce Wi-Fi contention.
+                wifi.stopPassiveDiscovery()
+                BluetoothHidService.start(appContext, "Wi-Fi connected to ${next.label}")
+            } else if (wasConnected && next.state != LinkState.CONNECTING) {
+                wifi.startPassiveDiscovery(prefs.currentSettings().wifiPort)
+                if (!bluetooth.isRegistered.value) {
+                    BluetoothHidService.stop(appContext)
+                }
+            }
+        }
     }
 
     private fun activeUsbTransport(): FlipPadTransport = when (_usbSubMode.value) {
@@ -301,7 +314,12 @@ class ConnectionHub(
         if (prevMode == newMode) return
         // Cleanly disconnect outgoing network transport so stale sessions never linger
         when (prevMode) {
-            TransportMode.WIFI_UDP -> wifi.disconnect()
+            TransportMode.WIFI_UDP -> {
+                wifi.disconnect()
+                if (!bluetooth.isRegistered.value) {
+                    BluetoothHidService.stop(appContext)
+                }
+            }
             TransportMode.USB_ADB -> {
                 usb.disconnect()
                 usbAoa.disconnect()
