@@ -6,6 +6,7 @@ import kotlin.math.max
 object PointerMath {
     const val MAX_AXIS_DELTA: Int = 127
     const val MIN_AXIS_DELTA: Int = -127
+    private const val MAX_CHUNKS: Int = 4096
 
     /**
      * Splits a signed integer delta into sequential chunks each within `-limit..limit`
@@ -15,10 +16,12 @@ object PointerMath {
         require(limit > 0) { "limit must be positive, was $limit" }
         if (delta == 0) return emptyList()
 
-        val result = ArrayList<Int>(abs(delta / limit) + 1)
-        var remaining = delta.toLong()
         val maxStep = limit.toLong()
-        while (remaining != 0L) {
+        val absDelta = abs(delta.toLong())
+        val estCount = ((absDelta + maxStep - 1L) / maxStep).coerceAtMost(MAX_CHUNKS.toLong()).toInt()
+        val result = ArrayList<Int>(estCount)
+        var remaining = delta.toLong()
+        while (remaining != 0L && result.size < MAX_CHUNKS) {
             val step = when {
                 remaining > maxStep -> maxStep
                 remaining < -maxStep -> -maxStep
@@ -76,7 +79,7 @@ object PointerMath {
             if (!raw.isFinite() || !sensitivity.isFinite()) return 0
             val scaled = raw * sensitivity
             val total = remainder + scaled
-            if (!total.isFinite()) {
+            if (!total.isFinite() || abs(total) > 1_000_000_000f) {
                 remainder = 0f
                 return 0
             }

@@ -1,7 +1,7 @@
 {
   "name": "FlipPad Companion",
   "short_name": "FlipPad",
-  "description": "FlipPad desktop Control Window for pairing, trusted devices, and QR access.",
+  "description": "FlipPad desktop Control Window for pairing, trusted devices, telemetry, settings, updates, and QR access.",
   "start_url": "/desktop",
   "scope": "/desktop",
   "display": "standalone",

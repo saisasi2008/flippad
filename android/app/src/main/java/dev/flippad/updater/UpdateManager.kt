@@ -34,7 +34,13 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.URI
 import java.net.URL
+import java.nio.file.Files
+import java.security.KeyFactory
 import java.security.MessageDigest
+import java.security.Signature
+import java.security.spec.X509EncodedKeySpec
+import java.time.Instant
+import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -45,9 +51,17 @@ const val RELEASE_API_URL = "https://api.github.com/repos/saisasi2008/flippad/re
 const val RELEASE_PAGE_PREFIX = "https://github.com/saisasi2008/flippad/"
 const val APK_ASSET_NAME = "app-release.apk"
 const val CHECKSUMS_ASSET_NAME = "SHA256SUMS.txt"
+const val CHECKSUMS_SIG_ASSET_NAME = "SHA256SUMS.txt.sig"
+
+// Pinned ECDSA P-256 (SPKI DER, base64) public key matching windows-companion-rs/src/updater.rs:60.
+// Fingerprint: E7:9C:5D:E7:D3:DF:0C:0B.
+const val RELEASE_SIGNING_PUBKEY_SPKI_B64 =
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEBAGGjGI04VrXnaAR8xz7MwPqJ7v6MkEzMsF16sQXlz2C4TU1lhpF/njMn2R8ePq8KjghWYfgnun5CXginPrVmA=="
+const val EXPECTED_RELEASE_PRODUCT = "flippad"
 
 const val MAX_API_BYTES = 512 * 1024
 const val MAX_CHECKSUMS_BYTES = 64 * 1024
+const val MAX_CHECKSUMS_SIG_BYTES = 4 * 1024
 const val MAX_APK_BYTES = 128L * 1024L * 1024L
 const val MAX_RELEASE_NOTES_CHARS = 1200
 
@@ -90,6 +104,7 @@ data class ReleaseAssets(
     val apkUrl: String,
     val apkSize: Long,
     val checksumsUrl: String,
+    val checksumsSigUrl: String = "",
     val releaseUrl: String,
     val releaseNotes: String,
 )
@@ -206,11 +221,95 @@ private fun isAllowedHttpsUrlForHosts(rawUrl: String, allowedHosts: Set<String>)
     return rawAuthority.lowercase(Locale.ROOT) == expectedAuthority
 }
 
+/**
+ * Verifies the raw/base64-encoded ECDSA P-256 (SHA256withECDSA) signature of `SHA256SUMS.txt`
+ * against the pinned release signing public key ([RELEASE_SIGNING_PUBKEY_SPKI_B64]).
+ */
+fun verifyChecksumsSignature(
+    sumsBytes: ByteArray,
+    sigBytesRaw: ByteArray,
+    pubkeySpkiB64: String = RELEASE_SIGNING_PUBKEY_SPKI_B64,
+): Boolean {
+    if (sumsBytes.isEmpty() || sigBytesRaw.isEmpty()) return false
+    return runCatching {
+        val spkiDer = Base64.getDecoder().decode(pubkeySpkiB64.trim())
+        val pubKey = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(spkiDer))
+        // Accept raw DER signature or base64-encoded DER signature (with optional whitespace/newline).
+        val derSig = if (sigBytesRaw[0] == 0x30.toByte()) {
+            sigBytesRaw
+        } else {
+            val cleaned = String(sigBytesRaw, Charsets.US_ASCII).filterNot { it.isWhitespace() }
+            Base64.getDecoder().decode(cleaned)
+        }
+        val verifier = Signature.getInstance("SHA256withECDSA")
+        verifier.initVerify(pubKey)
+        verifier.update(sumsBytes)
+        verifier.verify(derSig)
+    }.getOrDefault(false)
+}
+
+/**
+ * Validates signed `SHA256SUMS.txt` metadata headers required by Contract #6:
+ * `# flippad-product: flippad`, `# flippad-version: <X.Y.Z>`, `# flippad-expires: <RFC3339 UTC>`.
+ * Fails closed on missing/duplicate headers, wrong product, version mismatch, or expiry.
+ */
+fun validateSha256SumsMetadata(
+    content: String,
+    expectedVersion: String,
+    nowMs: Long = System.currentTimeMillis(),
+): Boolean {
+    var product: String? = null
+    var version: String? = null
+    var expiresMs: Long? = null
+    var createdMs: Long? = null
+    for (rawLine in content.lineSequence()) {
+        val line = rawLine.trim()
+        if (!line.startsWith('#')) continue
+        val body = line.removePrefix("#").trim()
+        val colon = body.indexOf(':')
+        if (colon <= 0) continue
+        val key = body.substring(0, colon).trim().lowercase(Locale.ROOT)
+        val value = body.substring(colon + 1).trim()
+        when (key) {
+            "flippad-product" -> {
+                if (product != null) return false
+                product = value
+            }
+            "flippad-version" -> {
+                if (version != null) return false
+                version = value
+            }
+            "flippad-created" -> {
+                if (createdMs != null) return false
+                createdMs = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull() ?: return false
+            }
+            "flippad-expires" -> {
+                if (expiresMs != null) return false
+                expiresMs = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull() ?: return false
+            }
+        }
+    }
+    if (product != EXPECTED_RELEASE_PRODUCT) return false
+    val parsedHeaderVer = version?.let(::parseSemver) ?: return false
+    val parsedExpectedVer = parseSemver(expectedVersion) ?: return false
+    if (parsedHeaderVer != parsedExpectedVer) return false
+    val exp = expiresMs ?: return false
+    if (nowMs > exp) return false
+    if (createdMs != null && createdMs > exp) return false
+    return true
+}
+
 /** Validates that a release page link belongs strictly to the FlipPad GitHub repository over HTTPS. */
 fun isSafeReleaseUrl(rawUrl: String): Boolean {
     val trimmed = rawUrl.trim()
-    if (trimmed.contains("..") || trimmed.contains('\\')) return false
-    return trimmed.startsWith(RELEASE_PAGE_PREFIX) && isAllowedUpdateUrl(trimmed)
+    if (trimmed.contains('\\')) return false
+    if (!trimmed.startsWith(RELEASE_PAGE_PREFIX) || !isAllowedUpdateUrl(trimmed)) return false
+    val pathSegments = try {
+        URI(trimmed).rawPath.orEmpty().split('/')
+    } catch (_: Exception) {
+        return false
+    }
+    return pathSegments.none { it == ".." || it == "." }
 }
 
 /** Evaluates whether an automatic background update check should run for [mode] and cooldown. */
@@ -334,6 +433,7 @@ fun selectReleaseAssets(releaseJson: JSONObject): ReleaseAssets? {
     var apkUrl: String? = null
     var apkSize = 0L
     var checksumsUrl: String? = null
+    var checksumsSigUrl: String? = null
 
     for (i in 0 until assets.length()) {
         val item = assets.optJSONObject(i) ?: continue
@@ -352,11 +452,17 @@ fun selectReleaseAssets(releaseJson: JSONObject): ReleaseAssets? {
                 if (checksumsUrl != null || !isAllowedUpdateUrl(url)) return null
                 checksumsUrl = url
             }
+
+            CHECKSUMS_SIG_ASSET_NAME -> {
+                if (checksumsSigUrl != null || !isAllowedUpdateUrl(url)) return null
+                checksumsSigUrl = url
+            }
         }
     }
 
     val resolvedApk = apkUrl ?: return null
     val resolvedSums = checksumsUrl ?: return null
+    val resolvedSig = checksumsSigUrl ?: return null
     val rawHtmlUrl = releaseJson.optString("html_url", "").trim()
     val safeHtmlUrl = if (isSafeReleaseUrl(rawHtmlUrl)) rawHtmlUrl else ""
     val notes = sanitizeReleaseNotes(releaseJson.optString("body", ""))
@@ -367,6 +473,7 @@ fun selectReleaseAssets(releaseJson: JSONObject): ReleaseAssets? {
         apkUrl = resolvedApk,
         apkSize = apkSize,
         checksumsUrl = resolvedSums,
+        checksumsSigUrl = resolvedSig,
         releaseUrl = safeHtmlUrl,
         releaseNotes = notes,
     )
@@ -446,7 +553,7 @@ class UpdateManager(
                 awaitingInstallPermission = false
                 val apkFile = File(current.apkPath)
                 _state.value = UpdateState.Ready(current.release, current.apkPath, current.sha256)
-                launchInstaller(current.release, apkFile, current.sha256, userInitiated = true)
+                launchInstallerAsync(current.release, apkFile, current.sha256, userInitiated = true)
                 return
             }
         }
@@ -496,7 +603,15 @@ class UpdateManager(
                 prefs.updateSettings { it.copy(lastUpdateCheckMs = now) }
 
                 val release = selectReleaseAssets(JSONObject(jsonText))
-                if (release == null || !isNewer(release.tagName, BuildConfig.VERSION_NAME)) {
+                if (release == null) {
+                    // Keep any previously verified Ready APK on transient/malformed API response.
+                    if (_state.value !is UpdateState.Ready && _state.value !is UpdateState.NeedsPermission) {
+                        _state.value = UpdateState.UpToDate(now)
+                    }
+                    if (manual) onNotify("No valid release found")
+                    return@launch
+                }
+                if (!isNewer(release.tagName, BuildConfig.VERSION_NAME)) {
                     cleanupUpdatesDir()
                     _state.value = UpdateState.UpToDate(now)
                     if (manual) onNotify("FlipPad v${BuildConfig.VERSION_NAME} is up to date")
@@ -553,7 +668,7 @@ class UpdateManager(
                 cancelledFlag.set(false)
                 cancelledForSession = false
                 _cancelledForSessionFlow.value = false
-                launchInstaller(s.release, File(s.apkPath), s.sha256, userInitiated = true)
+                launchInstallerAsync(s.release, File(s.apkPath), s.sha256, userInitiated = true)
                 return
             }
 
@@ -616,6 +731,8 @@ class UpdateManager(
         val jobToCancel = activeJob
         activeJob = null
         jobToCancel?.cancel()
+        // Release busy immediately so user can retry without waiting on a stalled TLS/redirect socket.
+        busy.set(false)
         _state.value = nextState
         onLog("Update cancelled")
         onNotify("Update cancelled")
@@ -624,19 +741,18 @@ class UpdateManager(
             runCatching { jobToCancel?.join() }
             if (runGeneration.get() == cancelGen) {
                 cleanupUpdatesDir()
-                busy.set(false)
             }
         }
     }
 
     fun installReadyOrRequestPermission() {
         when (val s = _state.value) {
-            is UpdateState.Ready -> launchInstaller(s.release, File(s.apkPath), s.sha256, userInitiated = true)
+            is UpdateState.Ready -> launchInstallerAsync(s.release, File(s.apkPath), s.sha256, userInitiated = true)
             is UpdateState.NeedsPermission -> {
                 if (canRequestPackageInstalls()) {
                     awaitingInstallPermission = false
                     _state.value = UpdateState.Ready(s.release, s.apkPath, s.sha256)
-                    launchInstaller(s.release, File(s.apkPath), s.sha256, userInitiated = true)
+                    launchInstallerAsync(s.release, File(s.apkPath), s.sha256, userInitiated = true)
                 } else {
                     openUnknownSourcesSettings()
                 }
@@ -691,12 +807,30 @@ class UpdateManager(
         cleanupUpdatesDir()
 
         _state.value = UpdateState.Downloading(release, 0L, release.apkSize)
-        val sumsText = fetchText(
+        val sumsBytes = fetchBytes(
             url = release.checksumsUrl,
             accept = "text/plain",
             maxBytes = MAX_CHECKSUMS_BYTES,
             allowApiHostOnFirstHop = false,
+            generation = generation,
         )
+        if (release.checksumsSigUrl.isBlank()) {
+            throw SecurityException("Missing SHA256SUMS.txt.sig asset")
+        }
+        val sigBytes = fetchBytes(
+            url = release.checksumsSigUrl,
+            accept = "application/octet-stream",
+            maxBytes = MAX_CHECKSUMS_SIG_BYTES,
+            allowApiHostOnFirstHop = false,
+            generation = generation,
+        )
+        if (!verifyChecksumsSignature(sumsBytes, sigBytes)) {
+            throw SecurityException("SHA256SUMS.txt signature verification failed")
+        }
+        val sumsText = String(sumsBytes, Charsets.UTF_8)
+        if (!validateSha256SumsMetadata(sumsText, release.version)) {
+            throw SecurityException("SHA256SUMS.txt metadata/version/expiry invalid")
+        }
         if (cancelledFlag.get() || runGeneration.get() != generation) {
             throw CancellationException("Update cancelled")
         }
@@ -721,7 +855,7 @@ class UpdateManager(
                 throw SecurityException("SHA-256 checksum mismatch — download deleted")
             }
 
-            verifyApkArchive(partFile)
+            verifyApkArchive(partFile, release)
             if (cancelledFlag.get() || runGeneration.get() != generation) {
                 throw CancellationException("Update cancelled")
             }
@@ -788,6 +922,7 @@ class UpdateManager(
             initialUrl = release.apkUrl,
             accept = "application/octet-stream",
             allowApiHostOnFirstHop = false,
+            generation = generation,
         )
         activeConnection = conn
         try {
@@ -841,11 +976,14 @@ class UpdateManager(
         }
     }
 
-    private fun verifyApkArchive(apkFile: File) {
+    private fun verifyApkArchive(apkFile: File, expectedRelease: ReleaseAssets? = null) {
         val canonicalDir = updatesDir.canonicalPath + File.separator
         val canonicalApk = apkFile.canonicalPath
         if (!canonicalApk.startsWith(canonicalDir)) {
             throw SecurityException("APK path escaped update cache")
+        }
+        if (expectedRelease != null && expectedRelease.apkSize > 0L && apkFile.length() != expectedRelease.apkSize) {
+            throw SecurityException("APK size mismatch against release metadata")
         }
         val pm = appContext.packageManager
         val flags = PackageManager.GET_SIGNING_CERTIFICATES.toLong()
@@ -862,6 +1000,13 @@ class UpdateManager(
         if (info.longVersionCode <= BuildConfig.VERSION_CODE.toLong()) {
             throw SecurityException("APK versionCode ${info.longVersionCode} is not newer than ${BuildConfig.VERSION_CODE}")
         }
+        if (expectedRelease != null) {
+            val apkVer = parseSemver(info.versionName.orEmpty())
+            val targetVer = parseSemver(expectedRelease.version)
+            if (apkVer == null || targetVer == null || apkVer != targetVer) {
+                throw SecurityException("APK versionName (${info.versionName}) does not match release ${expectedRelease.version}")
+            }
+        }
 
         val installedInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getPackageInfo(appContext.packageName, PackageManager.PackageInfoFlags.of(flags))
@@ -875,8 +1020,19 @@ class UpdateManager(
         val archiveSigners = info.signingInfo?.apkContentsSigners.orEmpty()
             .map { sha256Hex(it.toByteArray()) }
             .toSet()
-        if (installedSigners.isEmpty() || archiveSigners.isEmpty() || installedSigners.intersect(archiveSigners).isEmpty()) {
+        if (installedSigners.isEmpty() || archiveSigners.isEmpty() || installedSigners != archiveSigners) {
             throw SecurityException("APK signing certificate does not match installed FlipPad release key")
+        }
+    }
+
+    private fun launchInstallerAsync(
+        release: ReleaseAssets,
+        apkFile: File,
+        sha256: String,
+        userInitiated: Boolean,
+    ) {
+        scope.launch {
+            launchInstaller(release, apkFile, sha256, userInitiated)
         }
     }
 
@@ -895,13 +1051,18 @@ class UpdateManager(
                 onNotify("Cached update missing — tap Download & Install")
                 return
             }
-            verifyApkArchive(apkFile)
+            verifyApkArchive(apkFile, release)
 
             if (!canRequestPackageInstalls()) {
                 _state.value = UpdateState.NeedsPermission(release, apkFile.absolutePath, sha256)
-                if (userInitiated) {
+                if (userInitiated && isForeground()) {
                     openUnknownSourcesSettings()
                 }
+                return
+            }
+
+            if (!isForeground()) {
+                onNotify("Update v${release.version} verified — tap to install")
                 return
             }
 
@@ -934,8 +1095,20 @@ class UpdateManager(
         accept: String,
         maxBytes: Int,
         allowApiHostOnFirstHop: Boolean,
-    ): String {
-        val conn = openValidatedHttpsConnection(url, accept, allowApiHostOnFirstHop)
+        generation: Long? = null,
+    ): String = String(
+        fetchBytes(url, accept, maxBytes, allowApiHostOnFirstHop, generation),
+        Charsets.UTF_8,
+    )
+
+    private fun fetchBytes(
+        url: String,
+        accept: String,
+        maxBytes: Int,
+        allowApiHostOnFirstHop: Boolean,
+        generation: Long? = null,
+    ): ByteArray {
+        val conn = openValidatedHttpsConnection(url, accept, allowApiHostOnFirstHop, generation)
         activeConnection = conn
         return try {
             val contentLength = conn.contentLengthLong
@@ -947,7 +1120,9 @@ class UpdateManager(
             var total = 0
             conn.inputStream.use { input ->
                 while (true) {
-                    if (cancelledFlag.get()) throw CancellationException("Update cancelled")
+                    if (cancelledFlag.get() || (generation != null && runGeneration.get() != generation)) {
+                        throw CancellationException("Update cancelled")
+                    }
                     val read = input.read(buf)
                     if (read == -1) break
                     total += read
@@ -957,7 +1132,7 @@ class UpdateManager(
                     out.write(buf, 0, read)
                 }
             }
-            out.toString(Charsets.UTF_8.name())
+            out.toByteArray()
         } finally {
             if (activeConnection === conn) activeConnection = null
             conn.disconnect()
@@ -968,9 +1143,13 @@ class UpdateManager(
         initialUrl: String,
         accept: String,
         allowApiHostOnFirstHop: Boolean,
+        generation: Long? = null,
     ): HttpsURLConnection {
         var currentUrl = initialUrl
         for (hop in 0..MAX_REDIRECTS) {
+            if (cancelledFlag.get() || (generation != null && runGeneration.get() != generation)) {
+                throw CancellationException("Update cancelled")
+            }
             val urlAllowed = if (hop == 0 && allowApiHostOnFirstHop) {
                 isAllowedApiUrl(currentUrl)
             } else {
@@ -991,11 +1170,19 @@ class UpdateManager(
             if (hop == 0 && allowApiHostOnFirstHop) {
                 conn.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
             }
+            // Track connection BEFORE responseCode so cancelUpdate() can abort hung TLS/redirect handshakes.
+            activeConnection = conn
+            if (cancelledFlag.get() || (generation != null && runGeneration.get() != generation)) {
+                if (activeConnection === conn) activeConnection = null
+                conn.disconnect()
+                throw CancellationException("Update cancelled")
+            }
 
             val code = conn.responseCode
             when (code) {
                 301, 302, 303, 307, 308 -> {
                     val location = conn.getHeaderField("Location")?.trim().orEmpty()
+                    if (activeConnection === conn) activeConnection = null
                     conn.disconnect()
                     if (location.isEmpty()) throw IOException("Redirect missing Location header")
                     if (hop >= MAX_REDIRECTS) throw IOException("Too many redirects")
@@ -1008,6 +1195,7 @@ class UpdateManager(
 
                 HttpsURLConnection.HTTP_OK -> return conn
                 else -> {
+                    if (activeConnection === conn) activeConnection = null
                     conn.disconnect()
                     throw IOException("HTTP $code")
                 }
@@ -1024,7 +1212,8 @@ class UpdateManager(
             ?: return@runCatching false
         val network = cm.activeNetwork ?: return@runCatching false
         val caps = cm.getNetworkCapabilities(network) ?: return@runCatching false
-        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }.getOrDefault(false)
 
     private fun cleanupUpdatesDir() {
@@ -1074,7 +1263,13 @@ class UpdateManager(
                 updatesDir.listFiles()?.forEach { file ->
                     val canonicalChild = file.canonicalPath
                     if (!canonicalChild.startsWith(canonicalTarget + File.separator)) return@forEach
-                    if (file.isDirectory) file.deleteRecursively() else file.delete()
+                    if (Files.isSymbolicLink(file.toPath())) {
+                        file.delete()
+                    } else if (file.isDirectory) {
+                        file.deleteRecursively()
+                    } else {
+                        file.delete()
+                    }
                 }
             }
         }

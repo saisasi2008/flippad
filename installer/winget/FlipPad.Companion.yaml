@@ -1,6 +1,6 @@
 # Winget 1.6 singleton manifest template for FlipPad Companion
 # Submit under manifests/f/FlipPad/Companion/<version>/ in winget-pkgs.
-# Update PackageVersion, InstallerUrl, and InstallerSha256 from SHA256SUMS.txt on release.
+# Replace InstallerUrl, InstallerSha256 (from SHA256SUMS.txt), and ReleaseDate on release.
 
 PackageIdentifier: FlipPad.Companion
 PackageVersion: 1.0.13
@@ -14,7 +14,7 @@ ShortDescription: Turn your phone into a low-latency wireless touchpad, keyboard
 Description: >-
   FlipPad Companion is a lightweight native Windows tray server (pure Rust) that pairs
   with the FlipPad Android app or any mobile browser over Wi-Fi (P-256 E2E encrypted),
-  USB ADB, or Bluetooth HID.
+  HTTPS/WSS (:37286), Direct USB (AOA), USB ADB, or Bluetooth HID.
 Moniker: flippad
 Tags:
   - remote-control
@@ -23,13 +23,17 @@ Tags:
   - keyboard
   - android
   - wireless
+ReleaseDate: 2026-12-28
 Installers:
   - Architecture: x64
     InstallerType: inno
+    Scope: machine
+    ProductCode: '{8D6E4A21-3E7B-4A18-9F5B-5B1E9214F8C2}'
+    UpgradeBehavior: install
     InstallerUrl: <RELEASE_ASSET_URL_FOR_FlipPad-Rust-Setup-x64.exe>
     InstallerSha256: <SHA256_FROM_SHA256SUMS.txt>
     InstallerSwitches:
-      Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
-      SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+      Silent: /VERYSILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /NORESTART
+      SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /NORESTART
 ManifestType: singleton
 ManifestVersion: 1.6.0

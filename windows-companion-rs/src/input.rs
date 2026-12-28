@@ -359,6 +359,7 @@ struct InputState {
     held_gamepad_vks: HashMap<u16, (bool, HashSet<SessionId>)>,
 
     session_mouse_rem: HashMap<SessionId, (f64, f64)>,
+    session_scroll_rem: HashMap<SessionId, (f64, f64)>,
 
     active_look_session: Option<SessionId>,
     gamepad_look_rx: f64,
@@ -369,6 +370,7 @@ struct InputState {
     next_look_at: Option<Instant>,
     next_watchdog_at: Option<Instant>,
     last_gamepad_at: Option<Instant>,
+    session_gamepad_last_at: HashMap<SessionId, Instant>,
     last_gamepad_input: GamepadInput,
     vigem_session: Option<SessionId>,
     steer_resampler: SteerResampler,
@@ -378,6 +380,7 @@ struct InputState {
 
     chord_gen: u64,
     pending_chords: Vec<PendingChord>,
+    held_chord_vks: HashMap<u16, (bool, usize)>,
 
     worker_handle: Option<JoinHandle<()>>,
 }
@@ -395,6 +398,7 @@ impl InputState {
 
     fn has_gamepad_active(&self) -> bool {
         !self.held_gamepad_vks.is_empty()
+            || !self.session_gamepad_last_at.is_empty()
             || self.gamepad_look_rx != 0.0
             || self.gamepad_look_ry != 0.0
             || self.next_vigem_at.is_some()
@@ -590,7 +594,7 @@ impl ControllerInner {
             let now = Instant::now();
             let mut out = Vec::new();
 
-            // 1. Due chord releases (reverse press order, skipping held kb/gp VKs).
+            // 1. Due chord releases (reverse press order, refcounted against overlapping chords/kb/gp).
             let chord_gen = state.chord_gen;
             let mut remaining_chords = Vec::new();
             let mut due_chords = Vec::new();
@@ -604,33 +608,64 @@ impl ControllerInner {
             state.pending_chords = remaining_chords;
             for chord in due_chords {
                 for (vk, ext) in chord.keys.into_iter().rev() {
-                    if !state.held_kb_vks.contains_key(&vk)
+                    let chord_still_held =
+                        if let Some((_, count)) = state.held_chord_vks.get_mut(&vk) {
+                            *count = count.saturating_sub(1);
+                            if *count == 0 {
+                                state.held_chord_vks.remove(&vk);
+                                false
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        };
+                    if !chord_still_held
+                        && !state.held_kb_vks.contains_key(&vk)
                         && !state.held_gamepad_vks.contains_key(&vk)
+                        && let Some(removed) = state.held_keys.remove(&vk)
                     {
-                        state.held_keys.remove(&vk);
                         out.push(InputEvent::Key {
                             vk,
                             down: false,
-                            ext,
+                            ext: removed.ext || ext,
                         });
                     }
                 }
             }
 
-            // 2. Gamepad dead-man watchdog.
+            // 2. Per-session gamepad dead-man watchdog.
             let mut vigem_reset = false;
             let mut vigem_report: Option<VirtualGamepadReport> = None;
             if state.next_watchdog_at.is_some_and(|t| now >= t) {
                 if !state.has_gamepad_active() {
                     state.next_watchdog_at = None;
-                } else if state
-                    .last_gamepad_at
-                    .is_some_and(|last| now.duration_since(last) > self.watchdog_duration)
-                {
-                    release_gamepad_locked(&mut state, &mut out);
-                    vigem_reset = self.virtual_gamepad.is_connected();
                 } else {
-                    state.next_watchdog_at = Some(now + WATCHDOG_POLL_INTERVAL);
+                    let expired_sessions: Vec<SessionId> = state
+                        .session_gamepad_last_at
+                        .iter()
+                        .filter(|&(_, last)| now.duration_since(*last) > self.watchdog_duration)
+                        .map(|(&sid, _)| sid)
+                        .collect();
+                    for sid in expired_sessions {
+                        let was_vigem = state.vigem_session == Some(sid);
+                        release_session_gamepad_locked(&mut state, sid, &mut out);
+                        if was_vigem && self.virtual_gamepad.is_connected() {
+                            vigem_reset = true;
+                        }
+                    }
+                    if !state.has_gamepad_active() {
+                        state.next_watchdog_at = None;
+                    } else if state.session_gamepad_last_at.is_empty()
+                        && state
+                            .last_gamepad_at
+                            .is_some_and(|last| now.duration_since(last) > self.watchdog_duration)
+                    {
+                        release_gamepad_locked(&mut state, &mut out);
+                        vigem_reset = self.virtual_gamepad.is_connected();
+                    } else {
+                        state.next_watchdog_at = Some(now + WATCHDOG_POLL_INTERVAL);
+                    }
                 }
             }
 
@@ -816,6 +851,12 @@ impl WinInputController {
         self.inner.virtual_gamepad.is_connected()
     }
 
+    /// Cumulative count of `SendInput` calls that failed or injected fewer events than requested
+    /// (typically due to UIPI when the foreground window is elevated).
+    pub fn send_input_failures(&self) -> u64 {
+        platform::send_input_failures()
+    }
+
     fn build(
         config: InputConfig,
         on_event: Option<EventCallback>,
@@ -924,9 +965,6 @@ impl WinInputController {
         pan: f64,
         btn: Option<u32>,
     ) {
-        let wheel_i = clamp_trunc_i32(wheel, -MAX_WHEEL_STEPS, MAX_WHEEL_STEPS);
-        let pan_i = clamp_trunc_i32(pan, -MAX_WHEEL_STEPS, MAX_WHEEL_STEPS);
-
         let _op = lock_unpoison(&self.inner.op_lock);
         let mut out = Vec::with_capacity(7);
         {
@@ -934,6 +972,35 @@ impl WinInputController {
             if state.closed {
                 return;
             }
+            let (wheel_i, pan_i) = {
+                let (rw, rp) = state
+                    .session_scroll_rem
+                    .get(&session_id)
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
+                let fw = if wheel.is_finite() { wheel } else { 0.0 } + rw;
+                let fp = if pan.is_finite() { pan } else { 0.0 } + rp;
+                let iw = clamp_trunc_i32(fw, -MAX_WHEEL_STEPS, MAX_WHEEL_STEPS);
+                let ip = clamp_trunc_i32(fp, -MAX_WHEEL_STEPS, MAX_WHEEL_STEPS);
+                let next_rw = if fw.abs() > f64::from(MAX_WHEEL_STEPS) {
+                    0.0
+                } else {
+                    fw - f64::from(iw)
+                };
+                let next_rp = if fp.abs() > f64::from(MAX_WHEEL_STEPS) {
+                    0.0
+                } else {
+                    fp - f64::from(ip)
+                };
+                if next_rw == 0.0 && next_rp == 0.0 {
+                    state.session_scroll_rem.remove(&session_id);
+                } else {
+                    state
+                        .session_scroll_rem
+                        .insert(session_id, (next_rw, next_rp));
+                }
+                (iw, ip)
+            };
             let (dx_i, dy_i) = {
                 let (rem_x, rem_y) = state
                     .session_mouse_rem
@@ -1008,7 +1075,7 @@ impl WinInputController {
         let filtered: Vec<u8> = keys
             .iter()
             .copied()
-            .filter(|&k| k > 0 && k <= 0xE7)
+            .filter(|&k| crate::protocol::hid_to_vk(k).is_some())
             .take(6)
             .collect();
 
@@ -1114,9 +1181,20 @@ impl WinInputController {
                 }
             }
             ConsumerAction::Sleep => {
-                self.inner.emit_event(InputEvent::System {
+                let mut out = Vec::new();
+                {
+                    let mut state = lock_unpoison(&self.inner.state);
+                    release_all_locked(&mut state, &mut out);
+                }
+                self.inner.notify_wake();
+                self.inner.emit_events(out);
+                drop(_op);
+                self.emit_system_event(InputEvent::System {
                     cmd: String::from("sleep"),
                 });
+                if self.inner.effective_os_enabled() {
+                    platform::suspend_system();
+                }
             }
         }
     }
@@ -1174,7 +1252,11 @@ impl WinInputController {
                     let stale_window_expired = idle > GAMEPAD_SEQ_STALE_WINDOW;
                     let client_restarted = seq == 1 && idle > GAMEPAD_SEQ_RESET_IDLE_WINDOW;
                     if last_seq > 0 && !stale_window_expired && !client_restarted {
-                        let diff = seq.wrapping_sub(last_seq) as i32;
+                        let diff = if seq > u64::from(u32::MAX) || last_seq > u64::from(u32::MAX) {
+                            seq.wrapping_sub(last_seq) as i64
+                        } else {
+                            i64::from((seq as u32).wrapping_sub(last_seq as u32) as i32)
+                        };
                         if diff <= 0 {
                             return;
                         }
@@ -1182,27 +1264,40 @@ impl WinInputController {
                 }
                 state.session_gamepad_seq.insert(session_id, (seq, now));
             }
-            state.last_gamepad_at = Some(now);
-            state.last_gamepad_input = input.clone();
-
             if vigem_connected {
+                // Keep exclusive ownership for the active ViGEm session until it releases or times out.
+                if let Some(owner) = state.vigem_session
+                    && owner != session_id
+                    && state
+                        .session_gamepad_last_at
+                        .get(&owner)
+                        .is_some_and(|last| {
+                            now.duration_since(*last) <= self.inner.watchdog_duration
+                        })
+                {
+                    return;
+                }
                 state.vigem_session = Some(session_id);
+                state.last_gamepad_at = Some(now);
+                state.session_gamepad_last_at.insert(session_id, now);
+                state.last_gamepad_input = input.clone();
                 state.steer_resampler.push(now, input.lx, vel_norm_per_sec);
-                let steer_lx = if input.lx == 0.0 {
+                let steer_lx = if !input.lx.is_finite() || input.lx == 0.0 {
                     0.0
                 } else {
-                    state.steer_resampler.sample(now)
+                    state.steer_resampler.sample_with_delay(now, Duration::ZERO)
                 };
                 immediate_vigem_report = Some(encode_virtual_gamepad_report(input, steer_lx));
                 if !self.inner.config.dry_run {
-                    let any_active = input.lx != 0.0
-                        || input.ly != 0.0
-                        || input.rx != 0.0
-                        || input.ry != 0.0
-                        || input.lt != 0.0
-                        || input.rt != 0.0
-                        || input.dx != 0.0
-                        || input.dy != 0.0
+                    let nz = |v: f64| v.is_finite() && v != 0.0;
+                    let any_active = nz(input.lx)
+                        || nz(input.ly)
+                        || nz(input.rx)
+                        || nz(input.ry)
+                        || nz(input.lt)
+                        || nz(input.rt)
+                        || nz(input.dx)
+                        || nz(input.dy)
                         || input.btn != 0;
                     if any_active {
                         if state.next_vigem_at.is_none() {
@@ -1211,6 +1306,7 @@ impl WinInputController {
                         }
                     } else {
                         state.next_vigem_at = None;
+                        state.session_gamepad_last_at.remove(&session_id);
                     }
                     if state.next_watchdog_at.is_none() && state.has_gamepad_active() {
                         state.next_watchdog_at = Some(now + WATCHDOG_POLL_INTERVAL);
@@ -1221,6 +1317,9 @@ impl WinInputController {
                     }
                 }
             } else {
+                state.last_gamepad_at = Some(now);
+                state.session_gamepad_last_at.insert(session_id, now);
+                state.last_gamepad_input = input.clone();
                 let prev_dir = state
                     .session_gamepad_stick_dir
                     .get(&session_id)
@@ -1304,6 +1403,14 @@ impl WinInputController {
                     state.stop_look_locked();
                 }
 
+                let session_still_holding_gp = state
+                    .held_gamepad_vks
+                    .values()
+                    .any(|(_, sessions)| sessions.contains(&session_id))
+                    || state.active_look_session == Some(session_id);
+                if !session_still_holding_gp {
+                    state.session_gamepad_last_at.remove(&session_id);
+                }
                 if !self.inner.config.dry_run && state.has_gamepad_active() {
                     if state.next_watchdog_at.is_none() {
                         state.next_watchdog_at = Some(now + WATCHDOG_POLL_INTERVAL);
@@ -1313,8 +1420,12 @@ impl WinInputController {
                     state.next_watchdog_at = None;
                 }
 
-                if should_wake || state.has_background_work() {
-                    let _ = self.inner.ensure_worker_locked(&mut state);
+                if (should_wake || state.has_background_work())
+                    && !self.inner.ensure_worker_locked(&mut state)
+                {
+                    state.next_look_at = None;
+                    state.next_watchdog_at = None;
+                    should_wake = false;
                 }
             }
         }
@@ -1347,22 +1458,44 @@ impl WinInputController {
         let normalized = cmd.to_ascii_lowercase();
         match normalized.as_str() {
             "lock" => {
-                let _op = lock_unpoison(&self.inner.op_lock);
-                if lock_unpoison(&self.inner.state).closed {
-                    return;
+                let op = lock_unpoison(&self.inner.op_lock);
+                let mut out = Vec::new();
+                {
+                    let mut state = lock_unpoison(&self.inner.state);
+                    if state.closed {
+                        return;
+                    }
+                    release_all_locked(&mut state, &mut out);
                 }
-                self.inner.emit_event(InputEvent::System {
+                self.inner.notify_wake();
+                self.inner.emit_events(out);
+                drop(op);
+                self.emit_system_event(InputEvent::System {
                     cmd: String::from("lock"),
                 });
+                if self.inner.effective_os_enabled() {
+                    platform::lock_workstation();
+                }
             }
             "sleep" => {
-                let _op = lock_unpoison(&self.inner.op_lock);
-                if lock_unpoison(&self.inner.state).closed {
-                    return;
+                let op = lock_unpoison(&self.inner.op_lock);
+                let mut out = Vec::new();
+                {
+                    let mut state = lock_unpoison(&self.inner.state);
+                    if state.closed {
+                        return;
+                    }
+                    release_all_locked(&mut state, &mut out);
                 }
-                self.inner.emit_event(InputEvent::System {
+                self.inner.notify_wake();
+                self.inner.emit_events(out);
+                drop(op);
+                self.emit_system_event(InputEvent::System {
                     cmd: String::from("sleep"),
                 });
+                if self.inner.effective_os_enabled() {
+                    platform::suspend_system();
+                }
             }
             "desktop" => self.tap_chord(&DESKTOP_CHORD, DEFAULT_CHORD_HOLD_MS),
             "taskmgr" => self.tap_chord(&TASKMGR_CHORD, DEFAULT_CHORD_HOLD_MS),
@@ -1409,16 +1542,21 @@ impl WinInputController {
                 for &(vk, ext) in keys.iter().rev() {
                     if !state.held_kb_vks.contains_key(&vk)
                         && !state.held_gamepad_vks.contains_key(&vk)
+                        && !state.held_chord_vks.contains_key(&vk)
+                        && let Some(removed) = state.held_keys.remove(&vk)
                     {
-                        state.held_keys.remove(&vk);
                         out.push(InputEvent::Key {
                             vk,
                             down: false,
-                            ext,
+                            ext: removed.ext || ext,
                         });
                     }
                 }
             } else {
+                for &(vk, ext) in keys {
+                    let entry = state.held_chord_vks.entry(vk).or_insert((ext, 0));
+                    entry.1 = entry.1.saturating_add(1);
+                }
                 let generation = state.chord_gen;
                 state.pending_chords.push(PendingChord {
                     generation,
@@ -1709,16 +1847,17 @@ fn apply_key_locked(
             ext,
         });
     } else {
-        let still_held =
-            state.held_kb_vks.contains_key(&vk) || state.held_gamepad_vks.contains_key(&vk);
+        let still_held = state.held_kb_vks.contains_key(&vk)
+            || state.held_gamepad_vks.contains_key(&vk)
+            || state.held_chord_vks.contains_key(&vk);
         if still_held {
             return;
         }
-        if state.held_keys.remove(&vk).is_some() {
+        if let Some(removed) = state.held_keys.remove(&vk) {
             out.push(InputEvent::Key {
                 vk,
                 down: false,
-                ext,
+                ext: removed.ext,
             });
         }
     }
@@ -1754,6 +1893,16 @@ fn release_session_locked(
     }
 
     state.session_mouse_rem.remove(&session_id);
+    state.session_scroll_rem.remove(&session_id);
+    release_session_gamepad_locked(state, session_id, out);
+}
+
+fn release_session_gamepad_locked(
+    state: &mut InputState,
+    session_id: SessionId,
+    out: &mut Vec<InputEvent>,
+) {
+    state.session_gamepad_last_at.remove(&session_id);
     state.session_gamepad_seq.remove(&session_id);
     state.session_gamepad_stick_dir.remove(&session_id);
     let mut gp_ups: Vec<(u16, bool)> = state
@@ -1786,6 +1935,7 @@ fn release_gamepad_locked(state: &mut InputState, out: &mut Vec<InputEvent>) {
     state.next_watchdog_at = None;
     state.next_vigem_at = None;
     state.vigem_session = None;
+    state.session_gamepad_last_at.clear();
     state.steer_resampler.reset();
     state.last_gamepad_input = GamepadInput::default();
     state.session_gamepad_seq.clear();
@@ -1798,12 +1948,15 @@ fn release_gamepad_locked(state: &mut InputState, out: &mut Vec<InputEvent>) {
             .map(|(vk, (ext, _))| (vk, ext))
             .collect();
         up_list.sort_by_key(|&(vk, _)| (is_modifier_vk(vk), vk));
-        for (vk, ext) in up_list {
-            if !state.held_kb_vks.contains_key(&vk) && state.held_keys.remove(&vk).is_some() {
+        for (vk, _) in up_list {
+            if !state.held_kb_vks.contains_key(&vk)
+                && !state.held_chord_vks.contains_key(&vk)
+                && let Some(removed) = state.held_keys.remove(&vk)
+            {
                 out.push(InputEvent::Key {
                     vk,
                     down: false,
-                    ext,
+                    ext: removed.ext,
                 });
             }
         }
@@ -1813,12 +1966,15 @@ fn release_gamepad_locked(state: &mut InputState, out: &mut Vec<InputEvent>) {
 fn release_all_locked(state: &mut InputState, out: &mut Vec<InputEvent>) {
     state.stop_look_locked();
     state.session_mouse_rem.clear();
+    state.session_scroll_rem.clear();
     state.next_watchdog_at = None;
     state.next_vigem_at = None;
     state.vigem_session = None;
+    state.session_gamepad_last_at.clear();
     state.steer_resampler.reset();
     state.last_gamepad_input = GamepadInput::default();
     state.pending_chords.clear();
+    state.held_chord_vks.clear();
     state.chord_gen = state.chord_gen.wrapping_add(1);
     state.session_gamepad_seq.clear();
     state.session_gamepad_stick_dir.clear();
@@ -1871,7 +2027,13 @@ mod platform {
 
     const ERROR_ACCESS_DENIED_CODE: u32 = 5;
     const BRIGHTNESS_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+    const SEND_INPUT_CHUNK_SIZE: usize = 128;
     static SEND_INPUT_FAILURES: AtomicU64 = AtomicU64::new(0);
+    static LAST_SEND_INPUT_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn send_input_failures() -> u64 {
+        SEND_INPUT_FAILURES.load(Ordering::Relaxed)
+    }
     use windows_sys::Win32::Security::{
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     };
@@ -2115,17 +2277,32 @@ mod platform {
         if inputs.is_empty() {
             return;
         }
-        let Ok(count) = u32::try_from(inputs.len()) else {
-            return;
-        };
         let Ok(cb_size) = i32::try_from(size_of::<INPUT>()) else {
             return;
         };
-        // SAFETY: `inputs.as_ptr()` points to `count` initialized `INPUT` structs valid for the
-        // synchronous duration of `SendInput`, and `cb_size == size_of::<INPUT>()`.
-        let sent = unsafe { SendInput(count, inputs.as_ptr(), cb_size) };
-        if sent < count {
-            SEND_INPUT_FAILURES.fetch_add(1, Ordering::Relaxed);
+        for chunk in inputs.chunks(SEND_INPUT_CHUNK_SIZE) {
+            let Ok(count) = u32::try_from(chunk.len()) else {
+                return;
+            };
+            // SAFETY: `chunk.as_ptr()` points to `count` initialized `INPUT` structs valid for the
+            // synchronous duration of `SendInput`, and `cb_size == size_of::<INPUT>()`.
+            let sent = unsafe { SendInput(count, chunk.as_ptr(), cb_size) };
+            if sent < count {
+                let total = SEND_INPUT_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+                let now = super::now_epoch_ms();
+                let prev = LAST_SEND_INPUT_LOG_MS.load(Ordering::Relaxed);
+                if now.saturating_sub(prev) >= 2000
+                    && LAST_SEND_INPUT_LOG_MS
+                        .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    // SAFETY: `GetLastError` reads the calling thread's last-error code.
+                    let err = unsafe { GetLastError() };
+                    eprintln!(
+                        "[input] SendInput injected {sent}/{count} (err={err}, total_failures={total}; UIPI may be blocking an elevated window)"
+                    );
+                }
+            }
         }
     }
 
@@ -2755,8 +2932,13 @@ mod platform {
         pub(crate) fn wait_or_wake(&self, _wake: &WakeEvent, _duration: Duration) {}
     }
 
+    pub(crate) fn send_input_failures() -> u64 {
+        0
+    }
     pub(crate) fn dispatch_batch(_events: &[InputEvent]) {}
     pub(crate) fn init_dpi_awareness() {}
+    pub(crate) fn lock_workstation() {}
+    pub(crate) fn suspend_system() {}
     pub(crate) fn adjust_brightness(_delta: i32) {}
     pub(crate) fn read_system_times() -> Option<(u64, u64, u64)> {
         None

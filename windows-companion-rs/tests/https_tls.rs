@@ -540,6 +540,16 @@ async fn https_req(
     .await
 }
 
+async fn fetch_admin_token(port: u16) -> TestResult<String> {
+    let resp = http_req(port, "GET", "/desktop", &[], None).await?;
+    assert_eq!(resp.status, 200);
+    let body = resp.body_utf8()?;
+    let marker = "name=\"flippad-admin-token\" content=\"";
+    let start = body.find(marker).ok_or("missing admin meta token")? + marker.len();
+    let end = body[start..].find('"').ok_or("unterminated meta")? + start;
+    Ok(body[start..end].to_string())
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn https_ca_endpoints_hsts_absence_wss_and_qr() -> TestResult {
@@ -672,13 +682,18 @@ async fn https_ca_endpoints_hsts_absence_wss_and_qr() -> TestResult {
         }
 
         // 8. HTTPS Origin / Sec-Fetch-Site checks on POST /api/pair/ticket.
+        let admin_tok = fetch_admin_token(ports.web).await?;
         let https_origin = format!("https://127.0.0.1:{https_port}");
         let ok_https_ticket = https_req(
             https_port,
             &ca_der,
             "POST",
             "/api/pair/ticket",
-            &[("Origin", &https_origin), ("Sec-Fetch-Site", "same-origin")],
+            &[
+                ("Origin", &https_origin),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-FlipPad-Admin-Token", &admin_tok),
+            ],
             Some(&json!({ "name": "TLS Admin Tab" })),
         )
         .await?;
@@ -690,7 +705,10 @@ async fn https_ca_endpoints_hsts_absence_wss_and_qr() -> TestResult {
             &ca_der,
             "POST",
             "/api/pair/ticket",
-            &[("Origin", "https://evil.example")],
+            &[
+                ("Origin", "https://evil.example"),
+                ("X-FlipPad-Admin-Token", &admin_tok),
+            ],
             Some(&json!({})),
         )
         .await?;
@@ -701,7 +719,10 @@ async fn https_ca_endpoints_hsts_absence_wss_and_qr() -> TestResult {
             &ca_der,
             "POST",
             "/api/pair/ticket",
-            &[("Origin", &format!("https://192.168.1.42:{https_port}"))],
+            &[
+                ("Origin", &format!("https://192.168.1.42:{https_port}")),
+                ("X-FlipPad-Admin-Token", &admin_tok),
+            ],
             Some(&json!({})),
         )
         .await?;
@@ -712,7 +733,11 @@ async fn https_ca_endpoints_hsts_absence_wss_and_qr() -> TestResult {
             &ca_der,
             "POST",
             "/api/pair/ticket",
-            &[("Origin", &https_origin), ("Sec-Fetch-Site", "cross-site")],
+            &[
+                ("Origin", &https_origin),
+                ("Sec-Fetch-Site", "cross-site"),
+                ("X-FlipPad-Admin-Token", &admin_tok),
+            ],
             Some(&json!({})),
         )
         .await?;
@@ -751,6 +776,7 @@ async fn pair_ticket_single_use_and_ws_handoff_preserves_device_id() -> TestResu
 
     let result: TestResult = async {
         let https_port = ports.https.ok_or("HTTPS port was not bound")?;
+        let admin_tok = fetch_admin_token(ports.web).await?;
         let ca_der = http_req(ports.web, "GET", "/flippad-ca.crt", &[], None)
             .await?
             .body;
@@ -760,7 +786,10 @@ async fn pair_ticket_single_use_and_ws_handoff_preserves_device_id() -> TestResu
             ports.web,
             "POST",
             "/api/pair/ticket",
-            &[("Sec-Fetch-Site", "cross-site")],
+            &[
+                ("Sec-Fetch-Site", "cross-site"),
+                ("X-FlipPad-Admin-Token", &admin_tok),
+            ],
             Some(&json!({})),
         )
         .await?;
@@ -770,7 +799,10 @@ async fn pair_ticket_single_use_and_ws_handoff_preserves_device_id() -> TestResu
             ports.web,
             "POST",
             "/api/pair/ticket",
-            &[("Origin", "http://attacker.example")],
+            &[
+                ("Origin", "http://attacker.example"),
+                ("X-FlipPad-Admin-Token", &admin_tok),
+            ],
             Some(&json!({})),
         )
         .await?;
@@ -780,7 +812,10 @@ async fn pair_ticket_single_use_and_ws_handoff_preserves_device_id() -> TestResu
             ports.web,
             "POST",
             "/api/pair/ticket",
-            &[("Content-Type", "text/plain")],
+            &[
+                ("Content-Type", "text/plain"),
+                ("X-FlipPad-Admin-Token", &admin_tok),
+            ],
             Some(&json!({})),
         )
         .await?;
@@ -792,7 +827,11 @@ async fn pair_ticket_single_use_and_ws_handoff_preserves_device_id() -> TestResu
             ports.web,
             "POST",
             "/api/pair/ticket",
-            &[("Origin", &http_origin), ("Sec-Fetch-Site", "same-origin")],
+            &[
+                ("Origin", &http_origin),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-FlipPad-Admin-Token", &admin_tok),
+            ],
             Some(&json!({ "deviceId": "ticket-dev-1", "name": "Handoff Phone" })),
         )
         .await?;
@@ -871,7 +910,14 @@ async fn pair_ticket_single_use_and_ws_handoff_preserves_device_id() -> TestResu
         assert_eq!(welcome2["t"], "welcome");
         assert_eq!(welcome2["pinOk"], true);
 
-        let devices_resp = http_req(ports.web, "GET", "/api/devices", &[], None).await?;
+        let devices_resp = http_req(
+            ports.web,
+            "GET",
+            "/api/devices",
+            &[("X-FlipPad-Admin-Token", &admin_tok)],
+            None,
+        )
+        .await?;
         assert_eq!(devices_resp.status, 200);
         let devices_json: Value = serde_json::from_slice(&devices_resp.body)?;
         let devices = devices_json["devices"]
@@ -914,6 +960,7 @@ async fn revoked_device_plaintext_fp_consumer_id_code_and_pending_replace() -> T
     let ports = server.ports();
 
     let result: TestResult = async {
+        let admin_tok = fetch_admin_token(ports.web).await?;
         // 1. replacing_own: second pending WS with same deviceId from same IP sends "replaced" to tab 1.
         let mut tab1 = connect_ws(ports.web).await?;
         tab1.send_json(&json!({
@@ -933,14 +980,26 @@ async fn revoked_device_plaintext_fp_consumer_id_code_and_pending_replace() -> T
             "deviceId": "plain-web-1",
         }))
         .await?;
-        assert_eq!(tab2.recv_json().await?["t"], "pair_pending");
+        let tab2_pending = tab2.recv_json().await?;
+        assert_eq!(tab2_pending["t"], "pair_pending");
+        let tab2_verify = tab2_pending["verifyCode"]
+            .as_str()
+            .ok_or("missing verifyCode")?
+            .to_string();
 
         let displaced = tab1.recv_json().await?;
         assert_eq!(displaced["t"], "pair_rejected");
         assert_eq!(displaced["reason"], "replaced");
         drop(tab1);
 
-        let pending_resp = http_req(ports.web, "GET", "/api/pair/pending", &[], None).await?;
+        let pending_resp = http_req(
+            ports.web,
+            "GET",
+            "/api/pair/pending",
+            &[("X-FlipPad-Admin-Token", &admin_tok)],
+            None,
+        )
+        .await?;
         let pending_json: Value = serde_json::from_slice(&pending_resp.body)?;
         assert_eq!(pending_json["pending"].as_array().map(Vec::len), Some(1));
 
@@ -949,8 +1008,8 @@ async fn revoked_device_plaintext_fp_consumer_id_code_and_pending_replace() -> T
             ports.web,
             "POST",
             "/api/pair/approve",
-            &[],
-            Some(&json!({ "deviceId": "plain-web-1" })),
+            &[("X-FlipPad-Admin-Token", &admin_tok)],
+            Some(&json!({ "deviceId": "plain-web-1", "verifyCode": tab2_verify })),
         )
         .await?;
         assert_eq!(approve.status, 200);
@@ -961,7 +1020,14 @@ async fn revoked_device_plaintext_fp_consumer_id_code_and_pending_replace() -> T
             .ok_or("missing authToken")?
             .to_string();
 
-        let devices_resp = http_req(ports.web, "GET", "/api/devices", &[], None).await?;
+        let devices_resp = http_req(
+            ports.web,
+            "GET",
+            "/api/devices",
+            &[("X-FlipPad-Admin-Token", &admin_tok)],
+            None,
+        )
+        .await?;
         let devices_json: Value = serde_json::from_slice(&devices_resp.body)?;
         let dev = &devices_json["devices"][0];
         assert_eq!(dev["deviceId"], "plain-web-1");
@@ -1032,7 +1098,7 @@ async fn revoked_device_plaintext_fp_consumer_id_code_and_pending_replace() -> T
             ports.web,
             "POST",
             "/api/devices/revoke",
-            &[],
+            &[("X-FlipPad-Admin-Token", &admin_tok)],
             Some(&json!({ "deviceId": "plain-web-1" })),
         )
         .await?;
@@ -1067,7 +1133,14 @@ async fn revoked_device_plaintext_fp_consumer_id_code_and_pending_replace() -> T
         assert_eq!(rej2["reason"], "revoked");
         drop(ws_revoked_notok);
 
-        let pending_after = http_req(ports.web, "GET", "/api/pair/pending", &[], None).await?;
+        let pending_after = http_req(
+            ports.web,
+            "GET",
+            "/api/pair/pending",
+            &[("X-FlipPad-Admin-Token", &admin_tok)],
+            None,
+        )
+        .await?;
         let pending_after_json: Value = serde_json::from_slice(&pending_after.body)?;
         assert_eq!(
             pending_after_json["pending"].as_array().map(Vec::len),
@@ -1075,7 +1148,14 @@ async fn revoked_device_plaintext_fp_consumer_id_code_and_pending_replace() -> T
             "revoked device must never queue a fresh approval popup"
         );
 
-        let devices_after = http_req(ports.web, "GET", "/api/devices", &[], None).await?;
+        let devices_after = http_req(
+            ports.web,
+            "GET",
+            "/api/devices",
+            &[("X-FlipPad-Admin-Token", &admin_tok)],
+            None,
+        )
+        .await?;
         let devices_after_json: Value = serde_json::from_slice(&devices_after.body)?;
         assert_eq!(devices_after_json["devices"][0]["revoked"], true);
         Ok(())

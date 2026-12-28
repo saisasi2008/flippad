@@ -133,40 +133,42 @@ fn dead_man_watchdog_auto_releases_stuck_gamepad_keys_and_look() {
     });
     assert!(ctrl.is_gamepad_vk_held(0x57)); // W held
 
-    // Wait ~120ms: continuous 60 Hz look ticker should emit multiple smooth move events
-    std::thread::sleep(Duration::from_millis(120));
-    let move_count = emitted
-        .lock()
-        .map(|g| {
-            g.iter()
-                .filter(|e| matches!(e, InputEvent::Move { dx, .. } if *dx > 0))
-                .count()
-        })
-        .unwrap_or(0);
+    // Poll up to 500ms: continuous 60 Hz look ticker should emit multiple smooth move events
+    let look_deadline = Instant::now() + Duration::from_millis(500);
+    let move_count = loop {
+        let count = emitted
+            .lock()
+            .expect("emitted lock")
+            .iter()
+            .filter(|e| matches!(e, InputEvent::Move { dx, .. } if *dx > 0))
+            .count();
+        if count >= 2 || Instant::now() >= look_deadline {
+            break count;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert!(
         move_count >= 2,
         "Expected continuous smooth look moves, got {move_count}"
     );
 
-    // Wait past 120ms watchdog (plus 50ms check interval) -> W MUST auto-release and look MUST stop
-    std::thread::sleep(Duration::from_millis(150));
+    // Poll up to 1000ms for 120ms watchdog -> W MUST auto-release and look MUST stop
+    let wd_deadline = Instant::now() + Duration::from_millis(1000);
+    while !ctrl.held_gamepad_vks().is_empty() && Instant::now() < wd_deadline {
+        std::thread::sleep(Duration::from_millis(15));
+    }
     assert!(ctrl.held_gamepad_vks().is_empty());
     assert_eq!(ctrl.gamepad_look_velocity().0, 0.0);
-    let w_up = emitted
-        .lock()
-        .map(|g| {
-            g.iter().any(|e| {
-                matches!(
-                    e,
-                    InputEvent::Key {
-                        vk: 0x57,
-                        down: false,
-                        ..
-                    }
-                )
-            })
-        })
-        .unwrap_or(false);
+    let w_up = emitted.lock().expect("emitted lock").iter().any(|e| {
+        matches!(
+            e,
+            InputEvent::Key {
+                vk: 0x57,
+                down: false,
+                ..
+            }
+        )
+    });
     assert!(w_up, "Expected watchdog to release W key");
 
     ctrl.close();

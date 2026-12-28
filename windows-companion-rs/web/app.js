@@ -955,6 +955,7 @@
     macros: 'flippad_web_macros_v2',
     quickChips: 'flippad_web_quick_chips_v2',
     settings: 'flippad_web_settings_v2',
+    hostPins: 'flippad_web_host_pins_v1',
   };
 
   function getOrCreateDeviceId() {
@@ -968,7 +969,7 @@
       window.crypto.getRandomValues(bytes);
       hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
     } else {
-      hex = `${Date.now().toString(16)}${Math.floor(Math.random() * 1e9).toString(16)}`;
+      hex = `${Date.now().toString(16)}00000000`;
     }
     const id = `web-${hex}`;
     try { localStorage.setItem(STORAGE.deviceId, id); } catch {}
@@ -977,8 +978,47 @@
 
   let memoryAuthToken = '';
   let memoryAuthHostId = '';
+  let memoryHostPins = {};
 
-  function getSavedAuthToken() {
+  function loadHostPins() {
+    try {
+      const raw = localStorage.getItem(STORAGE.hostPins);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const clean = {};
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof k === 'string' && k.trim() && typeof v === 'string' && v.trim()) {
+              clean[k.trim()] = v.trim().toUpperCase();
+            }
+          }
+          memoryHostPins = clean;
+          return clean;
+        }
+      }
+    } catch {}
+    return memoryHostPins;
+  }
+  loadHostPins();
+
+  function getPinnedHostFp(hostId) {
+    const id = String(hostId || '').trim();
+    if (!id) return '';
+    const pins = loadHostPins();
+    return pins[id] || '';
+  }
+
+  function pinHostFp(hostId, fp) {
+    const id = String(hostId || '').trim();
+    const cleanFp = String(fp || '').trim().toUpperCase();
+    if (!id || !cleanFp) return;
+    const pins = Object.assign({}, loadHostPins());
+    pins[id] = cleanFp;
+    memoryHostPins = pins;
+    try { localStorage.setItem(STORAGE.hostPins, JSON.stringify(pins)); } catch {}
+  }
+
+  function getSavedAuthToken(targetHostId) {
     let tok = memoryAuthToken;
     let host = memoryAuthHostId;
     try {
@@ -986,26 +1026,26 @@
       const storedHost = localStorage.getItem(STORAGE.authHostId) || '';
       if (storedTok) {
         tok = storedTok;
-        host = storedHost;
+        host = storedHost.trim();
       }
     } catch {}
     if (!tok) return '';
-    if (activeHostInfo && activeHostInfo.hostId && host && host !== activeHostInfo.hostId) {
-      clearAuthToken();
+    const expectedHost = String(targetHostId || (activeHostInfo && activeHostInfo.hostId) || '').trim();
+    if (!host || (expectedHost && host !== expectedHost)) {
+      if (host && expectedHost && host !== expectedHost) clearAuthToken();
       return '';
     }
     return tok;
   }
 
   function saveAuthToken(hostId, token) {
-    if (!token) return;
-    memoryAuthToken = token;
     const cleanHost = typeof hostId === 'string' ? hostId.trim() : '';
+    if (!token || !cleanHost) return;
+    memoryAuthToken = token;
     memoryAuthHostId = cleanHost;
     try {
       localStorage.setItem(STORAGE.authToken, token);
-      if (cleanHost) localStorage.setItem(STORAGE.authHostId, cleanHost);
-      else localStorage.removeItem(STORAGE.authHostId);
+      localStorage.setItem(STORAGE.authHostId, cleanHost);
     } catch {}
   }
 
@@ -1026,15 +1066,20 @@
   // and remove it from the address bar before any requests or connect().
   let pendingPairTicket = '';
   function consumeHashPairTicket() {
+    const rawHash = location.hash || '';
+    if (!rawHash || !rawHash.includes('pair=')) return;
     try {
-      const rawHash = location.hash || '';
-      if (!rawHash || !rawHash.includes('pair=')) return;
       const m = /(?:^#|&)pair=([^&]+)/.exec(rawHash);
       if (m && m[1]) {
-        pendingPairTicket = decodeURIComponent(m[1]).trim();
+        try {
+          pendingPairTicket = decodeURIComponent(m[1]).trim();
+        } catch {
+          pendingPairTicket = '';
+        }
       }
-      history.replaceState(null, '', location.pathname + location.search);
-    } catch {}
+    } finally {
+      try { history.replaceState(null, '', location.pathname + location.search); } catch {}
+    }
   }
   consumeHashPairTicket();
 
@@ -1074,7 +1119,12 @@
   }
 
   function saveJson(storage, key, val) {
-    try { storage.setItem(key, JSON.stringify(val)); } catch {}
+    try {
+      storage.setItem(key, JSON.stringify(val));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // ===== Settings & Feedback =====
@@ -1314,11 +1364,13 @@
     const digest = new Uint8Array(await window.crypto.subtle.digest('SHA-256', spkiBytes));
     return Array.from(digest.slice(0, 8)).map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join(':');
   }
+  const WC_REPLAY_BITS = 128;
+  const WC_REPLAY_MASK = (1n << 128n) - 1n;
   function wcCheckReplay(sess, seq) {
     if (!Number.isInteger(seq) || seq <= 0 || seq > 0xffffffff) return false;
     if (seq <= sess.rxHighWater) {
       const delta = sess.rxHighWater - seq;
-      if (delta >= 64) return false;
+      if (delta >= WC_REPLAY_BITS) return false;
       if ((sess.rxWindowMask & (1n << BigInt(delta))) !== 0n) return false;
     }
     return true;
@@ -1326,7 +1378,7 @@
   function wcCommitReplay(sess, seq) {
     if (seq > sess.rxHighWater) {
       const shift = seq - sess.rxHighWater;
-      sess.rxWindowMask = shift >= 64 ? 1n : (((sess.rxWindowMask << BigInt(shift)) | 1n) & 0xffffffffffffffffn);
+      sess.rxWindowMask = shift >= WC_REPLAY_BITS ? 1n : (((sess.rxWindowMask << BigInt(shift)) | 1n) & WC_REPLAY_MASK);
       sess.rxHighWater = seq;
     } else {
       const delta = sess.rxHighWater - seq;
@@ -1346,6 +1398,9 @@
       clientPubB64: wcBytesToB64(spki),
       aesKey: null,
       established: false,
+      hostId: '',
+      derivedFp: '',
+      encFailCount: 0,
       txSeq: 0,
       rxHighWater: 0,
       rxWindowMask: 0n,
@@ -1353,13 +1408,26 @@
       rxChain: Promise.resolve(),
     };
   }
-  async function establishWebCryptoSession(sess, welcomeMsg) {
-    if (!sess || !welcomeMsg || !welcomeMsg.pubKey || !welcomeMsg.idPubKey || !welcomeMsg.ecdhSig) return false;
-    const expectedFp = String(welcomeMsg.fp || (activeHostInfo && (activeHostInfo.fp || activeHostInfo.fingerprint)) || '').trim();
-    if (!expectedFp) return false;
-    const idPubBytes = wcB64ToBytes(welcomeMsg.idPubKey);
-    const derivedFp = await wcFormatFingerprint(idPubBytes);
-    if (derivedFp.toUpperCase() !== expectedFp.toUpperCase()) return false;
+  async function establishWebCryptoSession(sess, ecdhMsg) {
+    if (!sess || !ecdhMsg || !ecdhMsg.pubKey || !ecdhMsg.idPubKey || !ecdhMsg.ecdhSig) {
+      return { ok: false, reason: 'missing_fields' };
+    }
+    const idPubBytes = wcB64ToBytes(ecdhMsg.idPubKey);
+    const derivedFp = (await wcFormatFingerprint(idPubBytes)).toUpperCase();
+    const hostId = String(ecdhMsg.hostId || (activeHostInfo && activeHostInfo.hostId) || '').trim();
+    if (!hostId) return { ok: false, reason: 'missing_host_id' };
+    if (ecdhMsg.fp && String(ecdhMsg.fp).trim().toUpperCase() !== derivedFp) {
+      return { ok: false, reason: 'fp_mismatch' };
+    }
+    const pinnedFp = getPinnedHostFp(hostId);
+    const infoFp = String((activeHostInfo && (activeHostInfo.fp || activeHostInfo.fingerprint)) || '').trim().toUpperCase();
+    if (pinnedFp && derivedFp !== pinnedFp) {
+      return { ok: false, reason: 'tofu_mismatch', hostId, expected: pinnedFp, got: derivedFp };
+    }
+    if (!pinnedFp) {
+      if (!infoFp) return { ok: false, reason: 'no_trusted_fp' };
+      if (derivedFp !== infoFp) return { ok: false, reason: 'info_fp_mismatch', hostId, expected: infoFp, got: derivedFp };
+    }
     const verifyKey = await window.crypto.subtle.importKey(
       'spki',
       idPubBytes,
@@ -1367,20 +1435,19 @@
       false,
       ['verify'],
     );
-    const p1363Sig = wcDerSigToP1363(wcB64ToBytes(welcomeMsg.ecdhSig));
-    if (!p1363Sig) return false;
-    const hostId = String(welcomeMsg.hostId || (activeHostInfo && activeHostInfo.hostId) || '');
-    const transcript = `${WC_TRANSCRIPT_PREFIX}|${hostId}|${derivedFp.toUpperCase()}|${sess.clientPubB64}|${String(welcomeMsg.pubKey).trim()}`;
+    const p1363Sig = wcDerSigToP1363(wcB64ToBytes(ecdhMsg.ecdhSig));
+    if (!p1363Sig) return { ok: false, reason: 'bad_sig_format' };
+    const transcript = `${WC_TRANSCRIPT_PREFIX}|${hostId}|${derivedFp}|${sess.clientPubB64}|${String(ecdhMsg.pubKey).trim()}`;
     const sigOk = await window.crypto.subtle.verify(
       { name: 'ECDSA', hash: 'SHA-256' },
       verifyKey,
       p1363Sig,
       new TextEncoder().encode(transcript),
     );
-    if (!sigOk) return false;
+    if (!sigOk) return { ok: false, reason: 'bad_sig' };
     const serverPubKey = await window.crypto.subtle.importKey(
       'spki',
-      wcB64ToBytes(welcomeMsg.pubKey),
+      wcB64ToBytes(ecdhMsg.pubKey),
       { name: 'ECDH', namedCurve: 'P-256' },
       false,
       [],
@@ -1399,20 +1466,32 @@
       ['encrypt', 'decrypt'],
     );
     sess.aesKey = aesKey;
+    sess.hostId = hostId;
+    sess.derivedFp = derivedFp;
     sess.txSeq = 0;
     sess.rxHighWater = 0;
     sess.rxWindowMask = 0n;
+    sess.encFailCount = 0;
     sess.established = true;
-    return true;
+    return { ok: true, hostId, derivedFp };
   }
   async function wcDecryptEnvelope(sess, env) {
-    if (!sess || !sess.established || !sess.aesKey || env.t !== 'enc') return null;
+    if (!sess || !sess.established || !sess.aesKey || env.t !== 'enc') {
+      throw new Error('enc_session_inactive');
+    }
     const seq = Number(env.seq);
-    if (!wcCheckReplay(sess, seq)) return null;
+    if (!wcCheckReplay(sess, seq)) {
+      throw new Error(`replay_or_bad_seq_${seq}`);
+    }
+    if (typeof env.iv !== 'string' || typeof env.ct !== 'string' || typeof env.tag !== 'string') {
+      throw new Error('malformed_enc_fields');
+    }
     const iv = wcB64ToBytes(env.iv);
     const ct = wcB64ToBytes(env.ct);
     const tag = wcB64ToBytes(env.tag);
-    if (iv.length !== 12 || tag.length !== 16) return null;
+    if (iv.length !== 12 || tag.length !== 16) {
+      throw new Error('bad_enc_lengths');
+    }
     const combined = new Uint8Array(ct.length + tag.length);
     combined.set(ct, 0);
     combined.set(tag, ct.length);
@@ -1432,11 +1511,12 @@
     try {
       const targetWs = ws;
       const sess = webCryptoSession;
-      if (sess && sess.established && obj && obj.t !== 'hello' && obj.t !== 'enc') {
+      if (sess && sess.established && obj && obj.t !== 'enc') {
         const seq = sess.txSeq + 1;
         if (seq > 0xffffffff) return false;
         sess.txSeq = seq;
         const plainBytes = new TextEncoder().encode(JSON.stringify(obj));
+        const shouldCount = obj.t !== 'ping' && obj.t !== 'telemetry';
         sess.txChain = sess.txChain.then(async () => {
           if (ws !== targetWs || !targetWs || targetWs.readyState !== WebSocket.OPEN || !sess.established) return;
           const iv = window.crypto.getRandomValues(new Uint8Array(12));
@@ -1449,6 +1529,7 @@
           ));
           const ct = outBuf.slice(0, outBuf.length - 16);
           const tag = outBuf.slice(outBuf.length - 16);
+          if (ws !== targetWs || !targetWs || targetWs.readyState !== WebSocket.OPEN) return;
           targetWs.send(JSON.stringify({
             t: 'enc',
             seq,
@@ -1456,10 +1537,20 @@
             ct: wcBytesToB64(ct),
             tag: wcBytesToB64(tag),
           }));
-        }).catch(() => {});
-      } else {
-        targetWs.send(JSON.stringify(obj));
+          if (shouldCount) {
+            eventCount += 1;
+            const ev = $('infoEvents');
+            if (ev) ev.textContent = String(eventCount);
+          }
+        }).catch((err) => {
+          logDiag('CRYPTO', `TX encrypt failed: ${(err && err.message) || err}`);
+        });
+        return true;
       }
+      if (webCryptoAvailable && obj && obj.t !== 'hello') {
+        return false;
+      }
+      targetWs.send(JSON.stringify(obj));
       if (obj.t !== 'ping' && obj.t !== 'telemetry') {
         eventCount += 1;
         const ev = $('infoEvents');
@@ -1672,7 +1763,8 @@
     return 'Pairing request was denied on the PC.';
   }
 
-  function sendHello(pinOverride, explicitPinSubmit) {
+  let pendingPhase2Auth = null;
+  function buildAuthPayload(pinOverride, explicitPinSubmit, targetHostId) {
     if (explicitPinSubmit) suppressReconnect = false;
     const inputPin = ($('pinInput')?.value || '').trim();
     const pin = (pinOverride !== undefined ? String(pinOverride) : (explicitPinSubmit ? inputPin : '')).trim();
@@ -1681,14 +1773,13 @@
       if ($('pinInput')) $('pinInput').value = pin;
       if ($('quickPinInput')) $('quickPinInput').value = pin;
     }
-    clearAlert();
     const payload = {
       t: 'hello',
-      name: 'FlipPad Web',
       proto: 1,
+      name: 'FlipPad Web',
       deviceId: webDeviceId,
     };
-    const tok = getSavedAuthToken();
+    const tok = getSavedAuthToken(targetHostId);
     const useTicket = Boolean(pendingPairTicket) && !explicitPinSubmit;
     lastHelloUsedTicket = useTicket;
     lastHelloSentAuthToken = false;
@@ -1705,9 +1796,33 @@
       payload.pin = pin;
       lastHelloUsedPin = true;
     }
-    if (webCryptoSession && webCryptoSession.clientPubB64) {
-      payload.pubKey = webCryptoSession.clientPubB64;
+    return payload;
+  }
+
+  function sendHello(pinOverride, explicitPinSubmit) {
+    clearAlert();
+    if (webCryptoAvailable) {
+      if (webCryptoSession && webCryptoSession.established) {
+        const payload = buildAuthPayload(pinOverride, explicitPinSubmit, webCryptoSession.hostId);
+        payload.clientPubKey = webCryptoSession.clientPubB64;
+        send(payload);
+        return;
+      }
+      if (!webCryptoSession || !webCryptoSession.clientPubB64) {
+        logDiag('CRYPTO', 'WebCrypto session unavailable — refusing plaintext hello');
+        return;
+      }
+      pendingPhase2Auth = { pinOverride, explicitPinSubmit: Boolean(explicitPinSubmit) };
+      // Contract #2 Phase 1: strictly credential-free plaintext hello with ephemeral pubKey only
+      send({
+        t: 'hello',
+        proto: 1,
+        name: 'FlipPad Web',
+        pubKey: webCryptoSession.clientPubB64,
+      });
+      return;
     }
+    const payload = buildAuthPayload(pinOverride, explicitPinSubmit, '');
     send(payload);
   }
 
@@ -1754,6 +1869,13 @@
       if (ws !== myWs) return;
       webCryptoSession = await webCryptoInitPromise;
       if (ws !== myWs || myWs.readyState !== WebSocket.OPEN) return;
+      if (webCryptoAvailable && (!webCryptoSession || !webCryptoSession.clientPubB64)) {
+        suppressReconnect = true;
+        setStatus('err', 'SEC');
+        showAlert('Browser WebCrypto failed to initialize — refusing insecure connection.');
+        myWs.close();
+        return;
+      }
       lastPongAt = Date.now();
       clearAlert();
       sendHello(undefined, false);
@@ -1765,83 +1887,97 @@
           myWs.close();
           return;
         }
+        if (webCryptoAvailable && (!webCryptoSession || !webCryptoSession.established)) return;
         send({ t: 'ping', ts: Date.now() });
         if (authenticated) send({ t: 'telemetry' });
       }, 2500);
     };
 
-    const handleServerMessage = (msg) => {
+    const handleServerMessage = (msg, fromEncrypted) => {
       if (!msg || typeof msg !== 'object') return;
-      if (msg.t === 'welcome') {
-        const finishWelcome = (encrypted) => {
-          if (ws !== myWs) return;
-          authenticated = Boolean(msg.pinOk);
-          suppressReconnect = false;
-          clearPending();
-          if (msg.pinOk) {
-            reconnectAttempts = 0;
-            clearSavedPin();
-            if (msg.authToken) {
-              saveAuthToken(msg.hostId || (activeHostInfo && activeHostInfo.hostId) || '', msg.authToken);
-              logDiag('PAIR', encrypted ? 'Saved rotated browser token (P-256 E2E)' : 'Saved persistent browser pairing token');
+      if (msg.t === 'ecdh_ready') {
+        if (fromEncrypted || !webCryptoSession || webCryptoSession.established) return;
+        establishWebCryptoSession(webCryptoSession, msg)
+          .then((res) => {
+            if (ws !== myWs || myWs.readyState !== WebSocket.OPEN) return;
+            if (!res || !res.ok) {
+              logDiag('CRYPTO', `ECDH handshake rejected (${res && res.reason || 'unknown'})`);
+              suppressReconnect = true;
+              setStatus('err', 'MITM');
+              if (res && res.reason === 'tofu_mismatch') {
+                showAlert(`Host identity key changed (${res.got}). Refusing connection for security.`);
+              } else {
+                showAlert('Host ECDH signature verification failed.');
+              }
+              myWs.close();
+              return;
             }
-            clearAlert();
-            setStatus('ok', encrypted ? 'E2E' : 'WEB');
-            $('authBanner')?.classList.add('hidden');
-            const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.13'})${encrypted ? ' • P-256 E2E' : ''}`;
-            if ($('pairStatus')) $('pairStatus').textContent = status;
-            logDiag('WS', status);
-            send({ t: 'telemetry' });
-            acquireWakeLock();
-          } else {
-            if (lastHelloSentAuthToken) {
-              clearAuthToken();
-              logDiag('PAIR', 'Cleared rejected browser pairing token');
-            }
-            if (lastHelloUsedPin) {
-              clearSavedPin();
-              if ($('pinInput')) $('pinInput').value = '';
-              if ($('quickPinInput')) $('quickPinInput').value = '';
-              showAlert('Incorrect pairing code. Enter the current 4-digit code shown on your PC.');
-            }
-            lastHelloSentAuthToken = false;
-            lastHelloUsedPin = false;
-            setStatus('warn', 'PIN');
-            $('authBanner')?.classList.remove('hidden');
-            if ($('pairStatus')) $('pairStatus').textContent = 'Enter the 4-digit pairing code shown on your PC.';
-          }
-          refreshInfo();
-        };
-        if (msg.pinOk && webCryptoSession && webCryptoSession.clientPubB64) {
-          if (!msg.pubKey) {
-            logDiag('CRYPTO', 'Host omitted ECDH pubKey — failing closed');
+            const opts = pendingPhase2Auth || { pinOverride: undefined, explicitPinSubmit: false };
+            pendingPhase2Auth = null;
+            const phase2 = buildAuthPayload(opts.pinOverride, opts.explicitPinSubmit, res.hostId);
+            phase2.clientPubKey = webCryptoSession.clientPubB64;
+            send(phase2);
+          })
+          .catch((err) => {
+            if (ws !== myWs) return;
+            logDiag('CRYPTO', `ECDH establish error: ${(err && err.message) || err}`);
             suppressReconnect = true;
             setStatus('err', 'SEC');
-            showAlert('Host did not complete P-256 encryption handshake.');
+            showAlert('WebCrypto ECDH handshake failed.');
             myWs.close();
-            return;
+          });
+        return;
+      }
+      if (webCryptoAvailable && !fromEncrypted) {
+        logDiag('CRYPTO', `Rejected unencrypted '${msg.t}' frame`);
+        return;
+      }
+      if (msg.t === 'welcome') {
+        if (ws !== myWs) return;
+        const encrypted = Boolean(fromEncrypted && webCryptoSession && webCryptoSession.established);
+        authenticated = Boolean(msg.pinOk);
+        suppressReconnect = false;
+        clearPending();
+        if (msg.pinOk) {
+          reconnectAttempts = 0;
+          clearSavedPin();
+          const hostId = String((encrypted && webCryptoSession.hostId) || msg.hostId || (activeHostInfo && activeHostInfo.hostId) || '').trim();
+          if (encrypted && webCryptoSession.derivedFp && hostId) {
+            pinHostFp(hostId, webCryptoSession.derivedFp);
           }
-          establishWebCryptoSession(webCryptoSession, msg)
-            .then((ok) => {
-              if (!ok) {
-                logDiag('CRYPTO', 'ECDH transcript signature INVALID — closing');
-                suppressReconnect = true;
-                setStatus('err', 'MITM');
-                showAlert('Host ECDH signature verification failed.');
-                myWs.close();
-                return;
-              }
-              finishWelcome(true);
-            })
-            .catch(() => {
-              suppressReconnect = true;
-              setStatus('err', 'SEC');
-              showAlert('WebCrypto ECDH handshake failed.');
-              myWs.close();
-            });
-          return;
+          if (msg.authToken && hostId) {
+            saveAuthToken(hostId, msg.authToken);
+            logDiag('PAIR', encrypted ? 'Saved rotated browser token (P-256 E2E)' : 'Saved persistent browser pairing token');
+          }
+          clearAlert();
+          setStatus('ok', encrypted ? 'E2E' : 'WEB');
+          $('authBanner')?.classList.add('hidden');
+          const status = `Connected to ${msg.hostName || 'PC'} (v${msg.version || '1.0.13'})${encrypted ? ' • P-256 E2E' : ''}`;
+          if ($('pairStatus')) $('pairStatus').textContent = status;
+          logDiag('WS', status);
+          send({ t: 'telemetry' });
+          acquireWakeLock();
+        } else {
+          if (lastHelloSentAuthToken) {
+            clearAuthToken();
+            logDiag('PAIR', 'Cleared rejected browser pairing token');
+          }
+          if (lastHelloUsedTicket) {
+            showAlert('HTTPS pairing link expired — enter the 4-digit code shown on your PC.');
+          } else if (lastHelloUsedPin) {
+            clearSavedPin();
+            if ($('pinInput')) $('pinInput').value = '';
+            if ($('quickPinInput')) $('quickPinInput').value = '';
+            showAlert('Incorrect pairing code. Enter the current 4-digit code shown on your PC.');
+          }
+          lastHelloSentAuthToken = false;
+          lastHelloUsedPin = false;
+          lastHelloUsedTicket = false;
+          setStatus('warn', 'PIN');
+          $('authBanner')?.classList.remove('hidden');
+          if ($('pairStatus')) $('pairStatus').textContent = 'Enter the 4-digit pairing code shown on your PC.';
         }
-        finishWelcome(false);
+        refreshInfo();
       } else if (msg.t === 'pair_pending') {
         authenticated = false;
         showPending(msg.verifyCode, msg.timeoutSec);
@@ -1874,7 +2010,7 @@
         if ($('rttBadge')) $('rttBadge').textContent = `${rtt}ms`;
       } else if (msg.t === 'telemetry') {
         if ($('infoCpuRam')) $('infoCpuRam').textContent = `${msg.cpu ?? '-'}% CPU / ${msg.ram ?? '-'}% RAM`;
-        if ($('infoPcBat')) $('infoPcBat').textContent = msg.bat >= 0 ? `${msg.bat}%${msg.ac ? ' (AC)' : ''}` : 'Desktop (AC)';
+        if ($('infoPcBat')) $('infoPcBat').textContent = (typeof msg.bat === 'number' && msg.bat >= 0) ? `${msg.bat}%${msg.ac ? ' (AC)' : ''}` : 'Desktop (AC)';
         if ($('infoActiveApp')) $('infoActiveApp').textContent = (msg.app || '-') + (msg.elevated ? ' (Elevated)' : '');
         const appName = (msg.app || '').trim();
         if (appName !== activeForegroundApp) {
@@ -1907,21 +2043,43 @@
       if (ws !== myWs) return;
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
-      if (msg && msg.t === 'enc' && webCryptoSession && webCryptoSession.established) {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.t === 'enc') {
         const sess = webCryptoSession;
+        if (!sess || !sess.established) {
+          logDiag('CRYPTO', 'Received enc envelope with no established session — closing');
+          myWs.close();
+          return;
+        }
         sess.rxChain = sess.rxChain.then(async () => {
           if (ws !== myWs) return;
-          const inner = await wcDecryptEnvelope(sess, msg);
-          if (inner) handleServerMessage(inner);
-        }).catch(() => {});
+          try {
+            const inner = await wcDecryptEnvelope(sess, msg);
+            sess.encFailCount = 0;
+            if (inner) handleServerMessage(inner, true);
+          } catch (err) {
+            sess.encFailCount = (sess.encFailCount || 0) + 1;
+            const detail = (err && err.message) || String(err);
+            logDiag('CRYPTO', `Decrypt/replay failure #${sess.encFailCount}: ${detail}`);
+            if (sess.encFailCount >= 3 || detail.startsWith('replay_')) {
+              showAlert('Encrypted session integrity check failed. Reconnecting…');
+              myWs.close();
+            }
+          }
+        });
         return;
       }
-      handleServerMessage(msg);
+      if (webCryptoSession && webCryptoSession.established) {
+        logDiag('CRYPTO', `Dropped plaintext '${msg.t}' on encrypted session`);
+        return;
+      }
+      handleServerMessage(msg, false);
     };
 
     myWs.onclose = () => {
       if (ws !== myWs) return;
       webCryptoSession = null;
+      pendingPhase2Auth = null;
       authenticated = false;
       cancelRunningMacro();
       releaseAllInputs();
@@ -1979,14 +2137,21 @@
     send({ t: 'key', mod, keys });
   }
 
+  const activePointerResets = new Set();
+  let imeSeq = 0;
   let resetPadMatrix = () => {};
   function releaseAllInputs() {
+    imeSeq += 1;
     stopLinkCalibration();
     stopGyroAir(true);
     stopTilt(true);
     stopMomentum();
     if (pinchRestoreTimer) { clearTimeout(pinchRestoreTimer); pinchRestoreTimer = null; }
     if (gpTimer) { clearInterval(gpTimer); gpTimer = null; }
+    for (const resetFn of Array.from(activePointerResets)) {
+      try { resetFn(); } catch {}
+    }
+    activePointerResets.clear();
     padPointers.clear();
     padPrevPinch = null;
     padDragLock = false;
@@ -2097,16 +2262,42 @@
   $('brandBadge')?.addEventListener('click', () => switchTab('pad'));
 
   // ===== OLED Dim & Battery =====
+  let oledPrevFocus = null;
+  function setAppInert(inert) {
+    const root = $('appRoot');
+    if (!root) return;
+    if ('inert' in root) root.inert = inert;
+    if (inert) root.setAttribute('aria-hidden', 'true');
+    else root.removeAttribute('aria-hidden');
+  }
   function toggleOled(force) {
     const scrim = $('oledScrim');
     const btn = $('oledBtn');
     const active = force !== undefined ? force : scrim.classList.contains('hidden');
-    scrim.classList.toggle('hidden', !active);
-    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    if (active && scrim.classList.contains('hidden')) {
+      oledPrevFocus = document.activeElement;
+      scrim.classList.remove('hidden');
+      btn.setAttribute('aria-pressed', 'true');
+      setAppInert(true);
+      requestAnimationFrame(() => { try { scrim.focus(); } catch {} });
+    } else if (!active && !scrim.classList.contains('hidden')) {
+      scrim.classList.add('hidden');
+      btn.setAttribute('aria-pressed', 'false');
+      if ($('modalBackdrop')?.classList.contains('hidden')) setAppInert(false);
+      if (oledPrevFocus && typeof oledPrevFocus.focus === 'function' && document.contains(oledPrevFocus)) {
+        try { oledPrevFocus.focus(); } catch {}
+      }
+      oledPrevFocus = null;
+    }
   }
   $('oledBtn')?.addEventListener('click', () => toggleOled());
   $('oledScrim')?.addEventListener('click', () => toggleOled(false));
-  $('oledScrim')?.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') toggleOled(false); });
+  $('oledScrim')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ' || e.key === 'Escape') {
+      e.preventDefault();
+      toggleOled(false);
+    }
+  });
 
   if (navigator.getBattery) {
     navigator.getBattery().then((bat) => {
@@ -2148,7 +2339,13 @@
       foot.appendChild(b);
     }
     $('modalBackdrop').classList.remove('hidden');
+    setAppInert(true);
     requestAnimationFrame(() => {
+      const preferred = $('modalBody')?.querySelector('input:not([disabled]), textarea:not([disabled]), select:not([disabled])');
+      if (preferred && preferred.offsetParent !== null) {
+        try { preferred.focus(); } catch {}
+        return;
+      }
       const focusables = getModalFocusable();
       if (focusables.length > 0) {
         try { focusables[0].focus(); } catch {}
@@ -2159,6 +2356,7 @@
     const bd = $('modalBackdrop');
     if (!bd || bd.classList.contains('hidden')) return;
     bd.classList.add('hidden');
+    if ($('oledScrim')?.classList.contains('hidden')) setAppInert(false);
     if (modalPrevFocus && typeof modalPrevFocus.focus === 'function' && document.contains(modalPrevFocus)) {
       try { modalPrevFocus.focus(); } catch {}
     }
@@ -2349,7 +2547,8 @@
       } else if (s.kind === 'key') {
         send({ t: 'key', mod: s.mod, keys: s.keys });
         await sleep(45);
-        send({ t: 'key', mod: 0, keys: [] });
+        if (runId !== macroRunSeq) return;
+        emitHeldKeys();
         await sleep(25);
       } else if (s.kind === 'delay') {
         let remaining = Math.min(60000, Math.max(0, s.ms));
@@ -2831,10 +3030,12 @@
   document.querySelectorAll('.hold-btn[data-btn]').forEach((btn) => {
     const bit = Number(btn.dataset.btn);
     let pid = null;
+    const resetPtr = () => { pid = null; btn.classList.remove('pressed'); };
     btn.addEventListener('pointerdown', (e) => {
       if (pid !== null) return;
       safeSetPointerCapture(btn, e.pointerId);
       pid = e.pointerId;
+      activePointerResets.add(resetPtr);
       btn.classList.add('pressed');
       mouseButtons |= bit;
       const { compDx, compDy } = triggerHeisenbergClick();
@@ -2844,6 +3045,7 @@
     const rel = (e) => {
       if (e.pointerId !== pid) return;
       pid = null;
+      activePointerResets.delete(resetPtr);
       btn.classList.remove('pressed');
       mouseButtons &= ~bit;
       sendMouseButtonImmediate(mouseButtons);
@@ -2866,18 +3068,14 @@
   function applySensUI() {
     if ($('sensSlider')) $('sensSlider').value = String(settings.sens);
     if ($('sensVal')) $('sensVal').textContent = `${settings.sens.toFixed(1)}×`;
-    if ($('linkSensSlider')) $('linkSensSlider').value = String(settings.sens);
-    if ($('linkSensVal')) $('linkSensVal').textContent = `${settings.sens.toFixed(1)}×`;
     if ($('scrollSensSlider')) $('scrollSensSlider').value = String(settings.scrollSens);
     if ($('scrollSensVal')) $('scrollSensVal').textContent = `${settings.scrollSens.toFixed(1)}×`;
   }
   applySensUI();
-  ['sensSlider', 'linkSensSlider'].forEach((id) => {
-    $(id)?.addEventListener('input', (e) => {
-      settings.sens = Number(e.target.value);
-      applySensUI();
-      persistSettings();
-    });
+  $('sensSlider')?.addEventListener('input', (e) => {
+    settings.sens = Number(e.target.value);
+    applySensUI();
+    persistSettings();
   });
   $('scrollSensSlider')?.addEventListener('input', (e) => {
     settings.scrollSens = Number(e.target.value);
@@ -3752,7 +3950,12 @@
         }
       }, 900);
       logDiag('GYRO', `Started Generic Sensor API Gyroscope (${started.frequency} Hz)`);
-    } catch {
+    } catch (err) {
+      if (err && err.name === 'NotAllowedError') {
+        stopGyroAir(false);
+        showToast('Motion permission denied by browser.', 4000);
+        return;
+      }
       startGyroDeviceMotionFallback();
     }
   }
@@ -4052,16 +4255,19 @@
     const clutchBtn = $('padClutchBtn');
     if (!clutchBtn) return;
     let pid = null;
+    const resetPtr = () => { pid = null; setGyroClutch(false); };
     clutchBtn.addEventListener('pointerdown', (e) => {
       if (!gyroAirActive || pid !== null) return;
       safeSetPointerCapture(clutchBtn, e.pointerId);
       pid = e.pointerId;
+      activePointerResets.add(resetPtr);
       setGyroClutch(true);
       tick(false);
     });
     const rel = (e) => {
       if (e.pointerId !== pid) return;
       pid = null;
+      activePointerResets.delete(resetPtr);
       setGyroClutch(false);
     };
     clutchBtn.addEventListener('pointerup', rel);
@@ -4090,6 +4296,7 @@
         showToast('Motion permission denied. Allow Motion & Orientation Access in browser settings.', 4200);
         return;
       }
+      if (document.hidden || (!$('panel-pad')?.classList.contains('active') && !$('panel-key')?.classList.contains('active'))) return;
       beginGyroAir('mouse');
     });
   });
@@ -4139,6 +4346,7 @@
           showToast('Motion permission denied. Allow Motion & Orientation Access in browser settings.', 4200);
           return;
         }
+        if (document.hidden || !$('panel-game')?.classList.contains('active')) return;
         beginTiltSteering();
       });
     } else {
@@ -4153,6 +4361,7 @@
           showToast('Motion permission denied. Allow Motion & Orientation Access in browser settings.', 4200);
           return;
         }
+        if (document.hidden || !$('panel-game')?.classList.contains('active')) return;
         beginGyroAir(mode);
       });
     }
@@ -4513,6 +4722,8 @@
       });
       const delBtn = el('button', 'text-action', '×');
       delBtn.type = 'button';
+      delBtn.setAttribute('aria-label', `Delete layout ${cl.name}`);
+      delBtn.style.minWidth = '36px';
       delBtn.addEventListener('click', () => {
         customLayouts.splice(idx, 1);
         saveJson(localStorage, STORAGE.customLayouts, customLayouts);
@@ -4533,6 +4744,7 @@
         if (window.isSecureContext && !tiltActive) {
           const { motionP, orientP } = requestMotionPermissionsSync(true, true);
           Promise.all([motionP, orientP]).then(([mOk, oOk]) => {
+            if (document.hidden || !$('panel-game')?.classList.contains('active')) return;
             if (mOk || oOk) beginTiltSteering();
             else showToast('Tap TILT after allowing Motion permission.');
           });
@@ -4541,6 +4753,7 @@
         }
       } else {
         stopTilt(false);
+        stopGyroAir(false);
       }
       if (p === 'custom') {
         if (customLayouts.length > 0) {
@@ -4568,6 +4781,10 @@
     tick(false);
   });
 
+  const syncKbLandExitBtn = () => {
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    $('kbLandExitBtn')?.classList.toggle('hidden', !fsEl);
+  };
   const exitLandscapeKeyboard = async () => {
     const root = document.documentElement;
     root.classList.remove('kb-fullscreen');
@@ -4579,10 +4796,9 @@
         if (screen.orientation && typeof screen.orientation.unlock === 'function') {
           try { screen.orientation.unlock(); } catch {}
         }
-      } else {
-        switchTab('pad');
       }
     } catch {}
+    syncKbLandExitBtn();
   };
   const toggleLandscapeFullscreen = async (isKeyboard) => {
     const root = document.documentElement;
@@ -4612,7 +4828,9 @@
   document.addEventListener('fullscreenchange', () => {
     const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
     if (!fsEl) document.documentElement.classList.remove('kb-fullscreen');
+    syncKbLandExitBtn();
   });
+  syncKbLandExitBtn();
   $('gameFullBtn')?.addEventListener('click', () => toggleLandscapeFullscreen(false));
   $('kbFullBtn')?.addEventListener('click', () => toggleLandscapeFullscreen(true));
   $('kbLandExitBtn')?.addEventListener('click', exitLandscapeKeyboard);
@@ -4676,14 +4894,19 @@
   $('editSaveBtn')?.addEventListener('click', () => {
     const inp = el('input', '', '');
     inp.placeholder = 'Layout name (e.g. Elden Ring)';
+    inp.maxLength = 48;
+    inp.setAttribute('aria-label', 'Custom layout name');
     openModal('SAVE CUSTOM LAYOUT', (body) => { body.appendChild(inp); }, [
       { label: 'CANCEL', onClick: closeModal },
       { label: 'SAVE', cls: 'primary', onClick: () => {
-        const name = inp.value.trim();
+        const name = inp.value.trim().slice(0, 48);
         if (!name) return;
         customLayouts.unshift({ name, layout: JSON.parse(JSON.stringify(gameLayout)) });
         if (customLayouts.length > 8) customLayouts.pop();
-        saveJson(localStorage, STORAGE.customLayouts, customLayouts);
+        if (!saveJson(localStorage, STORAGE.customLayouts, customLayouts)) {
+          showToast('Storage full — could not save layout.');
+          return;
+        }
         gameLayout.preset = 'custom';
         saveGameLayout();
         applyGameLayout();
@@ -4697,6 +4920,7 @@
   document.querySelectorAll('.ctrl-slot[data-ctrl]').forEach((slot) => {
     const id = slot.dataset.ctrl;
     let dragging = false, dPid = null, rect = null;
+    const resetPtr = () => { dragging = false; dPid = null; rect = null; };
     slot.addEventListener('pointerdown', (e) => {
       if (!editMode) return;
       e.stopPropagation();
@@ -4706,6 +4930,7 @@
       safeSetPointerCapture(slot, e.pointerId);
       dragging = true;
       dPid = e.pointerId;
+      activePointerResets.add(resetPtr);
       applyGameLayout();
     });
     slot.addEventListener('pointermove', (e) => {
@@ -4720,6 +4945,7 @@
     const endDrag = (e) => {
       if (!dragging || e.pointerId !== dPid) return;
       dragging = false; dPid = null; rect = null;
+      activePointerResets.delete(resetPtr);
       saveGameLayout();
     };
     slot.addEventListener('pointerup', endDrag);
@@ -4752,10 +4978,12 @@
     const bit = Number(btn.dataset.gbtn);
     const trig = btn.dataset.trigger;
     let pid = null;
+    const resetPtr = () => { pid = null; btn.classList.remove('pressed'); };
     btn.addEventListener('pointerdown', (e) => {
       if (editMode || pid !== null) return;
       safeSetPointerCapture(btn, e.pointerId);
       pid = e.pointerId;
+      activePointerResets.add(resetPtr);
       btn.classList.add('pressed');
       gpState.btn |= bit;
       if (trig === 'lt') gpState.lt = 1;
@@ -4767,6 +4995,7 @@
     const rel = (e) => {
       if (e.pointerId !== pid) return;
       pid = null;
+      activePointerResets.delete(resetPtr);
       btn.classList.remove('pressed');
       gpState.btn &= ~bit;
       if (trig === 'lt') gpState.lt = 0;
@@ -4818,10 +5047,16 @@
   document.querySelectorAll('.dbtn[data-dpad]').forEach((btn) => {
     const [dx, dy] = btn.dataset.dpad.split(',').map(Number);
     let pid = null;
+    const resetPtr = () => {
+      if (pid !== null) activeDpadPointers.delete(pid);
+      pid = null;
+      btn.classList.remove('pressed');
+    };
     btn.addEventListener('pointerdown', (e) => {
       if (editMode || pid !== null) return;
       safeSetPointerCapture(btn, e.pointerId);
       pid = e.pointerId;
+      activePointerResets.add(resetPtr);
       btn.classList.add('pressed');
       activeDpadPointers.set(pid, { x: dx, y: dy });
       updateDpadState();
@@ -4831,6 +5066,7 @@
       if (e.pointerId !== pid) return;
       activeDpadPointers.delete(pid);
       pid = null;
+      activePointerResets.delete(resetPtr);
       btn.classList.remove('pressed');
       updateDpadState();
     };
@@ -4842,10 +5078,12 @@
   document.querySelectorAll('.paddle-btn[data-paddle]').forEach((btn) => {
     const id = btn.dataset.paddle;
     let pid = null;
+    const resetPtr = () => { pid = null; btn.classList.remove('pressed'); };
     btn.addEventListener('pointerdown', (e) => {
       if (editMode || pid !== null) return;
       safeSetPointerCapture(btn, e.pointerId);
       pid = e.pointerId;
+      activePointerResets.add(resetPtr);
       btn.classList.add('pressed');
       const keyName = gameLayout.slots[id]?.remap || PADDLE_DEFAULTS[id];
       const opt = REMAP_OPTS.find((o) => o.value === keyName);
@@ -4862,12 +5100,13 @@
     const rel = (e) => {
       if (e.pointerId !== pid) return;
       pid = null;
+      activePointerResets.delete(resetPtr);
       btn.classList.remove('pressed');
       if (activePaddleKeys.delete(id)) emitHeldKeys();
       const mb = activePaddleMouse.get(id);
       if (mb) {
         activePaddleMouse.delete(id);
-        let next = 0;
+        let next = padDragLock ? 1 : 0;
         for (const b of activePaddleMouse.values()) next |= b;
         document.querySelectorAll('.hold-btn.pressed[data-btn]').forEach((h) => { next |= Number(h.dataset.btn); });
         mouseButtons = next;
@@ -4882,6 +5121,7 @@
   function bindStick(padId, knobId, axisX, axisY) {
     const pad = $(padId), knob = $(knobId);
     let pid = null;
+    const resetPtr = () => { pid = null; knob.style.transform = ''; };
     const move = (e) => {
       const r = pad.getBoundingClientRect();
       const maxR = r.width * 0.34;
@@ -4908,12 +5148,14 @@
       if (editMode || pid !== null) return;
       safeSetPointerCapture(pad, e.pointerId);
       pid = e.pointerId;
+      activePointerResets.add(resetPtr);
       move(e);
     });
     pad.addEventListener('pointermove', (e) => { if (e.pointerId === pid) move(e); });
     const end = (e) => {
       if (e.pointerId !== pid) return;
       pid = null;
+      activePointerResets.delete(resetPtr);
       knob.style.transform = '';
       gpState[axisX] = 0; gpState[axisY] = 0;
       pushGamepad();
@@ -4929,10 +5171,17 @@
   function bindSteamPad(padId, glowId, slotId) {
     const pad = $(padId), glow = $(glowId);
     let pid = null, lx = 0, ly = 0, sx = 0, sy = 0, st = 0, moved = 0, ax = 0, ay = 0, dx0 = 0, dy0 = 0;
+    const resetPtr = () => {
+      pid = null;
+      dx0 = dy0 = 0;
+      pad.classList.remove('active');
+      glow.style.opacity = '0';
+    };
     pad.addEventListener('pointerdown', (e) => {
       if (editMode || pid !== null) return;
       safeSetPointerCapture(pad, e.pointerId);
       pid = e.pointerId;
+      activePointerResets.add(resetPtr);
       sx = lx = e.clientX; sy = ly = e.clientY;
       st = Date.now(); moved = ax = ay = dx0 = dy0 = 0;
       pad.classList.add('active');
@@ -4969,6 +5218,7 @@
       if (e.pointerId !== pid) return;
       const mode = gameLayout.slots[slotId].padMode || 'look';
       pid = null;
+      activePointerResets.delete(resetPtr);
       pad.classList.remove('active');
       glow.style.opacity = '0';
       if (e.type === 'pointerup' && mode === 'look' && Date.now() - st < 220 && moved < 10) {
@@ -5006,7 +5256,9 @@
         b.setAttribute('aria-selected', on ? 'true' : 'false');
       });
       document.querySelectorAll('.kb-land-pill[data-lkmode]').forEach((b) => {
-        b.classList.toggle('active', b.dataset.lkmode === m);
+        const on = b.dataset.lkmode === m;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
       });
       syncLandBarForMode(m);
       document.querySelectorAll('.kview').forEach((v) => v.classList.toggle('active', v.id === `kview-${m}`));
@@ -5164,7 +5416,9 @@
       const m = btn.dataset.lkmode;
       document.querySelector(`.seg-tab[data-kmode="${m}"]`)?.click();
       document.querySelectorAll('.kb-land-pill[data-lkmode]').forEach((b) => {
-        b.classList.toggle('active', b.dataset.lkmode === m);
+        const on = b.dataset.lkmode === m;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
       });
     });
   });
@@ -5174,11 +5428,15 @@
   let imeBkspQueue = Promise.resolve();
   const textInput = $('textInput');
   function queueImeDiff(cur) {
+    const mySeq = ++imeSeq;
     if (cur.startsWith(lastImeVal)) {
       const added = cur.slice(lastImeVal.length);
       if (added) {
         imeBkspQueue = imeBkspQueue
-          .then(() => { send({ t: 'text', s: added }); })
+          .then(() => {
+            if (mySeq !== imeSeq) return;
+            send({ t: 'text', s: added });
+          })
           .catch(() => {});
       }
     } else {
@@ -5187,15 +5445,23 @@
       let i = 0;
       while (i < curCp.length && i < prevCp.length && curCp[i] === prevCp[i]) i++;
       const delCount = prevCp.length - i;
+      if (delCount > 64) {
+        showToast('Large delete ignored in LIVE mode — use BATCH mode.', 3200);
+        lastImeVal = cur;
+        return;
+      }
       const added = curCp.slice(i).join('');
       imeBkspQueue = imeBkspQueue
         .then(async () => {
           for (let b = 0; b < delCount; b++) {
+            if (mySeq !== imeSeq) return;
             send({ t: 'key', mod: 0, keys: [0x2A] });
             await sleep(14);
+            if (mySeq !== imeSeq) return;
             send({ t: 'key', mod: 0, keys: [] });
             await sleep(12);
           }
+          if (mySeq !== imeSeq) return;
           if (added) send({ t: 'text', s: added });
         })
         .catch(() => {});
@@ -5221,7 +5487,10 @@
   $('sendTextBtn')?.addEventListener('click', () => {
     const val = textInput.value;
     if (!val) return;
-    send({ t: 'text', s: val });
+    if (!send({ t: 'text', s: val })) {
+      showToast('Not connected to PC.');
+      return;
+    }
     $('imeLastSent').textContent = `LAST: ${val.slice(0, 40)}`;
     textInput.value = '';
     lastImeVal = '';
@@ -5230,11 +5499,13 @@
   textInput?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !liveIme) { e.preventDefault(); $('sendTextBtn').click(); }
   });
-  $('imeClearBtn')?.addEventListener('click', () => { textInput.value = ''; lastImeVal = ''; });
+  $('imeClearBtn')?.addEventListener('click', () => { imeSeq += 1; textInput.value = ''; lastImeVal = ''; });
 
   const defaultQuickChips = ['Ctrl+C', 'Ctrl+V', 'Ctrl+Z', 'Alt+Tab', 'Win+D', 'Ctrl+Shift+Esc', 'Tab', 'Esc', 'Enter', 'Win+L'];
   const rawQuickChips = loadJson(localStorage, STORAGE.quickChips, defaultQuickChips);
-  let quickChips = Array.isArray(rawQuickChips) ? rawQuickChips : defaultQuickChips.slice();
+  let quickChips = Array.isArray(rawQuickChips)
+    ? rawQuickChips.filter((c) => typeof c === 'string' && c.trim()).map((c) => c.trim().slice(0, 64)).slice(0, 32)
+    : defaultQuickChips.slice();
   function renderQuickChips() {
     const bar = $('imeChipBar');
     bar.replaceChildren();
@@ -5255,6 +5526,8 @@
   $('addChipBtn')?.addEventListener('click', () => {
     const inp = el('input');
     inp.placeholder = 'e.g. Ctrl+Shift+T or Win+E';
+    inp.maxLength = 64;
+    inp.setAttribute('aria-label', 'Shortcut chip combo');
     openModal('ADD SHORTCUT CHIP', (body) => body.appendChild(inp), [
       { label: 'CANCEL', onClick: closeModal },
       { label: 'ADD', cls: 'primary', onClick: () => {
@@ -5271,22 +5544,22 @@
 
   // ===== 4. DECK TAB (DeckScreen.kt) =====
   const DECK_TILES = [
-    { label: 'VOL-', color: 'orange', svg: '<path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 9.5a4 4 0 0 1 0 5"/>', run: () => send({ t: 'consumer', id: 234 }) },
-    { label: 'VOL+', color: 'orange', svg: '<path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 9.5a4 4 0 0 1 0 5"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/>', run: () => send({ t: 'consumer', id: 233 }) },
-    { label: 'MUTE', color: 'amber', svg: '<path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M16 9l5 6M21 9l-5 6"/>', run: () => send({ t: 'consumer', id: 226 }) },
-    { label: 'PREV', color: 'orange', svg: '<path d="M6 6v12M18 6l-9 6 9 6V6z"/>', run: () => send({ t: 'consumer', id: 182 }) },
-    { label: 'PLAY', color: 'green', svg: '<path d="M6 6l8 6-8 6V6zM17 6v12"/>', run: () => send({ t: 'consumer', id: 205 }) },
-    { label: 'NEXT', color: 'orange', svg: '<path d="M18 6v12M6 6l9 6-9 6V6z"/>', run: () => send({ t: 'consumer', id: 181 }) },
-    { label: 'BRI-', color: 'orange', svg: '<circle cx="12" cy="12" r="4"/><path d="M12 4v1.5M12 18.5V20M4 12h1.5M18.5 12H20"/>', run: () => send({ t: 'consumer', id: 112 }) },
-    { label: 'BRI+', color: 'orange', svg: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5"/>', run: () => send({ t: 'consumer', id: 111 }) },
-    { label: 'LOCK', color: 'red', svg: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>', run: () => send({ t: 'system', cmd: 'lock' }) },
-    { label: 'DESK', color: 'orange', svg: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>', run: () => send({ t: 'system', cmd: 'desktop' }) },
-    { label: 'TASK', color: 'orange', svg: '<path d="M3 12h4l2.5-6 4 12 2.5-6H21"/>', run: () => send({ t: 'system', cmd: 'taskmgr' }) },
-    { label: 'ALT+TB', color: 'orange', svg: '<path d="M7 7h12l-3-3M17 17H5l3 3"/>', run: () => send({ t: 'system', cmd: 'alttab' }) },
-    { label: 'SHOT', color: 'cyan', svg: '<path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><rect x="8" y="8" width="8" height="8" rx="1"/>', run: () => send({ t: 'system', cmd: 'screenshot' }) },
-    { label: 'CLOSE', color: 'amber', svg: '<path d="M18 6L6 18M6 6l12 12"/>', run: () => runMacroSequence('{Ctrl+W}', 'Close Tab') },
-    { label: 'NEWTAB', color: 'orange', svg: '<path d="M12 5v14M5 12h14"/>', run: () => runMacroSequence('{Ctrl+T}', 'New Tab') },
-    { label: 'SLEEP', color: 'red', svg: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a7 7 0 1 0 10.5 10.5z"/>', run: () => send({ t: 'system', cmd: 'sleep' }) },
+    { label: 'VOL-', color: 'orange', shapes: [['path', { d: 'M11 5L6 9H3v6h3l5 4V5z' }], ['path', { d: 'M15.5 9.5a4 4 0 0 1 0 5' }]], run: () => send({ t: 'consumer', id: 234 }) },
+    { label: 'VOL+', color: 'orange', shapes: [['path', { d: 'M11 5L6 9H3v6h3l5 4V5z' }], ['path', { d: 'M15.5 9.5a4 4 0 0 1 0 5' }], ['path', { d: 'M18.5 6.5a8 8 0 0 1 0 11' }]], run: () => send({ t: 'consumer', id: 233 }) },
+    { label: 'MUTE', color: 'amber', shapes: [['path', { d: 'M11 5L6 9H3v6h3l5 4V5z' }], ['path', { d: 'M16 9l5 6M21 9l-5 6' }]], run: () => send({ t: 'consumer', id: 226 }) },
+    { label: 'PREV', color: 'orange', shapes: [['path', { d: 'M6 6v12M18 6l-9 6 9 6V6z' }]], run: () => send({ t: 'consumer', id: 182 }) },
+    { label: 'PLAY', color: 'green', shapes: [['path', { d: 'M6 6l8 6-8 6V6zM17 6v12' }]], run: () => send({ t: 'consumer', id: 205 }) },
+    { label: 'NEXT', color: 'orange', shapes: [['path', { d: 'M18 6v12M6 6l9 6-9 6V6z' }]], run: () => send({ t: 'consumer', id: 181 }) },
+    { label: 'BRI-', color: 'orange', shapes: [['circle', { cx: 12, cy: 12, r: 4 }], ['path', { d: 'M12 4v1.5M12 18.5V20M4 12h1.5M18.5 12H20' }]], run: () => send({ t: 'consumer', id: 112 }) },
+    { label: 'BRI+', color: 'orange', shapes: [['circle', { cx: 12, cy: 12, r: 4 }], ['path', { d: 'M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5' }]], run: () => send({ t: 'consumer', id: 111 }) },
+    { label: 'LOCK', color: 'red', shapes: [['rect', { x: 4, y: 11, width: 16, height: 10, rx: 2 }], ['path', { d: 'M8 11V7a4 4 0 0 1 8 0v4' }]], run: () => send({ t: 'system', cmd: 'lock' }) },
+    { label: 'DESK', color: 'orange', shapes: [['rect', { x: 3, y: 4, width: 18, height: 12, rx: 2 }], ['path', { d: 'M8 20h8M12 16v4' }]], run: () => send({ t: 'system', cmd: 'desktop' }) },
+    { label: 'TASK', color: 'orange', shapes: [['path', { d: 'M3 12h4l2.5-6 4 12 2.5-6H21' }]], run: () => send({ t: 'system', cmd: 'taskmgr' }) },
+    { label: 'ALT+TB', color: 'orange', shapes: [['path', { d: 'M7 7h12l-3-3M17 17H5l3 3' }]], run: () => send({ t: 'system', cmd: 'alttab' }) },
+    { label: 'SHOT', color: 'cyan', shapes: [['path', { d: 'M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3' }], ['rect', { x: 8, y: 8, width: 8, height: 8, rx: 1 }]], run: () => send({ t: 'system', cmd: 'screenshot' }) },
+    { label: 'CLOSE', color: 'amber', shapes: [['path', { d: 'M18 6L6 18M6 6l12 12' }]], run: () => runMacroSequence('{Ctrl+W}', 'Close Tab') },
+    { label: 'NEWTAB', color: 'orange', shapes: [['path', { d: 'M12 5v14M5 12h14' }]], run: () => runMacroSequence('{Ctrl+T}', 'New Tab') },
+    { label: 'SLEEP', color: 'red', shapes: [['path', { d: 'M20 14.5A8.5 8.5 0 0 1 9.5 4a7 7 0 1 0 10.5 10.5z' }]], run: () => send({ t: 'system', cmd: 'sleep' }) },
   ];
 
   const deckGrid = $('deckGrid');
@@ -5294,7 +5567,7 @@
     const b = el('button', `deck-tile ${tile.color}`);
     b.type = 'button';
     const ico = svgEl('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.9, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
-    ico.innerHTML = tile.svg; // static hardcoded SVG literal only
+    for (const [tag, attrs] of tile.shapes) ico.appendChild(svgEl(tag, attrs));
     b.append(ico, el('span', '', tile.label));
     b.addEventListener('click', () => { tick(false); tile.run(); });
     deckGrid.appendChild(b);
@@ -5317,12 +5590,21 @@
     $('clipStatus').textContent = incoming ? `Pulled ${incoming.length} chars from PC` : 'PC clipboard is empty';
   }
   $('clipPushBtn')?.addEventListener('click', () => {
-    send({ t: 'clip_set', text: clipInput.value });
+    if (!send({ t: 'clip_set', text: clipInput.value })) {
+      $('clipStatus').textContent = 'Not connected to PC';
+      showToast('Not connected to PC.');
+      return;
+    }
     clipDirty = false;
+    $('clipStatus').textContent = 'Sending to PC clipboard…';
     tick(false);
   });
   $('clipPullBtn')?.addEventListener('click', () => {
-    send({ t: 'clip_get' });
+    if (!send({ t: 'clip_get' })) {
+      $('clipStatus').textContent = 'Not connected to PC';
+      showToast('Not connected to PC.');
+      return;
+    }
     $('clipStatus').textContent = 'Requesting PC clipboard…';
     tick(false);
   });
@@ -5443,8 +5725,26 @@
     { name: 'Terminal', seq: '{Win+R}{250ms}powershell{Enter}' },
     { name: 'Sleep', seq: '{SLEEP}' },
   ];
+  function sanitizeMacros(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const x of raw) {
+      if (!x || typeof x.name !== 'string' || typeof x.seq !== 'string') continue;
+      const name = x.name.trim().slice(0, 80);
+      const seq = x.seq.trim().slice(0, 2048);
+      if (!name || !seq) continue;
+      let totalDelay = 0;
+      for (const st of parseMacroSequence(seq)) {
+        if (st.kind === 'delay') totalDelay += st.ms;
+      }
+      if (totalDelay > 120000) continue;
+      out.push({ name, seq });
+      if (out.length >= 64) break;
+    }
+    return out;
+  }
   const rawCustomMacros = loadJson(localStorage, STORAGE.macros, []);
-  let customMacros = Array.isArray(rawCustomMacros) ? rawCustomMacros : [];
+  let customMacros = sanitizeMacros(rawCustomMacros);
 
   function renderMacros() {
     const bi = $('builtInMacroGrid');
@@ -5466,12 +5766,13 @@
     }
     customMacros.forEach((m, idx) => {
       const tile = el('div', 'macro-tile');
-      const meta = el('div', 'macro-meta');
+      const meta = el('button', 'macro-meta');
+      meta.type = 'button';
       meta.append(el('div', 'macro-name', m.name), el('div', 'macro-seq', m.seq));
-      meta.style.cursor = 'pointer';
       meta.addEventListener('click', () => runMacroSequence(m.seq, m.name));
       const edit = el('button', 'macro-edit', 'EDIT');
       edit.type = 'button';
+      edit.setAttribute('aria-label', `Edit macro ${m.name}`);
       edit.addEventListener('click', () => openMacroEditor(idx));
       tile.append(meta, edit);
       cu.appendChild(tile);
@@ -5484,9 +5785,13 @@
     const existing = idx >= 0 ? customMacros[idx] : { name: '', seq: '' };
     const nameInp = el('input');
     nameInp.placeholder = 'Macro name';
+    nameInp.maxLength = 80;
+    nameInp.setAttribute('aria-label', 'Macro name');
     nameInp.value = existing.name;
     const seqInp = el('textarea');
     seqInp.rows = 3;
+    seqInp.maxLength = 2048;
+    seqInp.setAttribute('aria-label', 'Macro sequence');
     seqInp.placeholder = '{Win+R}{250ms}wt{Enter}';
     seqInp.value = existing.seq;
     const chipWrap = el('div', 'chip-wrap');
@@ -5506,12 +5811,23 @@
       }});
     }
     buttons.push({ label: 'SAVE', cls: 'primary', onClick: () => {
-      const name = nameInp.value.trim();
-      const seq = seqInp.value.trim();
+      const name = nameInp.value.trim().slice(0, 80);
+      const seq = seqInp.value.trim().slice(0, 2048);
       if (!name || !seq) return;
+      let totalDelay = 0;
+      for (const st of parseMacroSequence(seq)) {
+        if (st.kind === 'delay') totalDelay += st.ms;
+      }
+      if (totalDelay > 120000) {
+        showToast('Total macro delay must be 120s or less.');
+        return;
+      }
       if (idx >= 0) customMacros[idx] = { name, seq };
       else customMacros.push({ name, seq });
-      saveJson(localStorage, STORAGE.macros, customMacros);
+      if (!saveJson(localStorage, STORAGE.macros, customMacros)) {
+        showToast('Storage full — could not save macro.');
+        return;
+      }
       renderMacros();
       closeModal();
     }});
@@ -5523,6 +5839,7 @@
   $('exportMacrosBtn')?.addEventListener('click', () => {
     const ta = el('textarea');
     ta.rows = 6;
+    ta.setAttribute('aria-label', 'Exported macros JSON');
     ta.value = JSON.stringify(customMacros, null, 2);
     openModal('EXPORT MACROS JSON', (body) => body.appendChild(ta), [
       { label: 'COPY', cls: 'primary', onClick: async () => {
@@ -5541,15 +5858,19 @@
   $('importMacrosBtn')?.addEventListener('click', () => {
     const ta = el('textarea');
     ta.rows = 6;
+    ta.setAttribute('aria-label', 'Macros JSON to import');
     ta.placeholder = 'Paste exported JSON array here…';
     const parseImported = () => {
       const arr = JSON.parse(ta.value);
       if (!Array.isArray(arr)) throw new Error('bad');
-      return arr.filter((x) => x && typeof x.name === 'string' && typeof x.seq === 'string').slice(0, 64);
+      return sanitizeMacros(arr);
     };
     const commitImport = (list, label) => {
       customMacros = list.slice(0, 64);
-      saveJson(localStorage, STORAGE.macros, customMacros);
+      if (!saveJson(localStorage, STORAGE.macros, customMacros)) {
+        showToast('Storage full — could not save macros.');
+        return;
+      }
       renderMacros();
       closeModal();
       showToast(`${label} (${customMacros.length} total).`);
@@ -5559,6 +5880,7 @@
       { label: 'MERGE', onClick: () => {
         try {
           const incoming = parseImported();
+          if (incoming.length === 0) { showToast('No valid macros found.'); return; }
           const merged = customMacros.slice();
           for (const item of incoming) {
             const existingIdx = merged.findIndex((m) => m.name === item.name);
@@ -5573,7 +5895,16 @@
       { label: 'REPLACE ALL', cls: 'danger', onClick: () => {
         try {
           const incoming = parseImported();
-          if (customMacros.length > 0 && !window.confirm(`Replace all ${customMacros.length} existing macros?`)) return;
+          if (incoming.length === 0) { showToast('No valid macros found.'); return; }
+          if (customMacros.length > 0) {
+            openModal('REPLACE ALL MACROS?', (body) => {
+              body.appendChild(el('div', 'status-line', `Replace all ${customMacros.length} existing macros with ${incoming.length} imported macros?`));
+            }, [
+              { label: 'CANCEL', onClick: closeModal },
+              { label: 'REPLACE', cls: 'danger', onClick: () => commitImport(incoming, 'Imported macros') },
+            ]);
+            return;
+          }
           commitImport(incoming, 'Imported macros');
         } catch {
           showToast('Invalid JSON format.');
@@ -5606,6 +5937,9 @@
         try { sessionStorage.setItem(STORAGE.pin, val); } catch {}
       }
       connect(true);
+    } else if (webCryptoAvailable && (!webCryptoSession || !webCryptoSession.established)) {
+      pendingPhase2Auth = { pinOverride: val, explicitPinSubmit: true };
+      showToast('Securing connection…');
     } else {
       sendHello(val, true);
     }
@@ -5702,6 +6036,7 @@
     if ($('gyroAccelVal')) $('gyroAccelVal').textContent = ac <= 1.001 ? 'OFF' : `${ac.toFixed(1)}×`;
     updateGameGyroBtnUI();
     updateGyroCardBadge();
+    syncAllRotaryVisuals();
   }
   applyGyroSettingsUI();
 
@@ -5725,10 +6060,15 @@
   });
   document.querySelectorAll('#gpGyroModeTabs .chip').forEach((c) => {
     c.addEventListener('click', () => {
-      settings.gpGyroMode = c.dataset.gpmode;
-      if (settings.gpGyroMode === 'off') {
+      const next = c.dataset.gpmode;
+      settings.gpGyroMode = next;
+      if (next === 'off') {
         stopTilt(false);
         stopGyroAir(false);
+      } else if (next === 'tilt' && gyroAirActive) {
+        stopGyroAir(false);
+      } else if ((next === 'mouse' || next === 'rstick') && tiltActive) {
+        stopTilt(false);
       }
       persistSettings();
       applyGyroSettingsUI();
@@ -5739,6 +6079,7 @@
     c.addEventListener('click', () => {
       const id = c.dataset.tpreset;
       const p = TILT_PRESETS[id] || TILT_PRESETS.gt;
+      const planeChanged = settings.tiltPlane !== p.plane;
       settings.tiltPreset = p.id;
       settings.tiltPlane = p.plane;
       settings.tiltDeadzone = p.deadzone;
@@ -5746,6 +6087,7 @@
       settings.tiltAntiDeadzone = p.antiDeadzone;
       settings.tiltRtcBoost = p.rtcBoost;
       settings.tiltResp = 1.0;
+      if (planeChanged) resetTiltZeroState();
       syncTiltDspFromSettings();
       persistSettings();
       applyGyroSettingsUI();
@@ -5845,6 +6187,7 @@
   window.addEventListener('appinstalled', () => {
     deferredInstall = null;
     $('pwaInstallBtn')?.classList.add('hidden');
+    $('linkInstallBtn')?.classList.add('hidden');
     $('installCard')?.classList.add('hidden');
   });
 
@@ -5928,7 +6271,7 @@
       const min = Number(input.min || 0);
       const max = Number(input.max || 1);
       const step = Number(input.step || 0.01);
-      const defaultVal = Number(input.defaultValue || input.value || min);
+      const defaultVal = Number(input.defaultValue !== '' ? input.defaultValue : (input.value !== '' ? input.value : min));
 
       const knob = document.createElement('div');
       knob.className = 'meris-knob';
@@ -5963,6 +6306,8 @@
       well.appendChild(face);
       knob.append(svg, well);
 
+      input.tabIndex = -1;
+      input.setAttribute('aria-hidden', 'true');
       host.classList.add('rot-ready');
       host.insertBefore(knob, input);
 
@@ -5994,18 +6339,25 @@
       }
 
       let dragging = false;
+      let dragPid = null;
       let startY = 0;
       let startVal = 0;
       let lastDetent = -1;
+      const resetPtr = () => { dragging = false; dragPid = null; };
       knob.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 && e.pointerType === 'mouse') return;
+        if (dragPid !== null) return;
+        e.preventDefault();
         safeSetPointerCapture(knob, e.pointerId);
         dragging = true;
+        dragPid = e.pointerId;
+        activePointerResets.add(resetPtr);
         startY = e.clientY;
         startVal = Number(input.value);
         lastDetent = Math.round(((startVal - min) / (max - min)) * (DETENTS - 1));
       });
       knob.addEventListener('pointermove', (e) => {
-        if (!dragging) return;
+        if (!dragging || e.pointerId !== dragPid) return;
         const spanPx = e.shiftKey ? 540 : 180;
         const dy = startY - e.clientY;
         const next = startVal + (dy / spanPx) * (max - min);
@@ -6016,13 +6368,16 @@
           try { if (settings.haptics && navigator.vibrate) navigator.vibrate(4); } catch {}
         }
       });
-      knob.addEventListener('pointerup', () => {
-        if (!dragging) return;
+      const endKnob = (e) => {
+        if (!dragging || (e && e.pointerId !== dragPid)) return;
         dragging = false;
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-      });
-      knob.addEventListener('pointercancel', () => { dragging = false; });
-      knob.addEventListener('lostpointercapture', () => { dragging = false; });
+        dragPid = null;
+        activePointerResets.delete(resetPtr);
+        if (e && e.type === 'pointerup') input.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      knob.addEventListener('pointerup', endKnob);
+      knob.addEventListener('pointercancel', endKnob);
+      knob.addEventListener('lostpointercapture', endKnob);
       knob.addEventListener('dblclick', () => emitValue(defaultVal));
       knob.addEventListener('wheel', (e) => {
         e.preventDefault();
@@ -6167,6 +6522,7 @@
     const pad = $(id);
     if (!pad) return;
     pad.addEventListener('pointermove', (e) => {
+      if (!e.buttons && e.pointerType === 'mouse') return;
       const r = pad.getBoundingClientRect();
       const ang = (Math.atan2(e.clientY - (r.top + r.height / 2), e.clientX - (r.left + r.width / 2)) * 180) / Math.PI;
       const knob = pad.querySelector('.stick-knob');

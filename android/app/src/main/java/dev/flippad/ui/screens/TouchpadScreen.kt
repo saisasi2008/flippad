@@ -51,15 +51,25 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.os.SystemClock
 import dev.flippad.domain.MouseButtons
 import dev.flippad.domain.PointerMath
+import dev.flippad.domain.TargetOs
 import dev.flippad.sensors.MotionEngine
 import dev.flippad.ui.components.CeramicPanel
 import dev.flippad.ui.components.ChannelSpacer
@@ -78,6 +88,7 @@ import dev.flippad.ui.theme.RedHatMonoFamily
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -105,24 +116,38 @@ fun TouchpadSurface(
     heldButtons: Int = 0,
     onHeldButtonsChange: (Int) -> Unit = {},
     showBottomHint: Boolean = true,
+    targetOs: TargetOs = TargetOs.WINDOWS,
     onVelXChange: (Float) -> Unit = {},
     onVelYChange: (Float) -> Unit = {},
     onDragHoldChange: (Boolean) -> Unit = {},
     externalVelX: Float = 0f,
     externalVelY: Float = 0f,
     externalStatusLabel: String? = null,
+    externalMomentumJob: Job? = null,
+    onMomentumJobChange: ((Job?) -> Unit)? = null,
     topRightOverlay: (@Composable () -> Unit)? = null,
     bottomBarContent: (@Composable () -> Unit)? = null,
 ) {
     val view: View = LocalView.current
     val coroutineScope = rememberCoroutineScope()
-    var momentumJob by remember { mutableStateOf<Job?>(null) }
+    var localMomentumJob by remember { mutableStateOf<Job?>(null) }
+    val activeMomentumJob = if (onMomentumJobChange != null) externalMomentumJob else localMomentumJob
+    val setMomentumJob: (Job?) -> Unit = { job ->
+        if (onMomentumJobChange != null) {
+            onMomentumJobChange(job)
+        } else {
+            localMomentumJob = job
+        }
+    }
     var gestureLabel by remember { mutableStateOf("READY") }
     var dragHoldActive by remember { mutableStateOf(false) }
     var activePointers by remember { mutableIntStateOf(0) }
     val touchPoints = remember { mutableStateListOf<Offset>() }
     val matrixCells = remember { HashMap<Long, Float>(128) }
     val matrixLastPos = remember { HashMap<Long, Offset>(4) }
+    val pressedScratch = remember { ArrayList<androidx.compose.ui.input.pointer.PointerInputChange>(6) }
+    val liveIdsScratch = remember { HashSet<Long>(6) }
+    val prevPositionsScratch = remember { HashMap<androidx.compose.ui.input.pointer.PointerId, Offset>(6) }
     val tapPulses = remember { mutableStateListOf<Triple<Offset, Long, Boolean>>() }
     var matrixHasCells by remember { mutableStateOf(false) }
     var matrixFrameTick by remember { mutableIntStateOf(0) }
@@ -134,6 +159,8 @@ fun TouchpadSurface(
     val matrixPitchPx = remember(density) { with(density) { 14.dp.toPx() } }
     val doubleTapRadiusPx = remember(density) { with(density) { 24.dp.toPx() } }
     val tapSlopPx = remember(density) { with(density) { 10.dp.toPx() } }
+    val pinchDeadzonePx = remember(density) { with(density) { 1.1.dp.toPx() } }
+    val dpPerPx = remember(density) { 1f / density.density.coerceAtLeast(0.5f) }
 
     fun packCellKey(gx: Int, gy: Int): Long =
         (gx.toLong() shl 32) or (gy.toLong() and 0xFFFFFFFFL)
@@ -183,6 +210,9 @@ fun TouchpadSurface(
     val latestOnThreeFinger by rememberUpdatedState(onThreeFingerGesture)
     val latestOnBtnChange by rememberUpdatedState(onButtonChange)
     val latestHeldButtons by rememberUpdatedState(heldButtons)
+    val latestTargetOs by rememberUpdatedState(targetOs)
+    val latestActiveMomentum by rememberUpdatedState(activeMomentumJob)
+    val latestSetMomentum by rememberUpdatedState(setMomentumJob)
 
     fun idleStatusLabel(): String = when {
         !latestGyroAvailable && latestTiltAvailable -> "TILT-ONLY"
@@ -248,13 +278,14 @@ fun TouchpadSurface(
 
     DisposableEffect(Unit) {
         onDispose {
-            momentumJob?.cancel()
-            momentumJob = null
+            latestActiveMomentum?.cancel()
+            latestSetMomentum(null)
             if (dragHoldActive) {
                 dragHoldActive = false
-                latestOnBtnChange(MouseButtons.LEFT, false)
+                if ((latestHeldButtons and MouseButtons.LEFT) == 0) {
+                    latestOnBtnChange(MouseButtons.LEFT, false)
+                }
             }
-            onHeldButtonsChange(0)
         }
     }
 
@@ -275,27 +306,57 @@ fun TouchpadSurface(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .semantics {
+                        contentDescription = "Multi-touch trackpad"
+                        onClick(label = "Left click") {
+                            latestOnQuickClick(MouseButtons.LEFT)
+                            true
+                        }
+                        customActions = listOf(
+                            CustomAccessibilityAction("Right click") {
+                                latestOnQuickClick(MouseButtons.RIGHT)
+                                true
+                            },
+                            CustomAccessibilityAction("Middle click") {
+                                latestOnQuickClick(MouseButtons.MIDDLE)
+                                true
+                            },
+                            CustomAccessibilityAction("Scroll up") {
+                                latestOnDelta(0, 0, 3, 0, null)
+                                true
+                            },
+                            CustomAccessibilityAction("Scroll down") {
+                                latestOnDelta(0, 0, -3, 0, null)
+                                true
+                            },
+                        )
+                    }
                     .pointerInput(Unit) {
                         var lastSingleTapUpTime = 0L
                         var lastSingleTapPos = Offset.Zero
 
                         awaitEachGesture {
                             val firstDown = awaitFirstDown(requireUnconsumed = false)
-                            momentumJob?.cancel()
-                            momentumJob = null
+                            latestActiveMomentum?.cancel()
+                            latestSetMomentum(null)
 
-                            val gestureStartTime = System.currentTimeMillis()
+                            val gestureStartTime = firstDown.uptimeMillis
                             val startPos = firstDown.position
                             var maxFingerCount = 1
                             var totalTravel = 0f
-                            var prevPositions = mapOf(firstDown.id to firstDown.position)
+                            prevPositionsScratch.clear()
+                            prevPositionsScratch[firstDown.id] = firstDown.position
                             var prevPinchDist: Float? = null
                             var isDoubleTapDrag = false
+                            var ownedDragHold = false
                             var threeFingerDx = 0f
                             var threeFingerDy = 0f
                             var threeFingerFired = false
+                            var pinchFired = false
                             var lastScrollVelY = 0f
+                            var lastScrollVelX = 0f
                             var lastScrollEventMs = 0L
+                            var lastUpMs = gestureStartTime
 
                             xAcc.reset()
                             yAcc.reset()
@@ -307,10 +368,13 @@ fun TouchpadSurface(
                                 hypot(startPos.x - lastSingleTapPos.x, startPos.y - lastSingleTapPos.y) < doubleTapRadiusPx
                             ) {
                                 isDoubleTapDrag = true
+                                ownedDragHold = (latestHeldButtons and MouseButtons.LEFT) == 0
                                 dragHoldActive = true
                                 gestureLabel = "DRAG HOLD"
                                 view.flippadTick(latestHaptics)
-                                latestOnBtnChange(MouseButtons.LEFT, true)
+                                if (ownedDragHold) {
+                                    latestOnBtnChange(MouseButtons.LEFT, true)
+                                }
                             } else {
                                 gestureLabel = "1F MOVE"
                             }
@@ -330,14 +394,23 @@ fun TouchpadSurface(
                             try {
                                 while (true) {
                                     val event = awaitPointerEvent()
-                                    val pressed = event.changes.filter { it.pressed }
+                                    val isCanceled = event.type == PointerEventType.Exit ||
+                                        event.changes.any { !it.pressed && it.isConsumed }
+                                    pressedScratch.clear()
+                                    liveIdsScratch.clear()
+                                    for (ch in event.changes) {
+                                        lastUpMs = maxOf(lastUpMs, ch.uptimeMillis)
+                                        if (ch.pressed) {
+                                            pressedScratch.add(ch)
+                                            liveIdsScratch.add(ch.id.value)
+                                        }
+                                    }
+                                    val pressed = pressedScratch
                                     activePointers = pressed.size
                                     touchPoints.clear()
                                     if (reducedMotion) matrixCells.clear()
-                                    val liveIds = HashSet<Long>(pressed.size)
-                                    pressed.forEach { change ->
+                                    for (change in pressed) {
                                         touchPoints.add(change.position)
-                                        liveIds.add(change.id.value)
                                         if (reducedMotion) {
                                             stampMatrixAt(change.position)
                                         } else {
@@ -348,9 +421,13 @@ fun TouchpadSurface(
                                     if (pressed.isNotEmpty()) {
                                         lastActivePt = pressed[0].position
                                     }
-                                    matrixLastPos.keys.retainAll(liveIds)
+                                    matrixLastPos.keys.retainAll(liveIdsScratch)
                                     if (reducedMotion) matrixFrameTick += 1
 
+                                    if (isCanceled) {
+                                        gestureCompleted = false
+                                        break
+                                    }
                                     if (pressed.isEmpty()) {
                                         gestureCompleted = true
                                         break
@@ -361,20 +438,25 @@ fun TouchpadSurface(
                                         if (isDoubleTapDrag) {
                                             isDoubleTapDrag = false
                                             dragHoldActive = false
-                                            latestOnBtnChange(MouseButtons.LEFT, false)
+                                            if (ownedDragHold && (latestHeldButtons and MouseButtons.LEFT) == 0) {
+                                                latestOnBtnChange(MouseButtons.LEFT, false)
+                                            }
+                                            ownedDragHold = false
                                         }
                                         prevPinchDist = null
                                     }
 
                                     when {
-                                        pressed.size == 1 && maxFingerCount < 3 -> {
+                                        pressed.size == 1 && maxFingerCount == 1 -> {
                                             val c = pressed[0]
-                                            val prev = prevPositions[c.id] ?: c.previousPosition
+                                            val prev = prevPositionsScratch[c.id] ?: c.previousPosition
                                             val rawDx = c.position.x - prev.x
                                             val rawDy = c.position.y - prev.y
+                                            val dpDx = rawDx * dpPerPx
+                                            val dpDy = rawDy * dpPerPx
                                             totalTravel += hypot(rawDx, rawDy)
-                                            velLevelX = (abs(rawDx) / 36f).coerceIn(0f, 1f)
-                                            velLevelY = (abs(rawDy) / 36f).coerceIn(0f, 1f)
+                                            velLevelX = (abs(dpDx) / 14f).coerceIn(0f, 1f)
+                                            velLevelY = (abs(dpDy) / 14f).coerceIn(0f, 1f)
                                             val dx = xAcc.apply(rawDx, latestSens * 1.15f)
                                             val dy = yAcc.apply(rawDy, latestSens * 1.15f)
                                             if (dx != 0 || dy != 0) {
@@ -393,7 +475,7 @@ fun TouchpadSurface(
                                             var sumDx = 0f
                                             var sumDy = 0f
                                             for (p in pressed) {
-                                                val prev = prevPositions[p.id] ?: p.previousPosition
+                                                val prev = prevPositionsScratch[p.id] ?: p.previousPosition
                                                 sumDx += p.position.x - prev.x
                                                 sumDy += p.position.y - prev.y
                                             }
@@ -402,16 +484,17 @@ fun TouchpadSurface(
                                             threeFingerDx += avgDx
                                             threeFingerDy += avgDy
                                             totalTravel += hypot(avgDx, avgDy)
-                                            velLevelX = (abs(avgDx) / 28f).coerceIn(0f, 1f)
-                                            velLevelY = (abs(avgDy) / 28f).coerceIn(0f, 1f)
+                                            velLevelX = (abs(avgDx * dpPerPx) / 12f).coerceIn(0f, 1f)
+                                            velLevelY = (abs(avgDy * dpPerPx) / 12f).coerceIn(0f, 1f)
                                             gestureLabel = "3F GESTURE"
                                             if (!threeFingerFired) {
                                                 val threshold = threeFingerThresholdPx
+                                                val isMac = latestTargetOs == TargetOs.MACOS
                                                 when {
                                                     threeFingerDy < -threshold && abs(threeFingerDy) > abs(threeFingerDx) * 1.2f -> {
                                                         threeFingerFired = true
                                                         view.flippadTick(latestHaptics)
-                                                        gestureLabel = "TASK VIEW"
+                                                        gestureLabel = if (isMac) "MISSION CTL" else "TASK VIEW"
                                                         latestOnThreeFinger("up")
                                                     }
                                                     threeFingerDy > threshold && abs(threeFingerDy) > abs(threeFingerDx) * 1.2f -> {
@@ -423,13 +506,13 @@ fun TouchpadSurface(
                                                     threeFingerDx < -threshold && abs(threeFingerDx) > abs(threeFingerDy) * 1.2f -> {
                                                         threeFingerFired = true
                                                         view.flippadTick(latestHaptics)
-                                                        gestureLabel = "DESK NEXT"
+                                                        gestureLabel = if (isMac) "SPACE NEXT" else "DESK NEXT"
                                                         latestOnThreeFinger("left")
                                                     }
                                                     threeFingerDx > threshold && abs(threeFingerDx) > abs(threeFingerDy) * 1.2f -> {
                                                         threeFingerFired = true
                                                         view.flippadTick(latestHaptics)
-                                                        gestureLabel = "DESK PREV"
+                                                        gestureLabel = if (isMac) "SPACE PREV" else "DESK PREV"
                                                         latestOnThreeFinger("right")
                                                     }
                                                 }
@@ -439,14 +522,16 @@ fun TouchpadSurface(
                                         pressed.size == 2 && maxFingerCount == 2 -> {
                                             val p0 = pressed[0]
                                             val p1 = pressed[1]
-                                            val prev0 = prevPositions[p0.id] ?: p0.previousPosition
-                                            val prev1 = prevPositions[p1.id] ?: p1.previousPosition
+                                            val prev0 = prevPositionsScratch[p0.id] ?: p0.previousPosition
+                                            val prev1 = prevPositionsScratch[p1.id] ?: p1.previousPosition
 
                                             val avgDx = ((p0.position.x - prev0.x) + (p1.position.x - prev1.x)) / 2f
                                             val avgDy = ((p0.position.y - prev0.y) + (p1.position.y - prev1.y)) / 2f
+                                            val dpAvgDx = avgDx * dpPerPx
+                                            val dpAvgDy = avgDy * dpPerPx
                                             totalTravel += hypot(avgDx, avgDy)
-                                            velLevelX = (abs(avgDx) / 30f).coerceIn(0f, 1f)
-                                            velLevelY = (abs(avgDy) / 30f).coerceIn(0f, 1f)
+                                            velLevelX = (abs(dpAvgDx) / 12f).coerceIn(0f, 1f)
+                                            velLevelY = (abs(dpAvgDy) / 12f).coerceIn(0f, 1f)
 
                                             val dist = hypot(p0.position.x - p1.position.x, p0.position.y - p1.position.y)
                                             val lastDist = prevPinchDist
@@ -454,18 +539,31 @@ fun TouchpadSurface(
 
                                             if (lastDist != null) {
                                                 val pinchDelta = dist - lastDist
-                                                if (abs(pinchDelta) > 2.2f && abs(pinchDelta) > abs(avgDy) * 0.9f) {
-                                                    val zSteps = pinchAcc.apply(pinchDelta, 0.055f)
+                                                val maxAxisMove = maxOf(abs(avgDx), abs(avgDy))
+                                                if (abs(pinchDelta) > pinchDeadzonePx && abs(pinchDelta) > maxAxisMove * 1.1f) {
+                                                    val zSteps = pinchAcc.apply(pinchDelta * dpPerPx, 0.14f)
                                                     if (zSteps != 0) {
+                                                        pinchFired = true
                                                         gestureLabel = "PINCH ZOOM"
                                                         latestOnZoom(zSteps)
                                                     }
                                                     lastScrollVelY = 0f
+                                                    lastScrollVelX = 0f
                                                 } else {
-                                                    val wheel = scrollYAcc.apply(avgDy, latestScrollSens * 0.065f)
-                                                    val pan = scrollXAcc.apply(-avgDx, latestScrollSens * 0.055f)
-                                                    lastScrollVelY = lastScrollVelY * 0.55f + avgDy * 0.45f
-                                                    lastScrollEventMs = System.currentTimeMillis()
+                                                    // Unified natural scroll polarity: drag down -> wheel +, drag right -> pan -
+                                                    val wheel = scrollYAcc.apply(dpAvgDy, latestScrollSens * 0.16f)
+                                                    val pan = scrollXAcc.apply(-dpAvgDx, latestScrollSens * 0.14f)
+                                                    if (abs(dpAvgDy) < 0.4f) {
+                                                        lastScrollVelY *= 0.4f
+                                                    } else {
+                                                        lastScrollVelY = lastScrollVelY * 0.55f + dpAvgDy * 0.45f
+                                                    }
+                                                    if (abs(dpAvgDx) < 0.4f) {
+                                                        lastScrollVelX *= 0.4f
+                                                    } else {
+                                                        lastScrollVelX = lastScrollVelX * 0.55f + dpAvgDx * 0.45f
+                                                    }
+                                                    lastScrollEventMs = lastUpMs
                                                     if (wheel != 0 || pan != 0) {
                                                         gestureLabel = "2F SCROLL"
                                                         latestOnDelta(0, 0, wheel, pan, null)
@@ -477,8 +575,11 @@ fun TouchpadSurface(
                                         }
                                     }
 
-                                    prevPositions = pressed.associate { it.id to it.position }
-                                    pressed.forEach { it.consume() }
+                                    prevPositionsScratch.clear()
+                                    for (p in pressed) {
+                                        prevPositionsScratch[p.id] = p.position
+                                        p.consume()
+                                    }
                                 }
                             } finally {
                                 val liftPt = lastActivePt
@@ -501,22 +602,25 @@ fun TouchpadSurface(
                                 velLevelY = 0f
                                 if (isDoubleTapDrag) {
                                     dragHoldActive = false
-                                    latestOnBtnChange(MouseButtons.LEFT, false)
+                                    if (ownedDragHold && (latestHeldButtons and MouseButtons.LEFT) == 0) {
+                                        latestOnBtnChange(MouseButtons.LEFT, false)
+                                    }
+                                    ownedDragHold = false
                                 }
                             }
 
-                            val duration = System.currentTimeMillis() - gestureStartTime
+                            val duration = (lastUpMs - gestureStartTime).coerceAtLeast(0L)
                             if (isDoubleTapDrag) {
                                 gestureLabel = "DRAG END"
                             } else if (!gestureCompleted) {
                                 gestureLabel = idleStatusLabel()
-                            } else if (duration < 240L && totalTravel < tapSlopPx && !threeFingerFired) {
+                            } else if (duration < 240L && totalTravel < tapSlopPx && !threeFingerFired && !pinchFired) {
                                 when (maxFingerCount) {
                                     1 -> {
                                         view.flippadTick(latestHaptics)
                                         latestOnQuickClick(MouseButtons.LEFT)
                                         gestureLabel = "L-CLICK"
-                                        lastSingleTapUpTime = System.currentTimeMillis()
+                                        lastSingleTapUpTime = lastUpMs
                                         lastSingleTapPos = startPos
                                     }
                                     2 -> {
@@ -531,23 +635,32 @@ fun TouchpadSurface(
                                     }
                                 }
                             } else if (maxFingerCount == 2 &&
-                                abs(lastScrollVelY) > 6f &&
-                                System.currentTimeMillis() - lastScrollEventMs < 90L
+                                !pinchFired &&
+                                (abs(lastScrollVelY) > 2.4f || abs(lastScrollVelX) > 2.4f) &&
+                                lastUpMs - lastScrollEventMs < 70L
                             ) {
-                                val initialVel = lastScrollVelY.coerceIn(-85f, 85f)
-                                momentumJob = coroutineScope.launch {
-                                    var vel = initialVel
-                                    val momAcc = PointerMath.FractionalAccumulator()
-                                    while (abs(vel) > 1.2f) {
-                                        val step = momAcc.apply(vel, latestScrollSens * 0.06f)
-                                        velLevelY = (abs(vel) / 48f).coerceIn(0f, 1f)
-                                        if (step != 0) latestOnDelta(0, 0, step, 0, null)
-                                        vel *= 0.86f
+                                val initVy = lastScrollVelY.coerceIn(-34f, 34f)
+                                val initVx = lastScrollVelX.coerceIn(-34f, 34f)
+                                val job = coroutineScope.launch {
+                                    var vy = initVy
+                                    var vx = initVx
+                                    val momYAcc = PointerMath.FractionalAccumulator()
+                                    val momXAcc = PointerMath.FractionalAccumulator()
+                                    while (abs(vy) > 0.5f || abs(vx) > 0.5f) {
+                                        val stepY = momYAcc.apply(vy, latestScrollSens * 0.15f)
+                                        val stepX = momXAcc.apply(-vx, latestScrollSens * 0.13f)
+                                        velLevelY = (abs(vy) / 20f).coerceIn(0f, 1f)
+                                        velLevelX = (abs(vx) / 20f).coerceIn(0f, 1f)
+                                        if (stepY != 0 || stepX != 0) latestOnDelta(0, 0, stepY, stepX, null)
+                                        vy *= 0.86f
+                                        vx *= 0.86f
                                         delay(16L)
                                     }
                                     velLevelY = 0f
+                                    velLevelX = 0f
                                     gestureLabel = idleStatusLabel()
                                 }
+                                latestSetMomentum(job)
                             } else {
                                 gestureLabel = idleStatusLabel()
                             }
@@ -648,7 +761,7 @@ fun TouchpadSurface(
                 if (activePointers == 0 && !dragHoldActive && gyroActive) {
                     Text(
                         text = "air mouse active",
-                        color = FlipPadColors.OledMicro.copy(alpha = 0.65f),
+                        color = FlipPadColors.OledMicro.copy(alpha = 0.82f),
                         fontFamily = HankenGroteskFamily,
                         fontWeight = FontWeight.Light,
                         fontSize = 20.sp,
@@ -677,7 +790,8 @@ fun TouchpadSurface(
                             sensorHealth == MotionEngine.SensorHealth.CALIBRATING ||
                                 sensorHealth == MotionEngine.SensorHealth.UNRELIABLE
                             ) -> FlipPadColors.StatusWarnOled
-                        !gyroAvailable -> FlipPadColors.StatusErrOled
+                        !gyroAvailable && tiltSteeringAvailable -> FlipPadColors.StatusWarnOled
+                        !gyroAvailable -> FlipPadColors.OledMicro
                         gyroActive -> FlipPadColors.StatusCyanOled
                         else -> FlipPadColors.OledInkSecondary
                     }
@@ -691,9 +805,9 @@ fun TouchpadSurface(
                     } else {
                         OledBracketBox(
                             text = if (activePointers > 0) "${activePointers}F" else if (gyroActive && sensorKind != MotionEngine.SensorKind.NONE) {
-                                "${sensorKind.label} ${String.format("%.1f", pointerSensitivity)}×"
+                                "${sensorKind.label} ${String.format(Locale.US, "%.1f", pointerSensitivity)}×"
                             } else {
-                                "0F • ${String.format("%.1f", pointerSensitivity)}×"
+                                "0F • ${String.format(Locale.US, "%.1f", pointerSensitivity)}×"
                             },
                             textColor = FlipPadColors.OledMicro,
                             strokeColor = FlipPadColors.OledStroke.copy(alpha = 0.5f),
@@ -704,7 +818,7 @@ fun TouchpadSurface(
                 // Legible micro gesture hint (`>= 10.5.sp`, `6.99:1` AA on `#101114`)
                 if (showBottomHint) {
                     Text(
-                        text = "1F left  •  2F scroll/right  •  3F swipe/mid  •  2×tap drag",
+                        text = "1F left  •  2F scroll/pinch/right  •  3F swipe/mid  •  2×tap drag",
                         color = FlipPadColors.OledMicro,
                         fontFamily = RedHatMonoFamily,
                         fontSize = 10.5.sp,
@@ -744,11 +858,14 @@ fun TouchpadScreen(
     sensorKind: MotionEngine.SensorKind = MotionEngine.SensorKind.GYROSCOPE,
 ) {
     val view: View = LocalView.current
+    val density = LocalDensity.current
+    val dpPerPx = remember(density) { 1f / density.density.coerceAtLeast(0.5f) }
     var scrollThumbY by remember { mutableFloatStateOf(-1f) }
     var heldButtons by remember { mutableIntStateOf(0) }
     var dragHoldActive by remember { mutableStateOf(false) }
     var velLevelY by remember { mutableFloatStateOf(0f) }
     var scrollLabelOverride by remember { mutableStateOf<String?>(null) }
+    var sharedMomentumJob by remember { mutableStateOf<Job?>(null) }
     val latestScrollSens by rememberUpdatedState(scrollSensitivity)
     val latestHaptics by rememberUpdatedState(hapticsEnabled)
     val latestOnDelta by rememberUpdatedState(onMouseDelta)
@@ -760,13 +877,16 @@ fun TouchpadScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            if (heldButtons != 0) {
-                heldButtons = 0
-                onButtonChange(MouseButtons.LEFT, false)
-                onButtonChange(MouseButtons.RIGHT, false)
-                onButtonChange(MouseButtons.MIDDLE, false)
-                onButtonChange(MouseButtons.BACK, false)
-                onButtonChange(MouseButtons.FORWARD, false)
+            sharedMomentumJob?.cancel()
+            sharedMomentumJob = null
+            val toRelease = heldButtons
+            heldButtons = 0
+            if (toRelease != 0) {
+                if ((toRelease and MouseButtons.LEFT) != 0) onButtonChange(MouseButtons.LEFT, false)
+                if ((toRelease and MouseButtons.RIGHT) != 0) onButtonChange(MouseButtons.RIGHT, false)
+                if ((toRelease and MouseButtons.MIDDLE) != 0) onButtonChange(MouseButtons.MIDDLE, false)
+                if ((toRelease and MouseButtons.BACK) != 0) onButtonChange(MouseButtons.BACK, false)
+                if ((toRelease and MouseButtons.FORWARD) != 0) onButtonChange(MouseButtons.FORWARD, false)
             }
         }
     }
@@ -801,15 +921,17 @@ fun TouchpadScreen(
                 onDragHoldChange = { dragHoldActive = it },
                 externalVelY = velLevelY,
                 externalStatusLabel = scrollLabelOverride,
+                externalMomentumJob = sharedMomentumJob,
+                onMomentumJobChange = { sharedMomentumJob = it },
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight(),
             )
 
-            // Knurled turned-aluminum vertical edge scroll groove
+            // Knurled turned-aluminum vertical edge scroll groove (48dp wide for WCAG touch target)
             Box(
                 modifier = Modifier
-                    .width(44.dp)
+                    .width(48.dp)
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(10.dp))
                     .background(
@@ -826,9 +948,24 @@ fun TouchpadScreen(
                         if (scrollThumbY >= 0f) FlipPadColors.LedAmberCore else FlipPadColors.ChassisChannel.copy(alpha = 0.25f),
                         RoundedCornerShape(10.dp),
                     )
+                    .semantics {
+                        contentDescription = "Vertical scroll strip"
+                        customActions = listOf(
+                            CustomAccessibilityAction("Scroll up") {
+                                latestOnDelta(0, 0, 3, 0, null)
+                                true
+                            },
+                            CustomAccessibilityAction("Scroll down") {
+                                latestOnDelta(0, 0, -3, 0, null)
+                                true
+                            },
+                        )
+                    }
                     .pointerInput(Unit) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
+                            sharedMomentumJob?.cancel()
+                            sharedMomentumJob = null
                             val pid = down.id
                             down.consume()
                             edgeScrollAcc.reset()
@@ -840,16 +977,22 @@ fun TouchpadScreen(
                             try {
                                 while (true) {
                                     val event = awaitPointerEvent()
+                                    if (event.type == PointerEventType.Exit ||
+                                        event.changes.any { it.id == pid && !it.pressed && it.isConsumed }
+                                    ) {
+                                        break
+                                    }
                                     val c = event.changes.firstOrNull { it.id == pid } ?: break
                                     if (!c.pressed) {
                                         c.consume()
                                         break
                                     }
-                                    val dy = prevY - c.position.y
+                                    // Unified natural scroll polarity matching 2F scroll (drag down -> wheel +)
+                                    val dyDp = (c.position.y - prevY) * dpPerPx
                                     prevY = c.position.y
                                     scrollThumbY = c.position.y.coerceIn(0f, size.height.toFloat())
-                                    velLevelY = (abs(dy) / 22f).coerceIn(0f, 1f)
-                                    val wheel = edgeScrollAcc.apply(dy, latestScrollSens * 0.08f)
+                                    velLevelY = (abs(dyDp) / 10f).coerceIn(0f, 1f)
+                                    val wheel = edgeScrollAcc.apply(dyDp, latestScrollSens * 0.20f)
                                     if (wheel != 0) latestOnDelta(0, 0, wheel, 0, null)
                                     c.consume()
                                 }
@@ -962,7 +1105,7 @@ fun TouchpadScreen(
 
             Spacer(Modifier.height(10.dp))
 
-            // Secondary Utility Control Row (zero settings sprawl — live controls only!)
+            // Secondary Utility Control Row (zero settings sprawl — live controls only, >=48dp touch height!)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -973,20 +1116,20 @@ fun TouchpadScreen(
                     icon = Icons.AutoMirrored.Rounded.ArrowBack,
                     onClick = { onQuickClick(MouseButtons.BACK) },
                     hapticsEnabled = hapticsEnabled,
-                    height = 44.dp,
+                    height = 48.dp,
                     fontSize = 10.5.sp,
                     contentDescriptionOverride = "Browser back",
-                    modifier = if (gyroActive) Modifier.width(46.dp) else Modifier.weight(1f),
+                    modifier = if (gyroActive) Modifier.width(48.dp) else Modifier.weight(1f),
                 )
                 TactileButton(
                     label = if (gyroActive) "" else "FWD",
                     icon = Icons.AutoMirrored.Rounded.ArrowForward,
                     onClick = { onQuickClick(MouseButtons.FORWARD) },
                     hapticsEnabled = hapticsEnabled,
-                    height = 44.dp,
+                    height = 48.dp,
                     fontSize = 10.5.sp,
                     contentDescriptionOverride = "Browser forward",
-                    modifier = if (gyroActive) Modifier.width(46.dp) else Modifier.weight(1f),
+                    modifier = if (gyroActive) Modifier.width(48.dp) else Modifier.weight(1f),
                 )
                 if (gyroActive) {
                     HoldTouchButton(
@@ -996,7 +1139,7 @@ fun TouchpadScreen(
                         onPressChange = onClutchChange,
                         modifier = Modifier
                             .weight(1.15f)
-                            .height(44.dp),
+                            .height(48.dp),
                     )
                 }
                 TactileButton(
@@ -1028,7 +1171,7 @@ fun TouchpadScreen(
                     },
                     onClick = onToggleGyro,
                     hapticsEnabled = hapticsEnabled,
-                    height = 44.dp,
+                    height = 48.dp,
                     fontSize = 10.5.sp,
                     modifier = Modifier.weight(if (gyroActive) 1.05f else 1.25f),
                 )
@@ -1039,9 +1182,9 @@ fun TouchpadScreen(
                         iconTint = FlipPadColors.AmberInkCeramic,
                         onClick = onCalibrateGyro,
                         hapticsEnabled = hapticsEnabled,
-                        height = 44.dp,
+                        height = 48.dp,
                         contentDescriptionOverride = "Recenter air mouse",
-                        modifier = Modifier.width(46.dp),
+                        modifier = Modifier.width(48.dp),
                     )
                 }
             }

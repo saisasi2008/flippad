@@ -21,8 +21,14 @@ const REGISTRY_FILE: &str = "paired_devices.json";
 const REGISTRY_VERSION: u32 = 1;
 const TOKEN_BYTES_LEN: usize = 24;
 const MAX_NAME_CHARS: usize = 64;
+const MAX_DEVICE_ID_CHARS: usize = 128;
+const MAX_SPKI_B64_LEN: usize = 256;
+const MAX_FINGERPRINT_LEN: usize = 64;
+const MAX_ACTIVE_DEVICES: usize = 128;
+const MAX_INACTIVE_DEVICES: usize = 256;
 const LAST_SEEN_THROTTLE_MS: i64 = 60_000;
 const TOKEN_ROTATION_GRACE_MS: i64 = 60_000;
+const MAX_GRACE_RETRIES: u8 = 3;
 
 /// Publicly visible device record returned by the registry and `/api/devices`.
 /// Never exposes `tokenHash` or `publicKeySpkiB64`.
@@ -54,6 +60,10 @@ struct DeviceRecord {
     prev_token_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prev_token_expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_token_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    grace_retries: u8,
     #[serde(default)]
     paired_at: String,
     #[serde(default)]
@@ -77,6 +87,11 @@ impl fmt::Debug for DeviceRecord {
                 &self.prev_token_hash.as_ref().map(|_| "[redacted]"),
             )
             .field("prev_token_expires_at_ms", &self.prev_token_expires_at_ms)
+            .field(
+                "pending_token_hash",
+                &self.pending_token_hash.as_ref().map(|_| "[redacted]"),
+            )
+            .field("grace_retries", &self.grace_retries)
             .field("paired_at", &self.paired_at)
             .field("last_seen_at", &self.last_seen_at)
             .field("revoked", &self.revoked)
@@ -87,6 +102,24 @@ impl fmt::Debug for DeviceRecord {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
+}
+
+/// Snapshot of registry bytes ready to be written atomically off-mutex.
+#[derive(Debug, Clone)]
+pub struct RegistrySnapshot {
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+}
+
+impl RegistrySnapshot {
+    /// Atomically persists this snapshot to disk.
+    pub fn write(&self) -> std::io::Result<()> {
+        crypto::atomic_write_json(&self.path, &self.bytes)
+    }
 }
 
 #[derive(Serialize)]
@@ -101,6 +134,7 @@ struct RegistryFile<'a> {
 #[derive(Debug, Default)]
 pub struct DeviceRegistry {
     file_path: Option<PathBuf>,
+    read_only_on_load_error: bool,
     devices: BTreeMap<String, DeviceRecord>,
 }
 
@@ -111,6 +145,7 @@ impl DeviceRegistry {
         };
         let mut registry = Self {
             file_path: Some(dir.join(REGISTRY_FILE)),
+            read_only_on_load_error: false,
             devices: BTreeMap::new(),
         };
         registry.load_from_disk();
@@ -120,8 +155,56 @@ impl DeviceRegistry {
     pub fn in_memory() -> Self {
         Self {
             file_path: None,
+            read_only_on_load_error: false,
             devices: BTreeMap::new(),
         }
+    }
+
+    /// Validates a `device_id` length and rejects control/delimiter chars.
+    pub fn is_valid_device_id(id: &str) -> bool {
+        let trimmed = id.trim();
+        !trimmed.is_empty()
+            && trimmed.chars().count() <= MAX_DEVICE_ID_CHARS
+            && trimmed.chars().all(|c| {
+                !c.is_control() && !matches!(c, '\0' | '\r' | '\n' | '\t' | '|' | '\\' | '/')
+            })
+    }
+
+    fn normalize_optional_field(raw: Option<&str>, max_len: usize) -> Option<String> {
+        raw.map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= max_len)
+            .map(str::to_string)
+    }
+
+    fn active_count_excluding(&self, exclude_id: &str) -> usize {
+        self.devices
+            .iter()
+            .filter(|(k, r)| k.as_str() != exclude_id && !r.revoked && !r.blocked)
+            .count()
+    }
+
+    fn inactive_count_excluding(&self, exclude_id: &str) -> usize {
+        self.devices
+            .iter()
+            .filter(|(k, r)| k.as_str() != exclude_id && (r.revoked || r.blocked))
+            .count()
+    }
+
+    fn is_key_or_fp_blocked(&self, pubkey: Option<&str>, fp: Option<&str>) -> bool {
+        let norm_key = pubkey.map(str::trim).filter(|s| !s.is_empty());
+        let norm_fp = fp.map(str::trim).filter(|s| !s.is_empty());
+        if norm_key.is_none() && norm_fp.is_none() {
+            return false;
+        }
+        self.devices.values().any(|r| {
+            r.blocked
+                && ((norm_key.is_some()
+                    && r.public_key_spki_b64.as_deref().map(str::trim) == norm_key)
+                    || (norm_fp.is_some()
+                        && r.fingerprint.as_deref().is_some_and(|rf| {
+                            rf.trim().eq_ignore_ascii_case(norm_fp.unwrap_or(""))
+                        })))
+        })
     }
 
     pub fn pair_device(
@@ -132,25 +215,57 @@ impl DeviceRegistry {
         fingerprint: Option<&str>,
     ) -> (SanitizedDevice, String) {
         let id = device_id
-            .filter(|s| !s.is_empty())
+            .map(str::trim)
+            .filter(|s| Self::is_valid_device_id(s))
             .map(str::to_string)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        let pubkey_clean = Self::normalize_optional_field(public_key_spki_b64, MAX_SPKI_B64_LEN);
+        let fp_clean = Self::normalize_optional_field(fingerprint, MAX_FINGERPRINT_LEN);
+
+        // Preserve paired_at and ECDH public-key pin if re-pairing an existing active device.
+        let (paired_at, preserved_pub, preserved_fp) = match self.devices.get(&id) {
+            Some(existing) if !existing.revoked && !existing.blocked => (
+                Some(existing.paired_at.clone()),
+                existing.public_key_spki_b64.clone(),
+                existing.fingerprint.clone(),
+            ),
+            _ => (None, None, None),
+        };
+
+        // Enforce active device cap by rejecting only new overflow? For API compatibility
+        // on pair_device, evict the oldest active entry only if strictly over MAX_ACTIVE_DEVICES.
+        if self.active_count_excluding(&id) >= MAX_ACTIVE_DEVICES
+            && let Some(oldest_id) = self
+                .devices
+                .iter()
+                .filter(|(k, r)| k.as_str() != id.as_str() && !r.revoked && !r.blocked)
+                .min_by(|(_, a), (_, b)| a.last_seen_at.cmp(&b.last_seen_at))
+                .map(|(k, _)| k.clone())
+        {
+            self.devices.remove(&oldest_id);
+        }
 
         let mut token_bytes = [0u8; TOKEN_BYTES_LEN];
         OsRng.fill_bytes(&mut token_bytes);
         let auth_token = URL_SAFE_NO_PAD.encode(token_bytes);
+        token_bytes.fill(0);
         let now = crypto::format_iso8601_utc_now();
 
-        let raw_name = name.filter(|s| !s.is_empty()).unwrap_or("FlipPad Phone");
+        let raw_name = name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("FlipPad Phone");
         let record = DeviceRecord {
             device_id: id.clone(),
-            name: truncate_chars(raw_name.trim(), MAX_NAME_CHARS),
-            public_key_spki_b64: public_key_spki_b64.map(str::to_string),
-            fingerprint: fingerprint.map(str::to_string),
+            name: sanitize_name(raw_name, MAX_NAME_CHARS),
+            public_key_spki_b64: pubkey_clean.or(preserved_pub),
+            fingerprint: fp_clean.or(preserved_fp),
             token_hash: hash_token(&auth_token),
             prev_token_hash: None,
             prev_token_expires_at_ms: None,
-            paired_at: now.clone(),
+            pending_token_hash: None,
+            grace_retries: 0,
+            paired_at: paired_at.unwrap_or_else(|| now.clone()),
             last_seen_at: now,
             revoked: false,
             blocked: false,
@@ -167,34 +282,61 @@ impl DeviceRegistry {
     }
 
     /// Rotates `device_id`'s `authToken`, keeping the previous token hash valid for a short
-    /// grace window (`60s`) so a dropped `welcome` packet over UDP/flaky Wi-Fi never locks
-    /// the device out. Returns the newly generated plaintext token.
+    /// fixed grace window (`60s`) so a dropped `welcome` packet over UDP/flaky Wi-Fi never
+    /// locks the device out. Returns the newly generated plaintext token.
     pub fn rotate_token(&mut self, device_id: &str) -> Option<String> {
         self.rotate_token_preserving_grace(device_id, false)
     }
 
     /// Rotates `device_id`'s `authToken`. When `keep_prev_grace` is `true` (the client
     /// authenticated via `prev_token_hash` because an earlier rotated `welcome` was dropped),
-    /// keeps the existing `prev_token_hash` intact and refreshes its 60s grace window so
-    /// repeated UDP reconnect retries never evict the only token the client holds.
+    /// keeps the existing `prev_token_hash`, NEVER extends `prev_token_expires_at_ms`, and
+    /// preserves the already-issued `token_hash` (capped at `MAX_GRACE_RETRIES`) so a captured
+    /// old token can neither live indefinitely nor lock out a legitimate client holding the
+    /// rotated token.
     pub fn rotate_token_preserving_grace(
         &mut self,
         device_id: &str,
         keep_prev_grace: bool,
     ) -> Option<String> {
-        let record = self.devices.get_mut(device_id)?;
+        let id = device_id.trim();
+        let record = self.devices.get_mut(id)?;
         if record.revoked || record.blocked {
             return None;
         }
+        let now_ms = crypto::current_epoch_ms();
+        if keep_prev_grace {
+            let valid_grace = record.prev_token_hash.is_some()
+                && record
+                    .prev_token_expires_at_ms
+                    .is_some_and(|exp| now_ms <= exp)
+                && record.grace_retries < MAX_GRACE_RETRIES;
+            if !valid_grace {
+                return None;
+            }
+            record.grace_retries = record.grace_retries.saturating_add(1);
+            // Store newly generated retry token in `pending_token_hash` without overwriting
+            // the legitimate `token_hash` or extending `prev_token_expires_at_ms`!
+            let mut token_bytes = [0u8; TOKEN_BYTES_LEN];
+            OsRng.fill_bytes(&mut token_bytes);
+            let retry_token = URL_SAFE_NO_PAD.encode(token_bytes);
+            token_bytes.fill(0);
+            record.pending_token_hash = Some(hash_token(&retry_token));
+            let epoch_ms = u64::try_from(now_ms.max(0)).unwrap_or(0);
+            record.last_seen_at = crypto::format_iso8601_utc_from_epoch_ms(epoch_ms);
+            self.save();
+            return Some(retry_token);
+        }
+
         let mut token_bytes = [0u8; TOKEN_BYTES_LEN];
         OsRng.fill_bytes(&mut token_bytes);
         let new_token = URL_SAFE_NO_PAD.encode(token_bytes);
-        let now_ms = crypto::current_epoch_ms();
+        token_bytes.fill(0);
         let old_hash = std::mem::replace(&mut record.token_hash, hash_token(&new_token));
-        if !(keep_prev_grace && record.prev_token_hash.is_some()) {
-            record.prev_token_hash = Some(old_hash);
-        }
+        record.prev_token_hash = Some(old_hash);
         record.prev_token_expires_at_ms = Some(now_ms.saturating_add(TOKEN_ROTATION_GRACE_MS));
+        record.pending_token_hash = None;
+        record.grace_retries = 0;
         let epoch_ms = u64::try_from(now_ms.max(0)).unwrap_or(0);
         record.last_seen_at = crypto::format_iso8601_utc_from_epoch_ms(epoch_ms);
         self.save();
@@ -232,17 +374,29 @@ impl DeviceRegistry {
         presented_pubkey_b64: Option<&str>,
         enforce_encryption: bool,
     ) -> Option<(SanitizedDevice, bool)> {
-        if device_id.is_empty() || auth_token.is_empty() {
+        let id = device_id.trim();
+        let tok = auth_token.trim();
+        if id.is_empty() || tok.is_empty() {
             return None;
         }
-        let record = self.devices.get_mut(device_id)?;
+        let record = self.devices.get_mut(id)?;
         if record.revoked || record.blocked {
             return None;
         }
-        let candidate_hash = hash_token(auth_token);
+        let candidate_hash = hash_token(tok);
         let now_ms = crypto::current_epoch_ms();
-        let matched_current = timing_safe_equal_hex(&record.token_hash, &candidate_hash);
+        let matched_current = !record.token_hash.is_empty()
+            && timing_safe_equal_hex(&record.token_hash, &candidate_hash);
+        let matched_pending = !matched_current
+            && record
+                .prev_token_expires_at_ms
+                .is_some_and(|exp| now_ms <= exp)
+            && record
+                .pending_token_hash
+                .as_deref()
+                .is_some_and(|p| timing_safe_equal_hex(p, &candidate_hash));
         let matched_grace = !matched_current
+            && !matched_pending
             && record
                 .prev_token_expires_at_ms
                 .is_some_and(|exp| now_ms <= exp)
@@ -250,7 +404,7 @@ impl DeviceRegistry {
                 .prev_token_hash
                 .as_deref()
                 .is_some_and(|prev| timing_safe_equal_hex(prev, &candidate_hash));
-        if !matched_current && !matched_grace {
+        if !matched_current && !matched_pending && !matched_grace {
             return None;
         }
         if enforce_encryption && record.public_key_spki_b64.is_some() {
@@ -261,11 +415,25 @@ impl DeviceRegistry {
         }
 
         let mut dirty = false;
-        if matched_current
-            && (record.prev_token_hash.is_some() || record.prev_token_expires_at_ms.is_some())
+        if matched_pending {
+            // Promote the retry token the client confirmed receiving.
+            if let Some(promoted) = record.pending_token_hash.take() {
+                record.token_hash = promoted;
+            }
+            record.prev_token_hash = None;
+            record.prev_token_expires_at_ms = None;
+            record.grace_retries = 0;
+            dirty = true;
+        } else if matched_current
+            && (record.prev_token_hash.is_some()
+                || record.prev_token_expires_at_ms.is_some()
+                || record.pending_token_hash.is_some()
+                || record.grace_retries != 0)
         {
             record.prev_token_hash = None;
             record.prev_token_expires_at_ms = None;
+            record.pending_token_hash = None;
+            record.grace_retries = 0;
             dirty = true;
         }
         let should_update = match crypto::parse_iso8601_utc_ms(&record.last_seen_at) {
@@ -285,52 +453,94 @@ impl DeviceRegistry {
     }
 
     pub fn rename_device(&mut self, device_id: &str, new_name: &str) -> Option<SanitizedDevice> {
-        let record = self.devices.get_mut(device_id)?;
-        let trimmed = truncate_chars(new_name.trim(), MAX_NAME_CHARS);
-        if !trimmed.is_empty() {
-            record.name = trimmed;
+        let id = device_id.trim();
+        let cleaned = sanitize_name_allow_empty(new_name, MAX_NAME_CHARS);
+        if cleaned.is_empty() {
+            return None;
         }
+        let record = self.devices.get_mut(id)?;
+        record.name = cleaned;
         let sanitized = sanitize(record);
         self.save();
         Some(sanitized)
     }
 
     pub fn revoke_device(&mut self, device_id: &str) -> bool {
-        let Some(record) = self.devices.get_mut(device_id) else {
+        let id = device_id.trim();
+        let Some(record) = self.devices.get_mut(id) else {
             return false;
         };
-        record.revoked = true;
+        record.token_hash.clear();
         record.prev_token_hash = None;
         record.prev_token_expires_at_ms = None;
+        record.pending_token_hash = None;
+        record.grace_retries = 0;
+        record.revoked = true;
         self.save();
         true
     }
 
     pub fn block_device(&mut self, device_id: &str, name: Option<&str>) -> bool {
+        self.block_device_with_key(device_id, name, None, None)
+    }
+
+    /// Blocks a device by `device_id` and optionally records its public key/fingerprint
+    /// so rotating `device_id` does not bypass the blocklist.
+    pub fn block_device_with_key(
+        &mut self,
+        device_id: &str,
+        name: Option<&str>,
+        public_key_spki_b64: Option<&str>,
+        fingerprint: Option<&str>,
+    ) -> bool {
         let id = device_id.trim();
-        if id.is_empty() {
+        if !Self::is_valid_device_id(id) {
             return false;
         }
+        let pubkey_clean = Self::normalize_optional_field(public_key_spki_b64, MAX_SPKI_B64_LEN);
+        let fp_clean = Self::normalize_optional_field(fingerprint, MAX_FINGERPRINT_LEN);
         let now = crypto::format_iso8601_utc_now();
         if let Some(existing) = self.devices.get_mut(id) {
             existing.token_hash.clear();
             existing.prev_token_hash = None;
             existing.prev_token_expires_at_ms = None;
+            existing.pending_token_hash = None;
+            existing.grace_retries = 0;
+            if existing.public_key_spki_b64.is_none() {
+                existing.public_key_spki_b64 = pubkey_clean;
+            }
+            if existing.fingerprint.is_none() {
+                existing.fingerprint = fp_clean;
+            }
             existing.revoked = true;
             existing.blocked = true;
             existing.last_seen_at = now;
         } else {
-            let raw_name = name.filter(|s| !s.is_empty()).unwrap_or("Blocked Device");
+            if self.inactive_count_excluding(id) >= MAX_INACTIVE_DEVICES
+                && let Some(oldest_id) = self
+                    .devices
+                    .iter()
+                    .filter(|(k, r)| k.as_str() != id && (r.revoked || r.blocked))
+                    .min_by(|(_, a), (_, b)| a.last_seen_at.cmp(&b.last_seen_at))
+                    .map(|(k, _)| k.clone())
+            {
+                self.devices.remove(&oldest_id);
+            }
+            let raw_name = name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Blocked Device");
             self.devices.insert(
                 id.to_string(),
                 DeviceRecord {
                     device_id: id.to_string(),
-                    name: truncate_chars(raw_name.trim(), MAX_NAME_CHARS),
-                    public_key_spki_b64: None,
-                    fingerprint: None,
+                    name: sanitize_name(raw_name, MAX_NAME_CHARS),
+                    public_key_spki_b64: pubkey_clean,
+                    fingerprint: fp_clean,
                     token_hash: String::new(),
                     prev_token_hash: None,
                     prev_token_expires_at_ms: None,
+                    pending_token_hash: None,
+                    grace_retries: 0,
                     paired_at: now.clone(),
                     last_seen_at: now,
                     revoked: true,
@@ -343,21 +553,33 @@ impl DeviceRegistry {
     }
 
     pub fn is_blocked(&self, device_id: &str) -> bool {
-        if device_id.is_empty() {
+        let id = device_id.trim();
+        if id.is_empty() {
             return false;
         }
-        self.devices.get(device_id).is_some_and(|r| r.blocked)
+        self.devices.get(id).is_some_and(|r| r.blocked)
+    }
+
+    /// Returns `true` if `device_id`, `public_key_spki_b64`, or `fingerprint` is blocked.
+    pub fn is_blocked_any(
+        &self,
+        device_id: &str,
+        public_key_spki_b64: Option<&str>,
+        fingerprint: Option<&str>,
+    ) -> bool {
+        self.is_blocked(device_id) || self.is_key_or_fp_blocked(public_key_spki_b64, fingerprint)
     }
 
     pub fn is_revoked(&self, device_id: &str) -> bool {
-        if device_id.is_empty() {
+        let id = device_id.trim();
+        if id.is_empty() {
             return false;
         }
-        self.devices.get(device_id).is_some_and(|r| r.revoked)
+        self.devices.get(id).is_some_and(|r| r.revoked)
     }
 
     pub fn remove_device(&mut self, device_id: &str) -> bool {
-        let existed = self.devices.remove(device_id).is_some();
+        let existed = self.devices.remove(device_id.trim()).is_some();
         if existed {
             self.save();
         }
@@ -373,6 +595,21 @@ impl DeviceRegistry {
             .values()
             .filter(|r| !r.revoked && !r.blocked)
             .count()
+    }
+
+    /// Builds a serialized snapshot so callers (e.g. `server.rs`) can write off-mutex.
+    pub fn snapshot_for_save(&self) -> Option<RegistrySnapshot> {
+        if self.read_only_on_load_error {
+            return None;
+        }
+        let path = self.file_path.clone()?;
+        let payload = RegistryFile {
+            version: REGISTRY_VERSION,
+            updated_at: crypto::format_iso8601_utc_now(),
+            devices: self.devices.values().collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&payload).ok()?;
+        Some(RegistrySnapshot { path, bytes })
     }
 
     fn backup_corrupt_file(path: &Path) {
@@ -407,7 +644,12 @@ impl DeviceRegistry {
         let raw = match fs::read_to_string(path) {
             Ok(raw) => raw,
             Err(err) => {
-                eprintln!("[registry] Failed to read {}: {err}", path.display());
+                // Keep registry read-only so a transient AV/sharing error never wipes disk state.
+                self.read_only_on_load_error = true;
+                eprintln!(
+                    "[registry] Failed to read {} ({err}); entering read-only mode to avoid overwriting.",
+                    path.display()
+                );
                 return;
             }
         };
@@ -422,6 +664,16 @@ impl DeviceRegistry {
                 return;
             }
         };
+        if let Some(version) = parsed.get("version").and_then(Value::as_u64)
+            && version > u64::from(REGISTRY_VERSION)
+        {
+            self.read_only_on_load_error = true;
+            eprintln!(
+                "[registry] Unsupported future registry version {version} in {}; entering read-only mode.",
+                path.display()
+            );
+            return;
+        }
         let Some(list) = parsed.get("devices").and_then(Value::as_array) else {
             eprintln!(
                 "[registry] Missing 'devices' array in {}; backing up.",
@@ -454,6 +706,12 @@ impl DeviceRegistry {
             }
         }
         if had_bad_record {
+            let mut backup_name = path
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_default();
+            backup_name.push(format!(".partial.{}", crypto::current_epoch_ms().max(0)));
+            let _ = fs::copy(path, path.with_file_name(backup_name));
             eprintln!(
                 "[registry] One or more device records were skipped while loading {}",
                 path.display()
@@ -462,23 +720,10 @@ impl DeviceRegistry {
     }
 
     fn save(&self) {
-        let Some(ref path) = self.file_path else {
-            return;
-        };
-        let payload = RegistryFile {
-            version: REGISTRY_VERSION,
-            updated_at: crypto::format_iso8601_utc_now(),
-            devices: self.devices.values().collect(),
-        };
-        let bytes = match serde_json::to_vec_pretty(&payload) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                eprintln!("[registry] Failed to serialize {}: {err}", path.display());
-                return;
-            }
-        };
-        if let Err(err) = crypto::atomic_write_json(path, &bytes) {
-            eprintln!("[registry] Failed to write {}: {err}", path.display());
+        if let Some(snap) = self.snapshot_for_save()
+            && let Err(err) = snap.write()
+        {
+            eprintln!("[registry] Failed to write {}: {err}", snap.path.display());
         }
     }
 }
@@ -506,6 +751,38 @@ fn timing_safe_equal_hex(a: &str, b: &str) -> bool {
     bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
+fn is_bidi_or_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+        )
+}
+
+fn sanitize_name_allow_empty(s: &str, max_chars: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if is_bidi_or_control(c) { ' ' } else { c })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn sanitize_name(s: &str, max_chars: usize) -> String {
+    let cleaned = sanitize_name_allow_empty(s, max_chars);
+    if cleaned.is_empty() {
+        String::from("FlipPad Phone")
+    } else {
+        cleaned
+    }
+}
+
+#[cfg(test)]
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
@@ -647,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_grace_retries_do_not_evict_client_token() {
+    fn repeated_grace_retries_do_not_evict_client_token_or_extend_deadline() {
         let mut reg = DeviceRegistry::in_memory();
         let (_dev, tok1) =
             reg.pair_device(Some("udp-retry-phone"), Some("Phone"), Some("spki-1"), None);
@@ -660,6 +937,10 @@ mod tests {
         let tok2 = reg
             .rotate_token_preserving_grace("udp-retry-phone", grace1)
             .expect("rotation 1 should succeed");
+        let fixed_exp = reg
+            .devices
+            .get("udp-retry-phone")
+            .and_then(|r| r.prev_token_expires_at_ms);
 
         // 2nd reconnect (Welcome with tok2 dropped) presents tok1 -> matches grace slot.
         let (_, grace2) = reg
@@ -670,20 +951,51 @@ mod tests {
             .rotate_token_preserving_grace("udp-retry-phone", grace2)
             .expect("rotation 2 should succeed");
         assert_ne!(tok2, tok3);
-
-        // 3rd reconnect (Welcome with tok3 also dropped) MUST still accept tok1!
-        let (_, grace3) = reg
-            .verify_token_with_key_detailed("udp-retry-phone", &tok1, Some("spki-2"))
-            .expect("tok1 must survive repeated grace-preserving rotations");
-        assert!(grace3);
-
-        // Once client receives tok3 and presents it, grace slot clears and tok1 is retired.
-        let (_, grace_final) = reg
-            .verify_token_with_key_detailed("udp-retry-phone", &tok3, Some("spki-3"))
-            .expect("tok3 should authenticate as current");
-        assert!(!grace_final);
+        // Deadline MUST NOT extend on grace hits, and tok2 MUST remain valid!
+        assert_eq!(
+            reg.devices
+                .get("udp-retry-phone")
+                .and_then(|r| r.prev_token_expires_at_ms),
+            fixed_exp
+        );
         assert!(
-            reg.verify_token_with_key_detailed("udp-retry-phone", &tok1, Some("spki-4"))
+            reg.verify_token_with_key_detailed("udp-retry-phone", &tok2, Some("spki-2"))
+                .is_some(),
+            "legitimate client holding tok2 must never be locked out by grace retry"
+        );
+
+        // Re-seed grace rotation and test retry cap + promotion of tok3.
+        let tok4 = reg
+            .rotate_token_preserving_grace("udp-retry-phone", false)
+            .expect("rotation 3 should succeed");
+        let (_, g_a) = reg
+            .verify_token_with_key_detailed("udp-retry-phone", &tok2, Some("spki-3"))
+            .expect("tok2 should match grace");
+        assert!(g_a);
+        let tok5 = reg
+            .rotate_token_preserving_grace("udp-retry-phone", true)
+            .expect("retry token 1");
+        assert!(
+            reg.rotate_token_preserving_grace("udp-retry-phone", true)
+                .is_some()
+        );
+        assert!(
+            reg.rotate_token_preserving_grace("udp-retry-phone", true)
+                .is_some()
+        );
+        assert!(
+            reg.rotate_token_preserving_grace("udp-retry-phone", true)
+                .is_none(),
+            "4th grace retry must be capped"
+        );
+        // Client presenting tok4 still clears grace immediately.
+        let _ = tok5;
+        let (_, g_final) = reg
+            .verify_token_with_key_detailed("udp-retry-phone", &tok4, Some("spki-4"))
+            .expect("tok4 remains valid as current");
+        assert!(!g_final);
+        assert!(
+            reg.verify_token_with_key_detailed("udp-retry-phone", &tok2, Some("spki-4"))
                 .is_none()
         );
     }

@@ -63,10 +63,18 @@ object ChordScheduler {
                     delay(stepDelay)
                 }
             }
-        } finally {
-            withContext(NonCancellable) {
-                sendReport(0, emptyList())
+        } catch (primary: Throwable) {
+            try {
+                withContext(NonCancellable) {
+                    sendReport(0, emptyList())
+                }
+            } catch (cleanup: Throwable) {
+                primary.addSuppressed(cleanup)
             }
+            throw primary
+        }
+        withContext(NonCancellable) {
+            sendReport(0, emptyList())
         }
     }
 }

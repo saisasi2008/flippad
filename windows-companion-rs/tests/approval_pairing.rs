@@ -22,21 +22,61 @@ struct HttpResp {
     body: String,
 }
 
+async fn fetch_admin_token(port: u16) -> TestResult<String> {
+    let resp = http_request_with_headers(port, "GET", "/desktop", &[], None).await?;
+    assert_eq!(resp.status, 200, "GET /desktop failed: {}", resp.status);
+    let marker = "name=\"flippad-admin-token\" content=\"";
+    let start = resp
+        .body
+        .find(marker)
+        .ok_or("missing flippad-admin-token meta tag in /desktop")?
+        + marker.len();
+    let end = resp.body[start..]
+        .find('"')
+        .ok_or("unterminated flippad-admin-token meta tag")?
+        + start;
+    let token = resp.body[start..end].to_string();
+    assert!(!token.is_empty() && token != "__FLIPPAD_ADMIN_TOKEN__");
+    Ok(token)
+}
+
 async fn http_request(
     port: u16,
     method: &str,
     path: &str,
     body_obj: Option<&Value>,
 ) -> TestResult<HttpResp> {
+    let token = fetch_admin_token(port).await?;
+    http_request_with_headers(
+        port,
+        method,
+        path,
+        &[("X-FlipPad-Admin-Token", &token)],
+        body_obj,
+    )
+    .await
+}
+
+async fn http_request_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body_obj: Option<&Value>,
+) -> TestResult<HttpResp> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
     let body = body_obj.map(Value::to_string).unwrap_or_default();
+    let mut hdrs = String::new();
+    for (k, v) in extra_headers {
+        hdrs.push_str(&format!("{k}: {v}\r\n"));
+    }
     let req = if body_obj.is_some() {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\n{hdrs}Content-Length: {}\r\n\r\n{body}",
             body.len()
         )
     } else {
-        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{hdrs}\r\n")
     };
     stream.write_all(req.as_bytes()).await?;
 
@@ -99,17 +139,33 @@ async fn one_tap_approval_pairing_queues_allows_and_blocks() -> TestResult {
         let mut phone_session = EncryptedSession::new();
         let sock = UdpSocket::bind("127.0.0.1:0").await?;
 
-        // 1. Unpaired phone taps Connect (no PIN) -> receives pair_pending with verifyCode
-        let hello = serde_json::to_vec(&json!({
+        // 1. Unpaired phone sends credential-free Phase-1 hello (ECDH init)
+        let ecdh_init = serde_json::to_vec(&json!({
+            "t": "hello",
+            "name": "Test Phone",
+            "proto": 1,
+            "pubKey": phone_session.public_key_spki_b64(),
+        }))?;
+        sock.send_to(&ecdh_init, ("127.0.0.1", ports.udp)).await?;
+        let ready = recv_udp_json(&sock).await?;
+        assert_eq!(ready["t"], "ecdh_ready");
+        let server_pub = ready["pubKey"]
+            .as_str()
+            .ok_or("missing ecdh_ready.pubKey")?;
+        phone_session.establish_from_peer_spki_b64(server_pub)?;
+
+        // Phase-2 hello strictly inside enc -> receives encrypted pair_pending with verifyCode
+        let enc_hello = serde_json::to_vec(&phone_session.encrypt_json(&json!({
             "t": "hello",
             "name": "Test Phone",
             "proto": 1,
             "deviceId": "test-approval-1",
-            "pubKey": phone_session.public_key_spki_b64(),
             "fp": "11:22:33:44:55:66:77:88",
-        }))?;
-        sock.send_to(&hello, ("127.0.0.1", ports.udp)).await?;
-        let pending_reply = recv_udp_json(&sock).await?;
+        }))?)?;
+        sock.send_to(&enc_hello, ("127.0.0.1", ports.udp)).await?;
+        let pending_env = recv_udp_json(&sock).await?;
+        assert_eq!(pending_env["t"], "enc");
+        let pending_reply = phone_session.decrypt_value(&pending_env)?;
         assert_eq!(pending_reply["t"], "pair_pending");
         let verify_code = pending_reply["verifyCode"]
             .as_str()
@@ -130,26 +186,40 @@ async fn one_tap_approval_pairing_queues_allows_and_blocks() -> TestResult {
         assert_eq!(pending_items[0]["deviceId"], "test-approval-1");
         assert_eq!(pending_items[0]["verifyCode"], verify_code);
 
-        // 3. User clicks ALLOW -> server pushes E2E welcome over UDP immediately
+        // 2b. Approving with missing or wrong verifyCode MUST fail (return ok: false).
+        let bad_approve = http_request(
+            ports.web,
+            "POST",
+            "/api/pair/approve",
+            Some(&json!({ "deviceId": "test-approval-1", "verifyCode": "0000-0000" })),
+        )
+        .await?;
+        assert_eq!(bad_approve.status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&bad_approve.body)?["ok"],
+            false
+        );
+
+        // 3. User clicks ALLOW with matching verifyCode -> server pushes ENCRYPTED welcome over UDP
         let approve_res = http_request(
             ports.web,
             "POST",
             "/api/pair/approve",
-            Some(&json!({ "deviceId": "test-approval-1" })),
+            Some(&json!({ "deviceId": "test-approval-1", "verifyCode": verify_code })),
         )
         .await?;
         assert_eq!(approve_res.status, 200);
         let approve_json: Value = serde_json::from_str(&approve_res.body)?;
         assert_eq!(approve_json["ok"], true);
 
-        let welcome = recv_udp_json(&sock).await?;
+        let welcome_env = recv_udp_json(&sock).await?;
+        assert_eq!(welcome_env["t"], "enc");
+        let welcome = phone_session.decrypt_value(&welcome_env)?;
         assert_eq!(welcome["t"], "welcome");
         assert_eq!(welcome["pinOk"], true);
-        let server_pub = welcome["pubKey"].as_str().ok_or("missing welcome.pubKey")?;
         assert!(welcome["authToken"].as_str().is_some_and(|s| !s.is_empty()));
 
-        // 4. Phone completes ECDH and sends encrypted ping -> receives encrypted pong
-        phone_session.establish_from_peer_spki_b64(server_pub)?;
+        // 4. Phone sends encrypted ping -> receives encrypted pong
         let enc_ping =
             serde_json::to_vec(&phone_session.encrypt_json(&json!({ "t": "ping", "ts": 12345 }))?)?;
         sock.send_to(&enc_ping, ("127.0.0.1", ports.udp)).await?;
@@ -329,12 +399,13 @@ async fn ws_approval_persists_device_id_and_reconnects_without_reprompt() -> Tes
         let pending = ws1.recv_json().await?;
         assert_eq!(pending["t"], "pair_pending");
 
-        // 2. Desktop approves once -> receives welcome with pinOk=true and persistent authToken.
+        // 2. Desktop approves once with matching verifyCode -> receives welcome with pinOk=true and persistent authToken.
+        let verify_code = pending["verifyCode"].as_str().ok_or("missing verifyCode")?;
         let approve_res = http_request(
             ports.web,
             "POST",
             "/api/pair/approve",
-            Some(&json!({ "deviceId": "web-test-persist-1" })),
+            Some(&json!({ "deviceId": "web-test-persist-1", "verifyCode": verify_code })),
         )
         .await?;
         assert_eq!(approve_res.status, 200);

@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">FlipPad</string>
-    <string name="app_badge">FLIP-PAD</string>
-    <string name="oled_wake_hint">OLED DIM • DOUBLE-TAP TO WAKE</string>
+    <string name="tile_label">FlipPad Remote</string>
+    <string name="tile_short_label">FlipPad</string>
+    <string name="tile_subtitle_connected">Connected</string>
+    <string name="tile_subtitle_connecting">Connecting…</string>
+    <string name="tile_subtitle_idle">Tap to Connect</string>
+    <string name="bt_perms_granted_legacy">BT permissions granted (API 30)</string>
+    <string name="bt_discoverable_error">Discoverable error: %1$s</string>
+    <string name="unavailable">unavailable</string>
 </resources>

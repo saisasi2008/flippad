@@ -315,7 +315,12 @@ data class FlipPadSettings(
  * SharedPreferences-backed JSON store for [FlipPadSettings] and custom [MacroPreset]s.
  * Every read falls back safely to defaults on missing keys, schema additions, or corrupted JSON.
  */
-class FlipPadPrefs(context: Context) {
+class FlipPadPrefs internal constructor(
+    context: Context,
+    private val secretBox: SecretBox = KeystoreSecretBox,
+) {
+
+    constructor(context: Context) : this(context, KeystoreSecretBox)
 
     private val prefsLock = Any()
     private val prefs = context.applicationContext
@@ -347,7 +352,8 @@ class FlipPadPrefs(context: Context) {
 
     fun saveSettings(newSettings: FlipPadSettings) = synchronized(prefsLock) {
         val sanitized = sanitize(newSettings)
-        prefs.edit().putString(KEY_SETTINGS, encodeSettings(sanitized).toString()).apply()
+        val encoded = encodeSettings(sanitized, _settings.value) ?: return@synchronized
+        prefs.edit().putString(KEY_SETTINGS, encoded.toString()).apply()
         _settings.value = sanitized
     }
 
@@ -358,8 +364,9 @@ class FlipPadPrefs(context: Context) {
     fun currentMacros(): List<MacroPreset> = _macros.value
 
     fun saveMacros(list: List<MacroPreset>) = synchronized(prefsLock) {
-        prefs.edit().putString(KEY_MACROS, encodeMacros(list).toString()).apply()
-        _macros.value = list
+        val capped = list.take(MAX_MACROS)
+        prefs.edit().putString(KEY_MACROS, encodeMacros(capped).toString()).apply()
+        _macros.value = capped
     }
 
     fun upsertMacro(preset: MacroPreset) = synchronized(prefsLock) {
@@ -419,8 +426,10 @@ class FlipPadPrefs(context: Context) {
         val idx = current.indexOfFirst { it.id == clean.id }
         if (idx >= 0) {
             current[idx] = clean
-        } else {
+        } else if (current.size < MAX_CUSTOM_LAYOUTS) {
             current.add(clean)
+        } else {
+            return@synchronized
         }
         prefs.edit().putString(KEY_CUSTOM_LAYOUTS, encodeLayoutList(current).toString()).apply()
         _customLayouts.value = current
@@ -457,7 +466,10 @@ class FlipPadPrefs(context: Context) {
             val fpChanged = profile.tofuFingerprint.isNotBlank() &&
                 prev.tofuFingerprint.isNotBlank() &&
                 !profile.tofuFingerprint.equals(prev.tofuFingerprint, ignoreCase = true)
-            // Never silently overwrite an existing pinned TOFU fingerprint or wipe its authToken
+            // Never allow a mismatched-fingerprint update to hijack endpoints or overwrite pinned keys.
+            if (fpChanged && !allowFingerprintOverride) {
+                return@synchronized
+            }
             val resolvedFp = when {
                 prev.tofuFingerprint.isBlank() -> profile.tofuFingerprint
                 allowFingerprintOverride && profile.tofuFingerprint.isNotBlank() -> profile.tofuFingerprint
@@ -465,12 +477,11 @@ class FlipPadPrefs(context: Context) {
             }
             val resolvedToken = when {
                 fpChanged && allowFingerprintOverride -> profile.authToken
-                fpChanged -> prev.authToken
                 else -> profile.authToken.ifBlank { prev.authToken }
             }
             current[idx] = prev.copy(
                 id = prev.id.ifBlank { profile.id },
-                name = profile.name.ifBlank { prev.name },
+                name = profile.name.take(MAX_PROFILE_NAME_LEN).ifBlank { prev.name },
                 targetOs = profile.targetOs,
                 btAddress = profile.btAddress.ifBlank { prev.btAddress },
                 btDescriptorProfile = profile.btDescriptorProfile,
@@ -482,9 +493,19 @@ class FlipPadPrefs(context: Context) {
                 authToken = resolvedToken,
             )
         } else {
-            current.add(0, profile)
+            if (current.size >= MAX_HOST_PROFILES) {
+                current.removeAt(current.lastIndex)
+            }
+            current.add(0, profile.copy(name = profile.name.take(MAX_PROFILE_NAME_LEN)))
         }
-        val encryptedForDisk = current.map { it.copy(authToken = KeystoreSecretBox.encrypt(it.authToken)) }
+        val existingTokensById = _hostProfiles.value.associate { it.id to it.authToken }
+        val rawPrevList = prefs.getString(KEY_HOST_PROFILES, null)?.let { HostProfile.decodeList(it) }.orEmpty()
+        val prevStoredTokensById = rawPrevList.associate { it.id to it.authToken }
+        val encryptedForDisk = current.map { p ->
+            val enc = encryptTokenPreserving(p.authToken, existingTokensById[p.id], prevStoredTokensById[p.id])
+                ?: return@synchronized
+            p.copy(authToken = enc)
+        }
         prefs.edit().putString(KEY_HOST_PROFILES, HostProfile.encodeList(encryptedForDisk)).apply()
         _hostProfiles.value = current
     }
@@ -505,14 +526,26 @@ class FlipPadPrefs(context: Context) {
         }
         if (idx < 0 || current[idx].authToken.isEmpty()) return@synchronized
         current[idx] = current[idx].copy(authToken = "")
-        val encryptedForDisk = current.map { it.copy(authToken = KeystoreSecretBox.encrypt(it.authToken)) }
+        val prevStoredTokensById = prefs.getString(KEY_HOST_PROFILES, null)
+            ?.let { HostProfile.decodeList(it) }.orEmpty().associate { it.id to it.authToken }
+        val encryptedForDisk = current.map { p ->
+            val enc = if (p.authToken.isEmpty()) "" else encryptTokenPreserving(p.authToken, p.authToken, prevStoredTokensById[p.id])
+                ?: return@synchronized
+            p.copy(authToken = enc)
+        }
         prefs.edit().putString(KEY_HOST_PROFILES, HostProfile.encodeList(encryptedForDisk)).apply()
         _hostProfiles.value = current
     }
 
     fun deleteHostProfile(id: String) = synchronized(prefsLock) {
         val filtered = _hostProfiles.value.filterNot { it.id == id }
-        val encryptedForDisk = filtered.map { it.copy(authToken = KeystoreSecretBox.encrypt(it.authToken)) }
+        val prevStoredTokensById = prefs.getString(KEY_HOST_PROFILES, null)
+            ?.let { HostProfile.decodeList(it) }.orEmpty().associate { it.id to it.authToken }
+        val encryptedForDisk = filtered.map { p ->
+            val enc = encryptTokenPreserving(p.authToken, p.authToken, prevStoredTokensById[p.id])
+                ?: return@synchronized
+            p.copy(authToken = enc)
+        }
         prefs.edit().putString(KEY_HOST_PROFILES, HostProfile.encodeList(encryptedForDisk)).apply()
         _hostProfiles.value = filtered
     }
@@ -534,9 +567,9 @@ class FlipPadPrefs(context: Context) {
         root.put("schema", EXPORT_SCHEMA_VERSION)
         root.put("app", "FlipPad")
         // Redact live credentials (PIN & per-host authTokens) from exported backups
-        val safeSettings = _settings.value.copy(savedPin = "")
+        val safeSettings = _settings.value.copy(savedPin = "", oledDimMode = false)
         val safeProfiles = _hostProfiles.value.map { it.copy(authToken = "") }
-        root.put("settings", encodeSettings(safeSettings))
+        root.put("settings", encodeSettings(safeSettings) ?: JSONObject())
         root.put("macros", encodeMacros(_macros.value))
         root.put("activeLayouts", encodeLayoutMap(_activeLayouts.value))
         root.put("customLayouts", encodeLayoutList(_customLayouts.value))
@@ -544,40 +577,109 @@ class FlipPadPrefs(context: Context) {
         return root.toString(2)
     }
 
-    fun importAllJson(raw: String): Result<Unit> = runCatching {
+    fun importAllJson(raw: String, allowSecurityOverwrite: Boolean = false): Result<Unit> = runCatching {
+        require(raw.toByteArray(Charsets.UTF_8).size <= MAX_IMPORT_BYTES) {
+            "Backup JSON exceeds ${MAX_IMPORT_BYTES / 1024} KiB limit"
+        }
         synchronized(prefsLock) {
             val root = JSONObject(raw)
+            val recognizedKeys = setOf("settings", "macros", "activeLayouts", "customLayouts", "hostProfiles")
+            val hasRecognized = recognizedKeys.any { root.has(it) && !root.isNull(it) }
+            require(hasRecognized) { "Backup JSON contains no recognized FlipPad sections" }
+
+            // Stage & validate every section before writing any preference (atomic commit).
+            var nextSettings: FlipPadSettings? = null
+            var nextSettingsJson: String? = null
             if (root.has("settings") && !root.isNull("settings")) {
-                val sObj = root.getJSONObject("settings")
-                val imported = decodeSettings(sObj)
-                // Preserve existing savedPin when importing a redacted backup
-                val merged = imported.copy(savedPin = imported.savedPin.ifBlank { _settings.value.savedPin })
-                saveSettings(merged)
-            }
-            if (root.has("macros") && !root.isNull("macros")) {
-                val mArr = root.getJSONArray("macros")
-                saveMacros(decodeMacros(mArr))
-            }
-            if (root.has("activeLayouts") && !root.isNull("activeLayouts")) {
-                val decoded = decodeLayoutMap(root.getJSONObject("activeLayouts"))
-                prefs.edit().putString(KEY_ACTIVE_LAYOUTS, encodeLayoutMap(decoded).toString()).apply()
-                _activeLayouts.value = decoded
-            }
-            if (root.has("customLayouts") && !root.isNull("customLayouts")) {
-                val decoded = decodeLayoutList(root.getJSONArray("customLayouts"))
-                prefs.edit().putString(KEY_CUSTOM_LAYOUTS, encodeLayoutList(decoded).toString()).apply()
-                _customLayouts.value = decoded
-            }
-            if (root.has("hostProfiles") && !root.isNull("hostProfiles")) {
-                val existingById = _hostProfiles.value.associateBy { it.id }
-                val decoded = HostProfile.decodeList(root.getJSONArray("hostProfiles").toString()).map { p ->
-                    val prev = existingById[p.id]
-                    if (p.authToken.isBlank() && prev != null) p.copy(authToken = prev.authToken) else p
+                val imported = decodeSettings(root.getJSONObject("settings")).copy(oledDimMode = false)
+                val mergedPin = if (allowSecurityOverwrite && imported.savedPin.isNotBlank()) {
+                    imported.savedPin
+                } else {
+                    _settings.value.savedPin
                 }
-                val encryptedForDisk = decoded.map { it.copy(authToken = KeystoreSecretBox.encrypt(it.authToken)) }
-                prefs.edit().putString(KEY_HOST_PROFILES, HostProfile.encodeList(encryptedForDisk)).apply()
-                _hostProfiles.value = decoded
+                val merged = sanitize(imported.copy(savedPin = mergedPin))
+                nextSettingsJson = encodeSettings(merged, _settings.value)?.toString()
+                    ?: error("KeyStore unavailable to store settings securely")
+                nextSettings = merged
             }
+
+            var nextMacros: List<MacroPreset>? = null
+            if (root.has("macros") && !root.isNull("macros")) {
+                nextMacros = decodeMacros(root.getJSONArray("macros")).take(MAX_MACROS)
+            }
+
+            var nextActiveLayouts: Map<String, GamepadLayoutConfig>? = null
+            if (root.has("activeLayouts") && !root.isNull("activeLayouts")) {
+                nextActiveLayouts = decodeLayoutMap(root.getJSONObject("activeLayouts"))
+            }
+
+            var nextCustomLayouts: List<GamepadLayoutConfig>? = null
+            if (root.has("customLayouts") && !root.isNull("customLayouts")) {
+                nextCustomLayouts = decodeLayoutList(root.getJSONArray("customLayouts")).take(MAX_CUSTOM_LAYOUTS)
+            }
+
+            var nextProfiles: List<HostProfile>? = null
+            var nextProfilesJson: String? = null
+            if (root.has("hostProfiles") && !root.isNull("hostProfiles")) {
+                val existing = _hostProfiles.value
+                val existingById = existing.associateBy { it.id }
+                val prevStoredById = prefs.getString(KEY_HOST_PROFILES, null)
+                    ?.let { HostProfile.decodeList(it) }.orEmpty().associate { it.id to it.authToken }
+                val decodedRaw = HostProfile.decodeList(root.getJSONArray("hostProfiles").toString())
+                    .take(MAX_HOST_PROFILES)
+                val mergedProfiles = if (allowSecurityOverwrite) {
+                    decodedRaw.map { p ->
+                        val prev = existingById[p.id]
+                        if (p.authToken.isBlank() && prev != null) p.copy(authToken = prev.authToken) else p
+                    }
+                } else {
+                    // Preserve all existing pinned TOFU fingerprints & authTokens; only add new unpinned hosts
+                    // or update non-security metadata when the fingerprint matches.
+                    val out = existing.toMutableList()
+                    for (p in decodedRaw) {
+                        if (p.id.isBlank()) continue
+                        val idx = out.indexOfFirst { it.id == p.id }
+                        if (idx < 0) {
+                            out.add(p.copy(authToken = "", tofuFingerprint = ""))
+                        } else {
+                            val prev = out[idx]
+                            val fpConflict = p.tofuFingerprint.isNotBlank() &&
+                                prev.tofuFingerprint.isNotBlank() &&
+                                !p.tofuFingerprint.equals(prev.tofuFingerprint, ignoreCase = true)
+                            if (!fpConflict) {
+                                out[idx] = prev.copy(
+                                    name = p.name.take(MAX_PROFILE_NAME_LEN).ifBlank { prev.name },
+                                    targetOs = p.targetOs,
+                                    btDescriptorProfile = p.btDescriptorProfile,
+                                    wolMac = p.wolMac.ifBlank { prev.wolMac },
+                                )
+                            }
+                        }
+                    }
+                    out.take(MAX_HOST_PROFILES)
+                }
+                val encryptedForDisk = mergedProfiles.map { p ->
+                    val enc = encryptTokenPreserving(p.authToken, existingById[p.id]?.authToken, prevStoredById[p.id])
+                        ?: error("KeyStore unavailable to store host credentials securely")
+                    p.copy(authToken = enc)
+                }
+                nextProfilesJson = HostProfile.encodeList(encryptedForDisk)
+                nextProfiles = mergedProfiles
+            }
+
+            val editor = prefs.edit()
+            nextSettingsJson?.let { editor.putString(KEY_SETTINGS, it) }
+            nextMacros?.let { editor.putString(KEY_MACROS, encodeMacros(it).toString()) }
+            nextActiveLayouts?.let { editor.putString(KEY_ACTIVE_LAYOUTS, encodeLayoutMap(it).toString()) }
+            nextCustomLayouts?.let { editor.putString(KEY_CUSTOM_LAYOUTS, encodeLayoutList(it).toString()) }
+            nextProfilesJson?.let { editor.putString(KEY_HOST_PROFILES, it) }
+            editor.apply()
+
+            nextSettings?.let { _settings.value = it }
+            nextMacros?.let { _macros.value = it }
+            nextActiveLayouts?.let { _activeLayouts.value = it }
+            nextCustomLayouts?.let { _customLayouts.value = it }
+            nextProfiles?.let { _hostProfiles.value = it }
         }
     }
 
@@ -619,7 +721,23 @@ class FlipPadPrefs(context: Context) {
 
     private fun loadHostProfiles(): List<HostProfile> {
         val raw = prefs.getString(KEY_HOST_PROFILES, null) ?: return emptyList()
-        return HostProfile.decodeList(raw).map { it.copy(authToken = KeystoreSecretBox.decrypt(it.authToken)) }
+        return HostProfile.decodeList(raw).map { p ->
+            val dec = secretBox.decryptOrNull(p.authToken)
+            p.copy(authToken = dec ?: "")
+        }
+    }
+
+    private fun encryptTokenPreserving(
+        plain: String,
+        existingPlain: String?,
+        existingStoredCipher: String?,
+    ): String? {
+        if (plain.isEmpty()) return ""
+        val encrypted = secretBox.encryptOrNull(plain)
+        if (encrypted != null) return encrypted
+        // Transient KeyStore error: keep prior ciphertext when secret didn't change rather than wiping it.
+        if (plain == existingPlain && !existingStoredCipher.isNullOrEmpty()) return existingStoredCipher
+        return null
     }
 
     private fun layoutKey(preset: GamepadLayoutPreset, landscape: Boolean): String =
@@ -695,11 +813,15 @@ class FlipPadPrefs(context: Context) {
         chordIntervalMs = ChordScheduler.clampInterval(s.chordIntervalMs),
         wifiPort = s.wifiPort.coerceIn(1, 65535),
         usbPort = s.usbPort.coerceIn(1, 65535),
-        imeQuickBarKeys = s.imeQuickBarKeys.ifEmpty { FlipPadSettings.DEFAULT_IME_QUICK_BAR_KEYS },
+        imeQuickBarKeys = s.imeQuickBarKeys.map { it.trim().take(32) }.filter { it.isNotEmpty() }.take(MAX_QUICK_BAR_KEYS).ifEmpty { FlipPadSettings.DEFAULT_IME_QUICK_BAR_KEYS },
         lastUpdateCheckMs = s.lastUpdateCheckMs.coerceAtLeast(0L),
     )
 
-    private fun encodeSettings(s: FlipPadSettings): JSONObject {
+    private fun encodeSettings(s: FlipPadSettings, previous: FlipPadSettings? = null): JSONObject? {
+        val prevStoredPin = runCatching {
+            prefs.getString(KEY_SETTINGS, null)?.let { JSONObject(it).optString("savedPin", "") }
+        }.getOrNull()
+        val encodedPin = encryptTokenPreserving(s.savedPin, previous?.savedPin, prevStoredPin) ?: return null
         val obj = JSONObject()
         obj.put("targetOs", s.targetOs.name)
         obj.put("descriptorProfile", s.descriptorProfile.name)
@@ -754,10 +876,11 @@ class FlipPadPrefs(context: Context) {
         obj.put("gamepadGlyphStyle", s.gamepadGlyphStyle.name)
         obj.put("gamepadLayoutPreset", s.gamepadLayoutPreset.name)
         obj.put("keepScreenOn", s.keepScreenOn)
-        obj.put("oledDimMode", s.oledDimMode)
+        // Always boot awake so users are never locked into a 1% brightness dim screen on relaunch.
+        obj.put("oledDimMode", false)
         obj.put("savedWifiHost", s.savedWifiHost)
         obj.put("savedTailscaleIp", s.savedTailscaleIp)
-        obj.put("savedPin", KeystoreSecretBox.encrypt(s.savedPin))
+        obj.put("savedPin", encodedPin)
         obj.put("savedWolMac", s.savedWolMac)
         obj.put("wifiPort", s.wifiPort)
         obj.put("usbPort", s.usbPort)
@@ -860,10 +983,10 @@ class FlipPadPrefs(context: Context) {
                 gamepadGlyphStyle = enumOrDefault(obj.optString("gamepadGlyphStyle"), defaults.gamepadGlyphStyle),
                 gamepadLayoutPreset = enumOrDefault(obj.optString("gamepadLayoutPreset"), defaults.gamepadLayoutPreset),
                 keepScreenOn = obj.optBoolean("keepScreenOn", defaults.keepScreenOn),
-                oledDimMode = obj.optBoolean("oledDimMode", defaults.oledDimMode),
+                oledDimMode = false,
                 savedWifiHost = obj.optString("savedWifiHost", defaults.savedWifiHost),
                 savedTailscaleIp = obj.optString("savedTailscaleIp", defaults.savedTailscaleIp),
-                savedPin = KeystoreSecretBox.decrypt(obj.optString("savedPin", defaults.savedPin)),
+                savedPin = secretBox.decryptOrNull(obj.optString("savedPin", defaults.savedPin)) ?: "",
                 savedWolMac = obj.optString("savedWolMac", defaults.savedWolMac),
                 wifiPort = obj.optInt("wifiPort", defaults.wifiPort),
                 usbPort = obj.optInt("usbPort", defaults.usbPort),
@@ -890,20 +1013,20 @@ class FlipPadPrefs(context: Context) {
     }
 
     private fun decodeMacros(arr: JSONArray): List<MacroPreset> = buildList {
-        for (i in 0 until arr.length()) {
+        for (i in 0 until arr.length().coerceAtMost(MAX_MACROS)) {
             val obj = arr.optJSONObject(i) ?: continue
-            val id = obj.optString("id", "").trim()
-            val name = obj.optString("name", "").trim()
-            val seq = obj.optString("sequence", "")
+            val id = obj.optString("id", "").trim().take(64)
+            val name = obj.optString("name", "").trim().take(64)
+            val seq = obj.optString("sequence", "").take(MAX_MACRO_SEQUENCE_LEN)
             if (id.isEmpty() || name.isEmpty()) continue
             add(
                 MacroPreset(
                     id = id,
                     name = name,
                     sequence = seq,
-                    category = obj.optString("category", "Custom").ifBlank { "Custom" },
+                    category = obj.optString("category", "Custom").take(32).ifBlank { "Custom" },
                     isBuiltIn = obj.optBoolean("isBuiltIn", false),
-                    icon = obj.optString("icon", "bolt").ifBlank { "bolt" },
+                    icon = obj.optString("icon", "bolt").take(32).ifBlank { "bolt" },
                 )
             )
         }
@@ -927,15 +1050,26 @@ class FlipPadPrefs(context: Context) {
         private const val KEY_HOST_PROFILES = "host_profiles_json"
         private const val KEY_DEVICE_ID = "device_id"
         private const val EXPORT_SCHEMA_VERSION = 2
+        const val MAX_IMPORT_BYTES = 256 * 1024
+        private const val MAX_MACROS = 128
+        private const val MAX_MACRO_SEQUENCE_LEN = 2048
+        private const val MAX_CUSTOM_LAYOUTS = 32
+        private const val MAX_HOST_PROFILES = 64
+        private const val MAX_PROFILE_NAME_LEN = 128
+        private const val MAX_QUICK_BAR_KEYS = 64
     }
+}
+
+internal interface SecretBox {
+    fun encryptOrNull(plain: String): String?
+    fun decryptOrNull(stored: String): String?
 }
 
 /**
  * Hardware-backed AndroidKeyStore AES-256-GCM wrapper for sensitive preferences (PIN & authTokens).
- * Falls back cleanly on JVM unit tests where AndroidKeyStore is unavailable and migrates legacy
- * plaintext entries transparently on next write.
+ * Returns `null` on KeyStore failure so callers NEVER silently overwrite stored secrets with `""`.
  */
-private object KeystoreSecretBox {
+private object KeystoreSecretBox : SecretBox {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val KEY_ALIAS = "flippad_prefs_aes_v1"
     private const val PREFIX = "encv1:"
@@ -959,9 +1093,9 @@ private object KeystoreSecretBox {
         gen.generateKey()
     }.getOrNull()
 
-    fun encrypt(plain: String): String {
-        if (plain.isEmpty() || plain.startsWith(PREFIX)) return plain
-        val key = getOrCreateKey() ?: return ""
+    override fun encryptOrNull(plain: String): String? {
+        if (plain.isEmpty()) return ""
+        val key = getOrCreateKey() ?: return null
         return runCatching {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key)
@@ -971,20 +1105,21 @@ private object KeystoreSecretBox {
             iv.copyInto(combined, 0)
             ct.copyInto(combined, iv.size)
             PREFIX + Base64.getEncoder().encodeToString(combined)
-        }.getOrDefault("")
+        }.getOrNull()
     }
 
-    fun decrypt(stored: String): String {
-        if (stored.isEmpty() || !stored.startsWith(PREFIX)) return stored
-        val key = getOrCreateKey() ?: return ""
+    override fun decryptOrNull(stored: String): String? {
+        if (stored.isEmpty()) return ""
+        if (!stored.startsWith(PREFIX)) return stored
+        val key = getOrCreateKey() ?: return null
         return runCatching {
             val raw = Base64.getDecoder().decode(stored.removePrefix(PREFIX))
-            if (raw.size <= IV_LEN) return ""
+            if (raw.size <= IV_LEN) return null
             val iv = raw.copyOfRange(0, IV_LEN)
             val ct = raw.copyOfRange(IV_LEN, raw.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
             String(cipher.doFinal(ct), Charsets.UTF_8)
-        }.getOrDefault("")
+        }.getOrNull()
     }
 }

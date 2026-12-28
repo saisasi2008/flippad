@@ -3,8 +3,14 @@ param(
     [string]$Version = "1.0.13",
     [string]$Target = "x86_64-pc-windows-msvc",
     [switch]$SkipBuild,
+    [switch]$Locked,
+    [switch]$AllowMissingIscc,
     [string]$ExePath = "",
-    [string]$OutputBaseFilename = "FlipPad-Rust-Setup-x64"
+    [string]$OutputBaseFilename = "FlipPad-Rust-Setup-x64",
+    [string]$WdiExpectedSha256 = "",
+    [string]$SignToolPath = "",
+    [string]$SignCertThumbprint = "",
+    [string]$TimestampUrl = "http://timestamp.digicert.com"
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,8 +19,22 @@ $rustDir = Join-Path $repoRoot 'windows-companion-rs'
 $stageDir = Join-Path $repoRoot 'stage-rust'
 $distDir = Join-Path $repoRoot 'dist'
 
-if (-not $OutputBaseFilename -or $OutputBaseFilename -match '[\\/]' -or $OutputBaseFilename.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Invalid -OutputBaseFilename '$OutputBaseFilename'. Provide a base filename without path separators or .exe extension."
+if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Invalid -Version '$Version'. Expected semantic version X.Y.Z."
+}
+if (-not $OutputBaseFilename -or $OutputBaseFilename -notmatch '^[A-Za-z0-9._-]+$' -or $OutputBaseFilename -match '\.\.' -or $OutputBaseFilename.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Invalid -OutputBaseFilename '$OutputBaseFilename'. Use [A-Za-z0-9._-] without '..', path separators, or .exe extension."
+}
+
+function Invoke-OptionalAuthenticodeSign {
+    param([string]$FilePath)
+    if (-not $SignToolPath -and -not $SignCertThumbprint) { return }
+    $st = if ($SignToolPath) { $SignToolPath } else { (Get-Command signtool.exe -ErrorAction Stop).Source }
+    if (-not (Test-Path -LiteralPath $st -PathType Leaf)) { throw "signtool.exe not found at '$st'." }
+    if (-not $SignCertThumbprint) { throw "-SignCertThumbprint is required when -SignToolPath is specified." }
+    & $st sign /fd SHA256 /sha1 $SignCertThumbprint /tr $TimestampUrl /td SHA256 $FilePath
+    if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for '$FilePath' (exit $LASTEXITCODE)." }
+    Write-Host "  [OK] Signed $FilePath" -ForegroundColor Green
 }
 
 Write-Host "[FlipPad] Packaging Rust Windows companion v$Version ($Target)..." -ForegroundColor Cyan
@@ -25,10 +45,12 @@ if (-not $ExePath) {
         if (-not (Test-Path $rustDir)) {
             throw "Rust companion directory not found: $rustDir"
         }
-        Write-Host "  [..] Running cargo build --release --target $Target" -ForegroundColor DarkGray
+        $cargoArgs = @('build', '--release', '--target', $Target)
+        if ($Locked) { $cargoArgs += '--locked' }
+        Write-Host "  [..] Running cargo $($cargoArgs -join ' ')" -ForegroundColor DarkGray
         Push-Location $rustDir
         try {
-            & cargo build --release --target $Target
+            & cargo @cargoArgs
             if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
         } finally {
             Pop-Location
@@ -49,6 +71,19 @@ New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
 $stagedExe = Join-Path $stageDir 'FlipPad.exe'
 Copy-Item -Force -LiteralPath $resolvedExe -Destination $stagedExe
+Invoke-OptionalAuthenticodeSign -FilePath $stagedExe
+
+$stagedWdi = Join-Path $stageDir 'wdi-simple.exe'
+if (Test-Path -LiteralPath $stagedWdi -PathType Leaf) {
+    if (-not $WdiExpectedSha256) {
+        throw "Found wdi-simple.exe in stage-rust without -WdiExpectedSha256 verification hash."
+    }
+    $actualWdiHash = (Get-FileHash -LiteralPath $stagedWdi -Algorithm SHA256).Hash.ToLower()
+    if ($actualWdiHash -ne $WdiExpectedSha256.Trim().ToLower()) {
+        throw "wdi-simple.exe SHA-256 mismatch (actual=$actualWdiHash expected=$WdiExpectedSha256)."
+    }
+}
+
 $exeBytes = (Get-Item -LiteralPath $stagedExe).Length
 $exeMb = [math]::Round($exeBytes / 1MB, 2)
 $exeHash = (Get-FileHash -LiteralPath $stagedExe -Algorithm SHA256).Hash.ToLower()
@@ -69,14 +104,18 @@ if (-not $iscc) {
 
 if ($iscc) {
     Write-Host "  [OK] Using Inno Setup compiler: $iscc" -ForegroundColor DarkGray
-    & $iscc /Q "/DRustBuild=1" "/DAppVersion=$Version" "/DStageDir=$stageDir" "/DOutputBaseFilename=$OutputBaseFilename" "/O$distDir" (Join-Path $PSScriptRoot 'flippad-setup.iss')
+    & $iscc "/DAppVersion=$Version" "/DStageDir=$stageDir" "/DOutputBaseFilename=$OutputBaseFilename" "/O$distDir" (Join-Path $PSScriptRoot 'flippad-setup.iss')
     if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
     $setupExe = Join-Path $distDir "$OutputBaseFilename.exe"
+    Invoke-OptionalAuthenticodeSign -FilePath $setupExe
     $setupBytes = (Get-Item -LiteralPath $setupExe).Length
     $setupMb = [math]::Round($setupBytes / 1MB, 2)
     $setupHash = (Get-FileHash -LiteralPath $setupExe -Algorithm SHA256).Hash.ToLower()
     Write-Host "  [OK] Built $setupExe ($setupBytes bytes, $setupMb MB)" -ForegroundColor Green
     Write-Host "       SHA-256: $setupHash" -ForegroundColor DarkGray
-} else {
+    "$setupHash *$OutputBaseFilename.exe" | Set-Content -Path (Join-Path $distDir 'SHA256SUMS.txt') -Encoding ascii
+} elseif ($AllowMissingIscc) {
     Write-Host "  [NOTE] Inno Setup 6 (ISCC.exe) not installed locally -- standalone app is ready in $stagedExe" -ForegroundColor Yellow
+} else {
+    throw "Inno Setup 6 (ISCC.exe) not found. Install Inno Setup 6 or pass -AllowMissingIscc."
 }

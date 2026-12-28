@@ -221,10 +221,10 @@ pub fn encode_data_packet(
     pkt[31] = 1;
     pkt[32..36].copy_from_slice(&packet_num.to_le_bytes());
 
-    let d_left = pad.dx < 0.0;
-    let d_right = pad.dx > 0.0;
-    let d_up = pad.dy < 0.0;
-    let d_down = pad.dy > 0.0;
+    let d_left = pad.dx < -0.5;
+    let d_right = pad.dx > 0.5;
+    let d_up = pad.dy < -0.5;
+    let d_down = pad.dy > 0.5;
 
     let back = (pad.btn & gamepad_buttons::BACK) != 0;
     let l3 = (pad.btn & gamepad_buttons::LS) != 0;
@@ -242,8 +242,8 @@ pub fn encode_data_packet(
     let r1 = (pad.btn & gamepad_buttons::RB) != 0;
     let l2_analog = trigger_to_u8(pad.lt, (pad.btn & gamepad_buttons::LT_BTN) != 0);
     let r2_analog = trigger_to_u8(pad.rt, (pad.btn & gamepad_buttons::RT_BTN) != 0);
-    let l2 = l2_analog >= 51;
-    let r2 = r2_analog >= 51;
+    let l2 = l2_analog >= 90;
+    let r2 = r2_analog >= 90;
     let home = (pad.btn & gamepad_buttons::HOME) != 0;
 
     // [36]: DLeft, DDown, DRight, DUp, Options, R3, L3, Share (MSB -> LSB).
@@ -293,13 +293,13 @@ pub fn encode_data_packet(
     // [68..76]: motion timestamp in microseconds (only updated when accel changes).
     pkt[68..76].copy_from_slice(&motion_ts_us.to_le_bytes());
 
-    // [76..88]: acceleration X/Y/Z (f32 LE, in g).
+    // [76..88]: acceleration X/Y/Z (f32 LE, in g, clamped to +-32g matching WireCodec/server).
     // Note: FlipPad Android `MotionEngine.kt` transmits calibrated screen-remapped axes
     // (+X right, +Y up, +Z out of screen); passed straight through without altering wire signs.
     // (Cemuhook/Dolphin DS4 reference maps left=+X, down=+Y/up=-Y, fwd=+Z.)
-    pkt[76..80].copy_from_slice(&sanitize_f32(motion.ax, 16.0).to_le_bytes());
-    pkt[80..84].copy_from_slice(&sanitize_f32(motion.ay, 16.0).to_le_bytes());
-    pkt[84..88].copy_from_slice(&sanitize_f32(motion.az, 16.0).to_le_bytes());
+    pkt[76..80].copy_from_slice(&sanitize_f32(motion.ax, 32.0).to_le_bytes());
+    pkt[80..84].copy_from_slice(&sanitize_f32(motion.ay, 32.0).to_le_bytes());
+    pkt[84..88].copy_from_slice(&sanitize_f32(motion.az, 32.0).to_le_bytes());
 
     // [88..100]: gyroscope pitch/yaw/roll (f32 LE, in deg/s; pitch+, yaw+, roll+).
     pkt[88..92].copy_from_slice(&sanitize_f32(motion.gx, 4000.0).to_le_bytes());
@@ -350,17 +350,36 @@ fn parse_client_packet(packet: &[u8]) -> Option<ClientRequest> {
                 return None;
             }
             let n = count as usize;
-            if packet.len() < 24 + n {
+            if packet.len() != 24 + n {
                 return None;
             }
-            Some(ClientRequest::Info(packet[24..24 + n].to_vec()))
+            let mut seen_mask = 0u8;
+            let mut slots = Vec::with_capacity(n);
+            for &slot in &packet[24..24 + n] {
+                if slot > 3 {
+                    return None;
+                }
+                let bit = 1u8 << slot;
+                if (seen_mask & bit) != 0 {
+                    continue;
+                }
+                seen_mask |= bit;
+                slots.push(slot);
+            }
+            Some(ClientRequest::Info(slots))
         }
         DSU_MSG_DATA => {
-            if packet.len() < 28 {
+            if packet.len() != 28 {
                 return None;
             }
             let reg_flags = packet[20];
+            if (reg_flags & !0x03) != 0 {
+                return None;
+            }
             let slot = packet[21];
+            if (reg_flags & 0x01) != 0 && slot > 3 {
+                return None;
+            }
             let mut mac = [0u8; 6];
             mac.copy_from_slice(&packet[22..28]);
             Some(ClientRequest::DataRegister {
@@ -385,9 +404,11 @@ struct DsuState {
     clients: HashMap<SocketAddr, Instant>,
     packet_num: u32,
     gamepad: DsuGamepadState,
+    last_gamepad_at: Option<Instant>,
     motion: DsuMotionSample,
     last_accel_bits: Option<[u32; 3]>,
     last_motion_at: Option<Instant>,
+    last_raw_motion_ts_us: Option<u64>,
     motion_ts_us: u64,
 }
 
@@ -398,9 +419,11 @@ impl DsuState {
             clients: HashMap::new(),
             packet_num: 0,
             gamepad: DsuGamepadState::default(),
+            last_gamepad_at: None,
             motion: DsuMotionSample::default(),
             last_accel_bits: None,
             last_motion_at: None,
+            last_raw_motion_ts_us: None,
             motion_ts_us: 0,
         }
     }
@@ -426,14 +449,18 @@ impl DsuState {
     }
 
     fn apply_motion(&mut self, raw: DsuMotionSample, now: Instant) {
+        let canon = |v: f32, limit: f32| {
+            let s = sanitize_f32(v, limit);
+            if s == 0.0 { 0.0 } else { s }
+        };
         let sanitized = DsuMotionSample {
             ts_us: raw.ts_us,
-            ax: sanitize_f32(raw.ax, 16.0),
-            ay: sanitize_f32(raw.ay, 16.0),
-            az: sanitize_f32(raw.az, 16.0),
-            gx: sanitize_f32(raw.gx, 4000.0),
-            gy: sanitize_f32(raw.gy, 4000.0),
-            gz: sanitize_f32(raw.gz, 4000.0),
+            ax: canon(raw.ax, 32.0),
+            ay: canon(raw.ay, 32.0),
+            az: canon(raw.az, 32.0),
+            gx: canon(raw.gx, 4000.0),
+            gy: canon(raw.gy, 4000.0),
+            gz: canon(raw.gz, 4000.0),
         };
         let accel_bits = [
             sanitized.ax.to_bits(),
@@ -444,22 +471,43 @@ impl DsuState {
         // and enforce monotonic non-regression (unless idle > 1 s for client reconnect).
         if self.last_accel_bits != Some(accel_bits) {
             self.last_accel_bits = Some(accel_bits);
-            let candidate_ts = if sanitized.ts_us > 0 {
-                sanitized.ts_us
-            } else {
-                now.duration_since(self.started_at)
-                    .as_micros()
-                    .min(u128::from(u64::MAX)) as u64
-            };
             let reconnected = self
                 .last_motion_at
                 .is_some_and(|prev| now.saturating_duration_since(prev) > Duration::from_secs(1));
+            let host_us = now
+                .duration_since(self.started_at)
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            let candidate_ts = if sanitized.ts_us > 0 {
+                // Detect mismatched clock epochs (e.g. Unix epoch vs monotonic uptime) and fall back cleanly.
+                let epoch_jump = self.last_raw_motion_ts_us.is_some_and(|prev| {
+                    sanitized.ts_us.abs_diff(prev) > 60_000_000 && !reconnected
+                });
+                self.last_raw_motion_ts_us = Some(sanitized.ts_us);
+                if epoch_jump { host_us } else { sanitized.ts_us }
+            } else {
+                self.last_raw_motion_ts_us = None;
+                host_us
+            };
             if self.motion_ts_us == 0 || candidate_ts > self.motion_ts_us || reconnected {
                 self.motion_ts_us = candidate_ts;
             }
         }
         self.last_motion_at = Some(now);
         self.motion = sanitized;
+    }
+
+    fn reset_inputs_neutral(&mut self) {
+        let battery = self.gamepad.battery;
+        self.gamepad = DsuGamepadState {
+            battery,
+            usb: false,
+            ..DsuGamepadState::default()
+        };
+        self.last_gamepad_at = None;
+        self.motion = DsuMotionSample::default();
+        self.last_accel_bits = None;
+        self.last_raw_motion_ts_us = None;
     }
 
     fn next_data_snapshot(
@@ -582,7 +630,11 @@ impl DsuServer {
         };
         if let Some((targets, pkt)) = snapshot {
             for addr in targets {
-                let _ = self.socket.send_to(&pkt, addr);
+                if let Err(err) = self.socket.send_to(&pkt, addr)
+                    && err.kind() == io::ErrorKind::ConnectionReset
+                {
+                    lock_unpoison(&self.state).clients.remove(&addr);
+                }
             }
         }
     }
@@ -595,11 +647,39 @@ impl DsuServer {
             let now = Instant::now();
             let mut st = lock_unpoison(&self.state);
             st.gamepad = pad;
+            st.last_gamepad_at = Some(now);
             st.next_data_snapshot(self.server_id, now, self.client_timeout)
         };
         if let Some((targets, pkt)) = snapshot {
             for addr in targets {
-                let _ = self.socket.send_to(&pkt, addr);
+                if let Err(err) = self.socket.send_to(&pkt, addr)
+                    && err.kind() == io::ErrorKind::ConnectionReset
+                {
+                    lock_unpoison(&self.state).clients.remove(&addr);
+                }
+            }
+        }
+    }
+
+    /// Resets DSU gamepad axes/buttons/motion to neutral (preserving battery level)
+    /// and pushes one neutral snapshot to all active local subscribers.
+    pub fn reset_all(&self) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let snapshot = {
+            let now = Instant::now();
+            let mut st = lock_unpoison(&self.state);
+            st.reset_inputs_neutral();
+            st.next_data_snapshot(self.server_id, now, self.client_timeout)
+        };
+        if let Some((targets, pkt)) = snapshot {
+            for addr in targets {
+                if let Err(err) = self.socket.send_to(&pkt, addr)
+                    && err.kind() == io::ErrorKind::ConnectionReset
+                {
+                    lock_unpoison(&self.state).clients.remove(&addr);
+                }
             }
         }
     }
@@ -675,17 +755,45 @@ fn run_dsu_loop(
                 }
             }
             Err(ref e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
-            }
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::ConnectionReset => {}
             Err(_) => {
                 if closed.load(Ordering::Acquire) {
                     break;
                 }
+                thread::sleep(Duration::from_millis(5));
             }
         }
         let now = Instant::now();
         if now.duration_since(last_prune) >= DSU_EXPIRY_POLL_INTERVAL {
-            lock_unpoison(&state).prune_expired(now, client_timeout);
+            let stale_snapshot = {
+                let mut st = lock_unpoison(&state);
+                st.prune_expired(now, client_timeout);
+                let gamepad_stale = st.last_gamepad_at.is_some_and(|last| {
+                    now.saturating_duration_since(last) >= Duration::from_secs(1)
+                });
+                let non_neutral = st.gamepad.btn != 0
+                    || st.gamepad.lx != 0.0
+                    || st.gamepad.ly != 0.0
+                    || st.gamepad.rx != 0.0
+                    || st.gamepad.ry != 0.0
+                    || st.gamepad.lt != 0.0
+                    || st.gamepad.rt != 0.0
+                    || st.gamepad.dx != 0.0
+                    || st.gamepad.dy != 0.0;
+                if gamepad_stale && non_neutral {
+                    st.reset_inputs_neutral();
+                    st.next_data_snapshot(server_id, now, client_timeout)
+                } else {
+                    None
+                }
+            };
+            if let Some((targets, pkt)) = stale_snapshot {
+                for addr in targets {
+                    let _ = socket.send_to(&pkt, addr);
+                }
+            }
             last_prune = now;
         }
     }
@@ -955,6 +1063,25 @@ mod tests {
             -30.0
         );
 
+        // Verify reset_all clears stuck buttons/axes and emits neutral snapshot.
+        srv.update_gamepad(DsuGamepadState {
+            lx: 1.0,
+            btn: gamepad_buttons::A,
+            battery: Some(77),
+            usb: true,
+            ..DsuGamepadState::default()
+        });
+        let (n, _) = client.recv_from(&mut buf)?;
+        assert_eq!(n, 100);
+        assert_eq!(buf[37] & 0b0100_0000, 0b0100_0000);
+        srv.reset_all();
+        let (n, _) = client.recv_from(&mut buf)?;
+        assert_eq!(n, 100);
+        assert_eq!(buf[37], 0);
+        assert_eq!(buf[40], 128);
+        assert_eq!(buf[23], 2); // usb=false after reset
+        assert_eq!(buf[30], 0x04); // battery 77 preserved
+
         // 5. After timeout expires, client stops receiving updates.
         thread::sleep(Duration::from_millis(220));
         assert!(!srv.has_clients());
@@ -969,6 +1096,19 @@ mod tests {
         });
         client.set_read_timeout(Some(Duration::from_millis(100)))?;
         assert!(client.recv_from(&mut buf).is_err());
+
+        // Strict validation: trailing bytes, out-of-range slot, and bad reg_flags rejected.
+        let mut trailing = build_client_request(1, DSU_MSG_INFO, &[1, 0, 0, 0, 0, 0xFF]);
+        assert!(parse_client_packet(&trailing).is_none());
+        trailing = build_client_request(1, DSU_MSG_INFO, &[1, 0, 0, 0, 4]);
+        assert!(parse_client_packet(&trailing).is_none());
+        let dup = build_client_request(1, DSU_MSG_INFO, &[4, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            parse_client_packet(&dup),
+            Some(ClientRequest::Info(vec![0]))
+        );
+        let bad_flags = build_client_request(1, DSU_MSG_DATA, &[0x80, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(parse_client_packet(&bad_flags).is_none());
 
         srv.close();
         Ok(())

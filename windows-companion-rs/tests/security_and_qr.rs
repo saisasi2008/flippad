@@ -71,7 +71,10 @@ fn encrypted_session_ecdh_aes_gcm_round_trip_and_replay_reject() -> TestResult {
     // Tampered ciphertext must fail authentication tag check
     let mut tampered = phone.encrypt_json(&json!({ "t": "text", "s": "secret" }))?;
     tampered.ct = STANDARD.encode(b"corrupted");
-    assert!(pc.decrypt_envelope(&tampered).is_err());
+    assert_eq!(
+        pc.decrypt_envelope(&tampered),
+        Err(CryptoError::DecryptFailed)
+    );
     Ok(())
 }
 

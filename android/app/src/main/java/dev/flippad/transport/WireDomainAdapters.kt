@@ -7,7 +7,9 @@ import dev.flippad.domain.GamepadState
 import dev.flippad.domain.KeyEventPayload
 import dev.flippad.domain.MacroStep
 import dev.flippad.domain.MouseState
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 internal fun MouseState.toWireMessage(): WireMessage.Mouse = WireMessage.Mouse(
     dx = dx,
@@ -56,17 +58,27 @@ internal suspend fun executeMacroSteps(
                 }
             }
             is MacroStep.Consumer -> {
-                transport.sendConsumer(step.control)
-                delay(interval.coerceAtLeast(18L))
-                transport.sendConsumer(null)
+                try {
+                    transport.sendConsumer(step.control)
+                    delay(interval.coerceAtLeast(18L))
+                } finally {
+                    withContext(NonCancellable) {
+                        transport.sendConsumer(null)
+                    }
+                }
             }
             is MacroStep.DelayMs -> {
                 if (step.millis > 0L) delay(step.millis)
             }
             is MacroStep.MouseClick -> {
-                transport.sendMouse(MouseState(buttons = step.buttonMask))
-                delay(interval.coerceAtLeast(18L))
-                transport.sendMouse(MouseState.IDLE)
+                try {
+                    transport.sendMouse(MouseState(buttons = step.buttonMask))
+                    delay(interval.coerceAtLeast(18L))
+                } finally {
+                    withContext(NonCancellable) {
+                        transport.sendMouse(MouseState.IDLE)
+                    }
+                }
             }
         }
     }

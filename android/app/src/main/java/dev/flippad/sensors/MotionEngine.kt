@@ -12,6 +12,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.view.Display
 import android.view.Surface
+import java.util.Locale
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -118,6 +119,8 @@ class MotionEngine(
 
     @Volatile
     private var activeExtraAccelForDsu = false
+    @Volatile
+    private var gameRotRegistered = false
     private var activeSamplingPeriodUs = 10_000
 
     @Volatile
@@ -385,8 +388,8 @@ class MotionEngine(
             synchronized(stateLock) {
                 if (nextRot != cachedRotation) {
                     cachedRotation = nextRot
-                    // Automatic re-zero on ROTATION_90 <-> ROTATION_270 flips (keeps 3-axis gyro bias!)
-                    resetOrientationLocked()
+                    // Automatic re-zero on ROTATION_90 <-> ROTATION_270 flips waits for stillness (keeps 3-axis bias).
+                    resetOrientationLocked(waitForCalm = true)
                 }
             }
         }
@@ -422,8 +425,8 @@ class MotionEngine(
                         _steeringAngle.value = 0f
                         _steeringAngleDeg.value = 0f
                     }
+                    _sensorHealth.value = SensorHealth.NO_DATA
                 }
-                _sensorHealth.value = SensorHealth.NO_DATA
                 if (emitCalAbort) {
                     calibrationListener?.onCalibrationEvent(CalibrationEvent.MOVED_ABORTED)
                 }
@@ -685,14 +688,16 @@ class MotionEngine(
 
         tieredAimFilter.thresholdDegPerSec = activeSmoothThresholdDegPerSec
         leadPredictor.leadTimeSec = activeLeadCompMs * 0.001f
-        filter.config = filter.config.copy(
-            sensitivity = sensitivity,
-            deadzone = activeDeadzoneDegPerSec,
-            antiDeadzone = activeTiltAntiDeadzone,
-            exponent = activeTiltExponent,
-            invertX = invertX,
-            invertY = invertY,
-        )
+        synchronized(stateLock) {
+            filter.config = filter.config.copy(
+                sensitivity = sensitivity,
+                deadzone = activeDeadzoneDegPerSec,
+                antiDeadzone = activeTiltAntiDeadzone,
+                exponent = activeTiltExponent,
+                invertX = invertX,
+                invertY = invertY,
+            )
+        }
     }
 
     /**
@@ -746,6 +751,7 @@ class MotionEngine(
             var anyRegistered = false
             var extraAccelRegistered = false
             var useVqfTilt = false
+            var rotVecRegistered = false
 
             fun registerSafe(sensor: Sensor, requestedPeriodUs: Int): Boolean = try {
                 mgr.registerListener(this, sensor, requestedPeriodUs, 0, handler)
@@ -767,15 +773,19 @@ class MotionEngine(
                                 if (accOk) {
                                     useVqfTilt = true
                                 } else if (gameRotSensor != null) {
-                                    registerSafe(gameRotSensor, period)
+                                    rotVecRegistered = registerSafe(gameRotSensor, period)
                                 }
                             } else {
-                                val attSensor = gameRotSensor ?: rawAcc
-                                if (attSensor != null) {
-                                    val attPeriod = if (wantTilt) period else 16_000
-                                    registerSafe(attSensor, attPeriod)
+                                val attPeriod = if (wantTilt) period else 16_000
+                                if (gameRotSensor != null) {
+                                    rotVecRegistered = registerSafe(gameRotSensor, attPeriod)
+                                    if (!rotVecRegistered && rawAcc != null) {
+                                        registerSafe(rawAcc, attPeriod)
+                                    }
+                                } else if (rawAcc != null) {
+                                    registerSafe(rawAcc, attPeriod)
                                 }
-                                if (motionSampleListener != null && gameRotSensor != null && rawAcc != null) {
+                                if (motionSampleListener != null && rotVecRegistered && rawAcc != null) {
                                     extraAccelRegistered = registerSafe(rawAcc, period)
                                 }
                             }
@@ -786,6 +796,7 @@ class MotionEngine(
                         if (!ok) {
                             primaryOk = false
                         } else {
+                            rotVecRegistered = true
                             anyRegistered = true
                             if (motionSampleListener != null) {
                                 val extra = accelSensor ?: gravitySensor
@@ -808,7 +819,12 @@ class MotionEngine(
                         if (aOk) mgr.unregisterListener(this, rawAcc)
                         val fallback = gameRotSensor ?: rawAcc
                         val fOk = registerSafe(fallback, period)
-                        if (!fOk) primaryOk = false else anyRegistered = true
+                        if (!fOk) {
+                            primaryOk = false
+                        } else {
+                            anyRegistered = true
+                            rotVecRegistered = (fallback === gameRotSensor)
+                        }
                     } else {
                         useVqfTilt = true
                         anyRegistered = true
@@ -817,7 +833,12 @@ class MotionEngine(
                     val tiltSensor = gameRotSensor ?: rawAcc
                     if (tiltSensor != null) {
                         val ok = registerSafe(tiltSensor, period)
-                        if (!ok) primaryOk = false else anyRegistered = true
+                        if (!ok) {
+                            primaryOk = false
+                        } else {
+                            anyRegistered = true
+                            rotVecRegistered = (tiltSensor === gameRotSensor)
+                        }
                     } else {
                         primaryOk = false
                     }
@@ -830,6 +851,7 @@ class MotionEngine(
                 activeTiltSteering = false
                 activeVqfTilt = false
                 activeExtraAccelForDsu = false
+                gameRotRegistered = false
                 _isRunning.value = false
                 currentSteeringValue = 0f
                 currentSteeringDegValue = 0f
@@ -843,6 +865,7 @@ class MotionEngine(
             activeTiltSteering = wantTilt
             activeVqfTilt = useVqfTilt
             activeExtraAccelForDsu = extraAccelRegistered
+            gameRotRegistered = rotVecRegistered
             val nowMs = SystemClock.elapsedRealtime()
             lastGyroEventMs = if ((wantAirMouse || useVqfTilt) && hardwareGyro != null) nowMs else 0L
             lastAttitudeEventMs = if (wantTilt || (wantAirMouse && hardwareGyro == null)) nowMs else 0L
@@ -866,6 +889,7 @@ class MotionEngine(
             activeTiltSteering = false
             activeVqfTilt = false
             activeExtraAccelForDsu = false
+            gameRotRegistered = false
             _isRunning.value = false
             lastGyroEventMs = 0L
             lastAttitudeEventMs = 0L
@@ -1023,7 +1047,7 @@ class MotionEngine(
         hasPendingSample = false
     }
 
-    private fun resetOrientationLocked() {
+    private fun resetOrientationLocked(waitForCalm: Boolean = false) {
         hasRefQuat = false
         hasPrevQuat = false
         hasGravZero = false
@@ -1034,7 +1058,7 @@ class MotionEngine(
         lastSteerFilterTsNs = 0L
         emaGyroFsHz = 200f
         dRotAccX = 0f; dRotAccY = 0f; dRotAccZ = 0f
-        neutralCapturePending = false
+        neutralCapturePending = waitForCalm
         neutralCaptureStartNs = 0L
         neutralSumGx = 0.0; neutralSumGy = 0.0; neutralSumGz = 0.0
         neutralSumQw = 0.0; neutralSumQx = 0.0; neutralSumQy = 0.0; neutralSumQz = 0.0
@@ -1091,6 +1115,7 @@ class MotionEngine(
     }
 
     override fun onSensorChanged(event: SensorEvent) {
+        if (!_isRunning.value) return
         val nowMs = SystemClock.elapsedRealtime()
         val emitDegX: Float
         val emitDegY: Float
@@ -1107,6 +1132,7 @@ class MotionEngine(
         val sGz: Float
         var calEvent: CalibrationEvent? = null
         synchronized(stateLock) {
+            if (!_isRunning.value) return
             when (event.sensor.type) {
                 Sensor.TYPE_GYROSCOPE, Sensor.TYPE_GYROSCOPE_UNCALIBRATED -> {
                     lastGyroEventMs = nowMs
@@ -1265,10 +1291,12 @@ class MotionEngine(
         val calGx = compGx - gyroBiasDev[0]
         val calGy = compGy - gyroBiasDev[1]
         val calGz = compGz - gyroBiasDev[2]
-        if (!activeVqfTilt) {
+        if (!activeVqfTilt && activeTiltSteering && accelSensor != null) {
             dRotAccX += calGx * dt
             dRotAccY += calGy * dt
             dRotAccZ += calGz * dt
+        } else {
+            dRotAccX = 0f; dRotAccY = 0f; dRotAccZ = 0f
         }
 
         val axMs2 = if (hasLiveAccelSample) lastDevAxMs2 else devGravX * ShoeGlrtDetector.STANDARD_GRAVITY
@@ -1743,8 +1771,8 @@ class MotionEngine(
             gz = vz / norm
         }
 
-        // If TYPE_GAME_ROTATION_VECTOR is present, let it own gravity/steering; accel still feeds SHOE/DSU
-        if (gameRotSensor != null) return
+        // If TYPE_GAME_ROTATION_VECTOR is actively registered, let it own gravity/steering; accel still feeds SHOE/DSU
+        if (gameRotRegistered) return
 
         devGravX = gx
         devGravY = gy
@@ -1899,7 +1927,7 @@ class MotionEngine(
             hasUncalGyro: Boolean,
             hasRotVec: Boolean,
         ): Boolean {
-            val nameVendor = "$name $vendor".lowercase()
+            val nameVendor = "$name $vendor".lowercase(Locale.ROOT)
             if (nameVendor.contains("pseudo") ||
                 nameVendor.contains("virtual") ||
                 nameVendor.contains("dummy") ||

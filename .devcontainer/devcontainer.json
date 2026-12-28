@@ -1,10 +1,8 @@
 {
-  "name": "FlipPad Cloud Dev (Android 35 + Node 22)",
-  "image": "mcr.microsoft.com/devcontainers/java:1-17-bullseye",
+  "name": "FlipPad Cloud Dev (Android 35 + Rust)",
+  "image": "mcr.microsoft.com/devcontainers/java:1-17-bookworm",
   "features": {
-    "ghcr.io/devcontainers/features/node:1": {
-      "version": "22"
-    },
+    "ghcr.io/devcontainers/features/rust:1": {},
     "ghcr.io/devcontainers/features/github-cli:1": {}
   },
   "containerEnv": {
@@ -12,18 +10,20 @@
     "ANDROID_SDK_ROOT": "/usr/local/android-sdk",
     "PATH": "${containerEnv:PATH}:/usr/local/android-sdk/cmdline-tools/latest/bin:/usr/local/android-sdk/platform-tools:/home/vscode/.local/bin"
   },
-  "forwardPorts": [37284, 37285],
+  "forwardPorts": [37284, 37285, 37286, 26760],
   "portsAttributes": {
     "37284": { "label": "FlipPad Wire Protocol" },
-    "37285": { "label": "FlipPad Browser Web UI" }
+    "37285": { "label": "FlipPad Browser Web UI (HTTP)" },
+    "37286": { "label": "FlipPad Browser Web UI (HTTPS/WSS)" },
+    "26760": { "label": "FlipPad Cemuhook DSU (loopback)" }
   },
   "customizations": {
     "vscode": {
       "extensions": [
         "fwcd.kotlin",
         "vscjava.vscode-gradle",
+        "rust-lang.rust-analyzer",
         "GitHub.vscode-pull-request-github",
-        "GitHub.copilot",
         "eamodio.gitlens",
         "redhat.vscode-yaml"
       ],

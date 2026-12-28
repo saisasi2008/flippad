@@ -4,6 +4,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.exp
@@ -56,12 +57,16 @@ class KeySoundSynth(
         // Drop overlapping clicks instead of queueing a multi-second sleep backlog during rapid typing
         if (!playing.compareAndSet(false, true)) return
 
-        executor.execute {
-            try {
-                if (!released.get()) playBuffer(pcm)
-            } finally {
-                playing.set(false)
+        try {
+            executor.execute {
+                try {
+                    if (!released.get()) playBuffer(pcm)
+                } finally {
+                    playing.set(false)
+                }
             }
+        } catch (_: RejectedExecutionException) {
+            playing.set(false)
         }
     }
 
@@ -74,6 +79,11 @@ class KeySoundSynth(
         var track: AudioTrack? = null
         try {
             val byteSize = samples.size * 2
+            val minBuf = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(256)
             track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -89,13 +99,14 @@ class KeySoundSynth(
                         .build()
                 )
                 .setTransferMode(AudioTrack.MODE_STATIC)
-                .setBufferSizeInBytes(byteSize.coerceAtLeast(256))
+                .setBufferSizeInBytes(maxOf(byteSize, minBuf))
                 .build()
 
             if (track.state != AudioTrack.STATE_INITIALIZED) return
-            track.write(samples, 0, samples.size)
+            val written = track.write(samples, 0, samples.size)
+            if (written <= 0) return
             track.play()
-            val durationMs = (samples.size * 1000L) / sampleRate + 12L
+            val durationMs = (written * 1000L) / sampleRate + 12L
             Thread.sleep(durationMs)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()

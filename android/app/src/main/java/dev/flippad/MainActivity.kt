@@ -171,7 +171,7 @@ class MainActivity : ComponentActivity() {
             }
             Intent.ACTION_SEND -> {
                 if (incoming.type == "text/plain") {
-                    val shared = incoming.getStringExtra(Intent.EXTRA_TEXT).orEmpty().trim()
+                    val shared = incoming.getStringExtra(Intent.EXTRA_TEXT).orEmpty().take(4_000).trim()
                     if (shared.isNotEmpty()) {
                         viewModel.requestSharedText(shared)
                     }
@@ -193,14 +193,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestInitialRuntimePermissionsIfNeeded() {
-        val needed = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val permPrefs = getSharedPreferences("flippad_runtime_flags", MODE_PRIVATE)
+            if (permPrefs.getBoolean("notif_perm_requested", false)) return
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                needed.add(Manifest.permission.POST_NOTIFICATIONS)
+                permPrefs.edit().putBoolean("notif_perm_requested", true).apply()
+                permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
             }
-        }
-        if (needed.isNotEmpty()) {
-            permissionLauncher.launch(needed.toTypedArray())
         }
     }
 
@@ -210,7 +209,7 @@ class MainActivity : ComponentActivity() {
             permissionLauncher.launch(btPerms)
         } else {
             viewModel.refreshBluetoothState()
-            viewModel.showMessage("BT permissions granted (API 30)")
+            viewModel.showMessage(getString(R.string.bt_perms_granted_legacy))
         }
     }
 
@@ -221,7 +220,7 @@ class MainActivity : ComponentActivity() {
         } catch (se: SecurityException) {
             requestBluetoothPermissions()
         } catch (t: Throwable) {
-            viewModel.showMessage("Discoverable error: ${t.message ?: "unavailable"}")
+            viewModel.showMessage(getString(R.string.bt_discoverable_error, t.message ?: getString(R.string.unavailable)))
         }
     }
 }

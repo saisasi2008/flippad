@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.Cable
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -32,13 +33,17 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -48,14 +53,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -74,6 +83,7 @@ import dev.flippad.sensors.MotionEngine
 import dev.flippad.transport.DiscoveredHost
 import dev.flippad.transport.PendingPairApproval
 import dev.flippad.transport.UsbSubMode
+import dev.flippad.transport.WakeOnLan
 import dev.flippad.ui.components.CeramicPanel
 import dev.flippad.ui.components.DomedLedJewel
 import dev.flippad.ui.components.DotMatrixVuColumn
@@ -87,6 +97,22 @@ import dev.flippad.ui.theme.FlipPadColors
 import dev.flippad.ui.theme.HankenGroteskFamily
 import dev.flippad.ui.theme.RedHatMonoFamily
 import dev.flippad.updater.UpdateState
+import kotlinx.coroutines.delay
+
+private val redactIpv4Regex = Regex("""\b\d{1,3}(?:\.\d{1,3}){3}\b""")
+private val redactMacRegex = Regex("""\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b""")
+private val redactFpRegex = Regex("""\b(?:[0-9A-Fa-f]{2}:){7,}[0-9A-Fa-f]{2}\b""")
+private val redactVerifyCodeRegex = Regex("""(?i)(code\s*[=:]\s*)[0-9A-F]{4}-?[0-9A-F]{4}""")
+private val hostTokenRegex = Regex("""^[A-Za-z0-9._:\-\[\]]+$""")
+
+private fun redactDiagnosticsLog(lines: List<String>): String =
+    lines.joinToString("\n") { line ->
+        line
+            .replace(redactVerifyCodeRegex, "$1[REDACTED]")
+            .replace(redactFpRegex, "[FP-REDACTED]")
+            .replace(redactMacRegex, "[MAC-REDACTED]")
+            .replace(redactIpv4Regex, "[IP-REDACTED]")
+    }
 
 /**
  * Streamlined `meris lvx` Link screen — strictly Transport, Pairing/Verify Code,
@@ -155,6 +181,18 @@ fun LinkScreen(
     var logExpanded by remember { mutableStateOf(false) }
     var btHelpExpanded by remember { mutableStateOf(false) }
     var manualWifiExpanded by remember { mutableStateOf(false) }
+    var pendingDeleteProfile by remember { mutableStateOf<HostProfile?>(null) }
+    var pendingSwitchMode by remember { mutableStateOf<TransportMode?>(null) }
+    var approvalRemainingSec by remember(pendingApproval?.verifyCode) {
+        mutableIntStateOf(pendingApproval?.timeoutSec ?: 0)
+    }
+
+    LaunchedEffect(pendingApproval?.verifyCode, approvalRemainingSec) {
+        if (pendingApproval != null && approvalRemainingSec > 0) {
+            delay(1_000L)
+            approvalRemainingSec -= 1
+        }
+    }
 
     val statusColorCeramic = when (status.state) {
         LinkState.CONNECTED -> FlipPadColors.StatusOkCeramic
@@ -263,7 +301,13 @@ fun LinkScreen(
                     sub = "no pc app",
                     icon = Icons.Rounded.Bluetooth,
                     selected = activeMode == TransportMode.BLUETOOTH_HID,
-                    onClick = { onSwitchMode(TransportMode.BLUETOOTH_HID) },
+                    onClick = {
+                        if (activeMode != TransportMode.BLUETOOTH_HID && status.state == LinkState.CONNECTED) {
+                            pendingSwitchMode = TransportMode.BLUETOOTH_HID
+                        } else {
+                            onSwitchMode(TransportMode.BLUETOOTH_HID)
+                        }
+                    },
                     modifier = Modifier.weight(1f),
                 )
                 TransportModeCard(
@@ -271,15 +315,27 @@ fun LinkScreen(
                     sub = "lan / ts",
                     icon = Icons.Rounded.Wifi,
                     selected = activeMode == TransportMode.WIFI_UDP,
-                    onClick = { onSwitchMode(TransportMode.WIFI_UDP) },
+                    onClick = {
+                        if (activeMode != TransportMode.WIFI_UDP && status.state == LinkState.CONNECTED) {
+                            pendingSwitchMode = TransportMode.WIFI_UDP
+                        } else {
+                            onSwitchMode(TransportMode.WIFI_UDP)
+                        }
+                    },
                     modifier = Modifier.weight(1f),
                 )
                 TransportModeCard(
-                    label = "USB ADB",
-                    sub = "wired",
+                    label = "USB",
+                    sub = if (usbSubMode == UsbSubMode.AOA) "aoa" else "adb",
                     icon = Icons.Rounded.Cable,
                     selected = activeMode == TransportMode.USB_ADB,
-                    onClick = { onSwitchMode(TransportMode.USB_ADB) },
+                    onClick = {
+                        if (activeMode != TransportMode.USB_ADB && status.state == LinkState.CONNECTED) {
+                            pendingSwitchMode = TransportMode.USB_ADB
+                        } else {
+                            onSwitchMode(TransportMode.USB_ADB)
+                        }
+                    },
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -411,9 +467,15 @@ fun LinkScreen(
                         TactileButton(
                             label = "PAIR NEW PC (120s)",
                             enamelFill = true,
-                            onClick = onMakeBtDiscoverable,
+                            onClick = {
+                                if (!btHasPermission) {
+                                    onRequestBtPermission()
+                                } else {
+                                    onMakeBtDiscoverable()
+                                }
+                            },
                             hapticsEnabled = settings.hapticsEnabled,
-                            height = 44.dp,
+                            height = 48.dp,
                             fontSize = 10.5.sp,
                             modifier = Modifier.weight(1f),
                         )
@@ -422,7 +484,7 @@ fun LinkScreen(
                             icon = Icons.Rounded.Refresh,
                             onClick = onRefreshBonded,
                             hapticsEnabled = settings.hapticsEnabled,
-                            height = 44.dp,
+                            height = 48.dp,
                             contentDescriptionOverride = "Refresh paired Bluetooth devices",
                             modifier = Modifier.width(48.dp),
                         )
@@ -432,8 +494,12 @@ fun LinkScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 40.dp)
-                            .clickable { btHelpExpanded = !btHelpExpanded }
+                            .heightIn(min = 48.dp)
+                            .semantics {
+                                role = Role.Button
+                                stateDescription = if (btHelpExpanded) "Expanded" else "Collapsed"
+                            }
+                            .clickable(role = Role.Button) { btHelpExpanded = !btHelpExpanded }
                             .padding(vertical = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
@@ -447,7 +513,7 @@ fun LinkScreen(
                         )
                         Icon(
                             imageVector = if (btHelpExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = "Toggle Bluetooth troubleshooting",
+                            contentDescription = null,
                             tint = FlipPadColors.InkSecondary,
                             modifier = Modifier.size(18.dp),
                         )
@@ -543,7 +609,9 @@ fun LinkScreen(
                             Column(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .semantics { liveRegion = LiveRegionMode.Assertive },
                             ) {
                                 Text(
                                     text = "approve on ${pendingApproval.hostName.lowercase()}",
@@ -553,7 +621,7 @@ fun LinkScreen(
                                     fontSize = 13.sp,
                                 )
                                 Text(
-                                    text = "Click Allow on your PC window and confirm code:",
+                                    text = "Click Allow on your PC window and confirm code (${approvalRemainingSec}s left):",
                                     color = FlipPadColors.OledInkSecondary,
                                     fontFamily = HankenGroteskFamily,
                                     fontSize = 11.5.sp,
@@ -709,8 +777,8 @@ fun LinkScreen(
                                             modifier = Modifier.width(62.dp),
                                         )
                                         IconButton(
-                                            onClick = { onDeleteHostProfile(profile.id) },
-                                            modifier = Modifier.size(40.dp),
+                                            onClick = { pendingDeleteProfile = profile },
+                                            modifier = Modifier.size(48.dp),
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Rounded.DeleteOutline,
@@ -729,8 +797,12 @@ fun LinkScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 40.dp)
-                            .clickable { manualWifiExpanded = !manualWifiExpanded }
+                            .heightIn(min = 48.dp)
+                            .semantics {
+                                role = Role.Button
+                                stateDescription = if (manualWifiExpanded) "Expanded" else "Collapsed"
+                            }
+                            .clickable(role = Role.Button) { manualWifiExpanded = !manualWifiExpanded }
                             .padding(vertical = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
@@ -744,37 +816,66 @@ fun LinkScreen(
                         )
                         Icon(
                             imageVector = if (manualWifiExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = "Toggle manual IP fields",
+                            contentDescription = null,
                             tint = FlipPadColors.InkSecondary,
                             modifier = Modifier.size(18.dp),
                         )
                     }
                     AnimatedVisibility(visible = manualWifiExpanded) {
+                        val parsedPort = wifiPortDraft.trim().toIntOrNull()
+                        val portInvalid = wifiPortDraft.isNotBlank() && (parsedPort == null || parsedPort !in 1..65535)
+                        val hostTrimmed = wifiHostDraft.trim().ifEmpty { tailscaleDraft.trim() }
+                        val hostInvalid = hostTrimmed.isNotEmpty() && !hostTokenRegex.matches(hostTrimmed)
                         Column(modifier = Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            HardwareTextField("LAN IP (e.g. 192.168.1.42)", wifiHostDraft, { wifiHostDraft = it }, Modifier.fillMaxWidth())
-                            HardwareTextField("Tailscale IP (100.x.y.z)", tailscaleDraft, { tailscaleDraft = it }, Modifier.fillMaxWidth())
+                            HardwareTextField("LAN IP (e.g. 192.168.1.42)", wifiHostDraft, { wifiHostDraft = it }, Modifier.fillMaxWidth(), isError = wifiHostDraft.isNotBlank() && !hostTokenRegex.matches(wifiHostDraft.trim()))
+                            HardwareTextField("Tailscale IP (100.x.y.z)", tailscaleDraft, { tailscaleDraft = it }, Modifier.fillMaxWidth(), isError = tailscaleDraft.isNotBlank() && !hostTokenRegex.matches(tailscaleDraft.trim()))
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 HardwareTextField(
-                                    "Port",
+                                    "Port (1-65535)",
                                     wifiPortDraft,
                                     { wifiPortDraft = it },
                                     Modifier.weight(1f),
                                     keyboardType = KeyboardType.Number,
+                                    isError = portInvalid,
                                 )
                                 HardwareTextField(
                                     "PIN (optional)",
                                     pinDraft,
                                     { pinDraft = it },
                                     Modifier.weight(1f),
-                                    keyboardType = KeyboardType.Number,
+                                    keyboardType = KeyboardType.NumberPassword,
+                                    isPassword = true,
+                                )
+                            }
+                            if (portInvalid) {
+                                Text(
+                                    text = "Port must be between 1 and 65535.",
+                                    color = FlipPadColors.StatusErrCeramic,
+                                    fontFamily = RedHatMonoFamily,
+                                    fontSize = 10.5.sp,
+                                )
+                            }
+                            if (hostInvalid) {
+                                Text(
+                                    text = "Enter a valid IP address or hostname.",
+                                    color = FlipPadColors.StatusErrCeramic,
+                                    fontFamily = RedHatMonoFamily,
+                                    fontSize = 10.5.sp,
                                 )
                             }
                             TactileButton(
                                 label = "CONNECT MANUAL IP",
                                 enamelFill = true,
                                 onClick = {
-                                    val portInt = wifiPortDraft.toIntOrNull()?.coerceIn(1, 65535) ?: 37284
-                                    val host = wifiHostDraft.trim().ifEmpty { tailscaleDraft.trim() }
+                                    if (portInvalid) {
+                                        onShowMessage("Port must be 1–65535")
+                                        return@TactileButton
+                                    }
+                                    if (hostInvalid || hostTrimmed.isEmpty()) {
+                                        onShowMessage("Enter a valid LAN or Tailscale IP")
+                                        return@TactileButton
+                                    }
+                                    val portInt = parsedPort ?: 37284
                                     onUpdateSettings {
                                         it.copy(
                                             savedWifiHost = wifiHostDraft.trim(),
@@ -783,10 +884,10 @@ fun LinkScreen(
                                             savedPin = pinDraft.trim(),
                                         )
                                     }
-                                    if (host.isNotEmpty()) onConnect("$host:$portInt") else onShowMessage("Enter a LAN or Tailscale IP")
+                                    onConnect("$hostTrimmed:$portInt")
                                 },
                                 hapticsEnabled = settings.hapticsEnabled,
-                                height = 42.dp,
+                                height = 48.dp,
                                 fontSize = 10.5.sp,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -897,6 +998,7 @@ fun LinkScreen(
             title = "wake-on-lan",
             trailing = { MicroBadge(text = "UDP :9", textColor = FlipPadColors.StatusCyanCeramic) },
         ) {
+            val macInvalid = wolMacDraft.isNotBlank() && WakeOnLan.parseMacBytes(wolMacDraft) == null
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -907,53 +1009,170 @@ fun LinkScreen(
                     value = wolMacDraft,
                     onValueChange = { wolMacDraft = it },
                     modifier = Modifier.weight(1.4f),
+                    isError = macInvalid,
                 )
                 TactileButton(
                     label = "WAKE PC",
                     active = true,
-                    onClick = { onSendWol(wolMacDraft) },
+                    onClick = {
+                        if (WakeOnLan.parseMacBytes(wolMacDraft) == null) {
+                            onShowMessage("Enter a valid MAC (AA:BB:CC:DD:EE:FF)")
+                        } else {
+                            onSendWol(wolMacDraft)
+                        }
+                    },
                     hapticsEnabled = settings.hapticsEnabled,
                     height = 50.dp,
                     fontSize = 10.5.sp,
                     modifier = Modifier.weight(0.75f),
                 )
             }
+            if (macInvalid) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Format: AA:BB:CC:DD:EE:FF (LAN broadcast only).",
+                    color = FlipPadColors.StatusErrCeramic,
+                    fontFamily = RedHatMonoFamily,
+                    fontSize = 10.5.sp,
+                )
+            }
         }
 
-        // Clean redirect card to dedicated Settings screen (all preferences live there!)
+        // Quick status & controls using all passed sensor/audio/update callbacks
         CeramicPanel(
-            title = "instrument settings",
+            title = "instrument status & quick tools",
             trailing = {
-                Icon(
-                    imageVector = Icons.Rounded.Settings,
-                    contentDescription = "Settings icon",
-                    tint = FlipPadColors.InkMuted,
-                    modifier = Modifier.size(16.dp),
+                MicroBadge(
+                    text = "${sensorKind.label} • ${sensorHealth.label}",
+                    textColor = if (sensorHealth == MotionEngine.SensorHealth.OK) FlipPadColors.StatusOkCeramic else FlipPadColors.StatusWarnCeramic,
                 )
             },
         ) {
+            Text(
+                text = "Air-mouse: ${if (airMouseAvailable) "ready" else "n/a"} • Tilt steer: ${if (tiltSteeringAvailable) "ready" else "n/a"} • Gyro mode: ${settings.gamepadGyroMode.label}",
+                color = FlipPadColors.InkSecondary,
+                fontFamily = RedHatMonoFamily,
+                fontSize = 10.5.sp,
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                TactileButton(
+                    label = "CAL",
+                    onClick = onCalibrateGyro,
+                    hapticsEnabled = settings.hapticsEnabled,
+                    height = 44.dp,
+                    fontSize = 10.5.sp,
+                    contentDescriptionOverride = "Calibrate gyroscope",
+                    modifier = Modifier.weight(1f),
+                )
+                TactileButton(
+                    label = "ZERO",
+                    onClick = onResetGyroBias,
+                    hapticsEnabled = settings.hapticsEnabled,
+                    height = 44.dp,
+                    fontSize = 10.5.sp,
+                    contentDescriptionOverride = "Reset gyro bias",
+                    modifier = Modifier.weight(1f),
+                )
+                TactileButton(
+                    label = "MODE",
+                    onClick = {
+                        val entries = GamepadGyroMode.entries
+                        val next = entries[(settings.gamepadGyroMode.ordinal + 1) % entries.size]
+                        onChangeGamepadGyroMode(next)
+                    },
+                    hapticsEnabled = settings.hapticsEnabled,
+                    height = 44.dp,
+                    fontSize = 10.5.sp,
+                    contentDescriptionOverride = "Cycle gamepad gyro mode",
+                    modifier = Modifier.weight(1f),
+                )
+                TactileButton(
+                    label = "CHIME",
+                    onClick = { onPreviewSound(settings.soundProfile) },
+                    hapticsEnabled = settings.hapticsEnabled,
+                    height = 44.dp,
+                    fontSize = 10.5.sp,
+                    contentDescriptionOverride = "Preview switch sound",
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            val updLabel = when (updateState) {
+                UpdateState.Idle -> "UPDATES: IDLE"
+                UpdateState.Checking -> "CHECKING…"
+                is UpdateState.UpToDate -> "UP TO DATE"
+                is UpdateState.Available -> "UPDATE v${updateState.release.version}"
+                is UpdateState.Downloading -> "DOWNLOADING…"
+                is UpdateState.Verifying -> "VERIFYING…"
+                is UpdateState.Countdown -> "INSTALL IN ${updateState.secondsRemaining}s"
+                is UpdateState.Ready -> "READY TO INSTALL"
+                is UpdateState.NeedsPermission -> "ALLOW INSTALLS"
+                is UpdateState.Error -> "UPDATE ERROR"
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = updLabel,
+                    color = FlipPadColors.InkSecondary,
+                    fontFamily = RedHatMonoFamily,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TactileButton(
+                    label = "MODE: ${settings.updateMode.name.take(4)}",
+                    onClick = {
+                        val entries = UpdateMode.entries
+                        val next = entries[(settings.updateMode.ordinal + 1) % entries.size]
+                        onSetUpdateMode(next)
+                    },
+                    hapticsEnabled = settings.hapticsEnabled,
+                    height = 40.dp,
+                    fontSize = 10.sp,
+                    contentDescriptionOverride = "Cycle update mode",
+                    modifier = Modifier.width(92.dp),
+                )
+                when (updateState) {
+                    is UpdateState.Available -> TactileButton("GET", onDownloadAndInstallUpdate, Modifier.width(64.dp), enamelFill = true, hapticsEnabled = settings.hapticsEnabled, height = 40.dp, fontSize = 10.sp)
+                    is UpdateState.Downloading, is UpdateState.Verifying, is UpdateState.Countdown -> TactileButton("STOP", onCancelUpdate, Modifier.width(64.dp), active = true, hapticsEnabled = settings.hapticsEnabled, height = 40.dp, fontSize = 10.sp)
+                    is UpdateState.Ready -> TactileButton("INST", onInstallReadyUpdate, Modifier.width(64.dp), enamelFill = true, hapticsEnabled = settings.hapticsEnabled, height = 40.dp, fontSize = 10.sp)
+                    is UpdateState.NeedsPermission -> TactileButton("PERM", onOpenInstallPermission, Modifier.width(64.dp), enamelFill = true, hapticsEnabled = settings.hapticsEnabled, height = 40.dp, fontSize = 10.sp)
+                    else -> TactileButton("CHK", onCheckForUpdates, Modifier.width(64.dp), hapticsEnabled = settings.hapticsEnabled, height = 40.dp, fontSize = 10.sp)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = "Gyro, racing presets, sensitivity, sound, OLED dim & updates.",
-                    color = FlipPadColors.InkSecondary,
-                    fontFamily = HankenGroteskFamily,
-                    fontSize = 12.sp,
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 10.dp),
+                TactileButton(
+                    label = "OLED",
+                    icon = Icons.Rounded.DarkMode,
+                    active = settings.oledDimMode,
+                    onClick = onTriggerOledDim,
+                    hapticsEnabled = settings.hapticsEnabled,
+                    height = 48.dp,
+                    fontSize = 10.5.sp,
+                    contentDescriptionOverride = "Enable OLED ultra-dim mode",
+                    modifier = Modifier.weight(1f),
                 )
                 TactileButton(
                     label = "SETTINGS",
                     icon = Icons.Rounded.Settings,
                     onClick = onOpenSettings,
                     hapticsEnabled = settings.hapticsEnabled,
-                    height = 42.dp,
+                    height = 48.dp,
                     fontSize = 10.5.sp,
-                    modifier = Modifier.width(114.dp),
+                    modifier = Modifier.weight(1.3f),
                 )
             }
         }
@@ -965,21 +1184,21 @@ fun LinkScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = {
-                            clipboard.setText(AnnotatedString(diagnosticsLog.joinToString("\n")))
-                            onShowMessage("Copied ${diagnosticsLog.size} log lines")
+                            clipboard.setText(AnnotatedString(redactDiagnosticsLog(diagnosticsLog)))
+                            onShowMessage("Copied ${diagnosticsLog.size} redacted log lines")
                         },
-                        modifier = Modifier.size(40.dp),
+                        modifier = Modifier.size(48.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = "Copy diagnostics log",
+                            contentDescription = "Copy redacted diagnostics log",
                             tint = FlipPadColors.InkSecondary,
                             modifier = Modifier.size(18.dp),
                         )
                     }
                     IconButton(
                         onClick = onClearLog,
-                        modifier = Modifier.size(40.dp),
+                        modifier = Modifier.size(48.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.DeleteOutline,
@@ -990,11 +1209,11 @@ fun LinkScreen(
                     }
                     IconButton(
                         onClick = { logExpanded = !logExpanded },
-                        modifier = Modifier.size(40.dp),
+                        modifier = Modifier.size(48.dp),
                     ) {
                         Icon(
                             imageVector = if (logExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = "Toggle diagnostics log",
+                            contentDescription = if (logExpanded) "Collapse diagnostics log" else "Expand diagnostics log",
                             tint = FlipPadColors.AmberInkCeramic,
                             modifier = Modifier.size(20.dp),
                         )
@@ -1026,11 +1245,142 @@ fun LinkScreen(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 36.dp)
                         .clickable { logExpanded = true }
                         .padding(vertical = 4.dp),
                 )
             }
         }
+    }
+
+    pendingDeleteProfile?.let { profile ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteProfile = null },
+            containerColor = FlipPadColors.Ceramic,
+            titleContentColor = FlipPadColors.InkPrimary,
+            textContentColor = FlipPadColors.InkSecondary,
+            title = {
+                Text("Forget \"${profile.name}\"?", fontFamily = HankenGroteskFamily, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            },
+            text = {
+                Text(
+                    "Removing this saved PC deletes its pinned fingerprint and saved auth token. You will need to pair again next time.",
+                    fontFamily = HankenGroteskFamily,
+                    fontSize = 12.5.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteProfile = null
+                        onDeleteHostProfile(profile.id)
+                    },
+                ) {
+                    Text("FORGET", color = FlipPadColors.StatusErrCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteProfile = null }) {
+                    Text("CANCEL", color = FlipPadColors.InkSecondary, fontFamily = HankenGroteskFamily)
+                }
+            },
+        )
+    }
+
+    pendingSwitchMode?.let { nextMode ->
+        AlertDialog(
+            onDismissRequest = { pendingSwitchMode = null },
+            containerColor = FlipPadColors.Ceramic,
+            titleContentColor = FlipPadColors.InkPrimary,
+            textContentColor = FlipPadColors.InkSecondary,
+            title = {
+                Text("Switch transport?", fontFamily = HankenGroteskFamily, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            },
+            text = {
+                Text(
+                    "Switching to ${nextMode.name.replace('_', ' ')} will disconnect the active session.",
+                    fontFamily = HankenGroteskFamily,
+                    fontSize = 12.5.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingSwitchMode = null
+                        onSwitchMode(nextMode)
+                    },
+                ) {
+                    Text("SWITCH", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingSwitchMode = null }) {
+                    Text("CANCEL", color = FlipPadColors.InkSecondary, fontFamily = HankenGroteskFamily)
+                }
+            },
+        )
+    }
+
+    if (pendingApproval != null) {
+        val codeValid = pendingApproval.verifyCode.isNotBlank()
+        AlertDialog(
+            onDismissRequest = { /* Require explicit Cancel to avoid accidental pairing abort */ },
+            containerColor = FlipPadColors.OledBg,
+            titleContentColor = FlipPadColors.OledAmber,
+            textContentColor = FlipPadColors.OledInkSecondary,
+            title = {
+                Text(
+                    text = "Pair with ${pendingApproval.hostName}?",
+                    fontFamily = HankenGroteskFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 16.sp,
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { liveRegion = LiveRegionMode.Assertive },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (codeValid) {
+                        Text(
+                            text = "Confirm this code matches your PC window, then click Allow on the PC (${approvalRemainingSec}s left):",
+                            fontFamily = HankenGroteskFamily,
+                            fontSize = 12.sp,
+                        )
+                        Text(
+                            text = pendingApproval.verifyCode,
+                            color = FlipPadColors.OledInk,
+                            fontFamily = RedHatMonoFamily,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 28.sp,
+                            letterSpacing = 4.sp,
+                        )
+                    } else {
+                        Text(
+                            text = "Missing verification code from host — cancel and retry pairing.",
+                            color = FlipPadColors.StatusErrOled,
+                            fontFamily = HankenGroteskFamily,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                if (codeValid) {
+                    TextButton(onClick = { onShowMessage("Click Allow on ${pendingApproval.hostName} to finish") }) {
+                        Text("WAITING…", color = FlipPadColors.OledAmber, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDisconnect) {
+                    Text("CANCEL", color = FlipPadColors.StatusErrOled, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
+                }
+            },
+        )
     }
 }
 
@@ -1065,7 +1415,7 @@ private fun TransportModeCard(
         DomedLedJewel(lit = selected, size = 6.dp)
         Icon(
             imageVector = icon,
-            contentDescription = label,
+            contentDescription = null,
             tint = if (selected) FlipPadColors.OledInk else FlipPadColors.InkSecondary,
             modifier = Modifier.size(18.dp),
         )
@@ -1096,12 +1446,16 @@ private fun HardwareTextField(
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     keyboardType: KeyboardType = KeyboardType.Text,
+    isError: Boolean = false,
+    isPassword: Boolean = false,
 ) {
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
         label = { Text(label, fontFamily = HankenGroteskFamily, fontSize = 11.sp, maxLines = 1) },
         singleLine = true,
+        isError = isError,
+        visualTransformation = if (isPassword) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
         keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
         textStyle = TextStyle(fontFamily = RedHatMonoFamily, fontSize = 12.sp, color = FlipPadColors.InkPrimary),
         colors = OutlinedTextFieldDefaults.colors(

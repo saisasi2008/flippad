@@ -34,6 +34,7 @@ desktop.ini
 .vscode/
 .idea/
 .impeccable/
+.agents/
 .kotlin/
 .env
 .env.*
@@ -41,8 +42,16 @@ desktop.ini
 *.key
 *.pfx
 *.p12
+*.sig
+*.exe
+*.apk.part
+SHA256SUMS.txt
+keystore.properties
+signing.properties
+google-services.json
 host-identity.json
 paired_devices.json
-Microsoft/
+tls-ca.json
+updater.json
 *.swp
 *.swo

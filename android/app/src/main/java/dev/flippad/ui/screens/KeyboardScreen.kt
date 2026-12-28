@@ -14,11 +14,13 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,6 +44,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -51,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -58,8 +62,13 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.text.BreakIterator
+import java.util.Locale
+import dev.flippad.domain.ActionSequenceParser
+import dev.flippad.domain.MacroStep
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -170,6 +179,16 @@ private val punctRow = listOf(
     KeyCap("PSC", "PSC", HidCharMap.KEY_PRINT_SCREEN),
 )
 
+private val navRow = listOf(
+    KeyCap("INS", "INS", HidCharMap.KEY_INSERT),
+    KeyCap("PSC", "PSC", HidCharMap.KEY_PRINT_SCREEN),
+    KeyCap("HOME", "HOME", HidCharMap.KEY_HOME),
+    KeyCap("END", "END", HidCharMap.KEY_END),
+    KeyCap("PGUP", "PGUP", HidCharMap.KEY_PAGE_UP),
+    KeyCap("PGDN", "PGDN", HidCharMap.KEY_PAGE_DOWN),
+    KeyCap("DEL", "DEL", HidCharMap.KEY_DELETE),
+)
+
 private val fRow = listOf(
     KeyCap("F1", "F1", HidCharMap.KEY_F1), KeyCap("F2", "F2", HidCharMap.KEY_F2),
     KeyCap("F3", "F3", HidCharMap.KEY_F3), KeyCap("F4", "F4", HidCharMap.KEY_F4),
@@ -210,10 +229,42 @@ fun KeyboardScreen(
 ) {
     var modeIndex by rememberSaveable { mutableIntStateOf(0) }
     var stickyMods by rememberSaveable { mutableIntStateOf(0) }
-    var lastSentText by rememberSaveable { mutableStateOf("") }
+    var lockedMods by rememberSaveable { mutableIntStateOf(0) }
+    var lastModTapMask by remember { mutableIntStateOf(0) }
+    var lastModTapMs by remember { mutableLongStateOf(0L) }
     var showFRow by rememberSaveable { mutableStateOf(false) }
-    var showPunctRow by rememberSaveable { mutableStateOf(false) }
+    var showSymRow by rememberSaveable { mutableStateOf(false) }
+    var showNavRow by rememberSaveable { mutableStateOf(false) }
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val activeMods = stickyMods or lockedMods
+
+    fun toggleModifier(mask: Int) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if ((lockedMods and mask) != 0) {
+            lockedMods = lockedMods and mask.inv()
+            stickyMods = stickyMods and mask.inv()
+            lastModTapMask = 0
+        } else if ((stickyMods and mask) != 0 && lastModTapMask == mask && now - lastModTapMs < 350L) {
+            // Double-tap locks modifier until tapped again
+            stickyMods = stickyMods and mask.inv()
+            lockedMods = lockedMods or mask
+            lastModTapMask = 0
+        } else {
+            stickyMods = stickyMods xor mask
+            lastModTapMask = if ((stickyMods and mask) != 0) mask else 0
+            lastModTapMs = now
+        }
+    }
+
+    fun selectMode(idx: Int) {
+        modeIndex = idx
+        if (idx != 0) {
+            stickyMods = 0
+            lockedMods = 0
+            lastModTapMask = 0
+        }
+    }
 
     // In landscape, collapse chrome into a sleek single utility strip directly above the full-bleed board
     if (isLandscape) {
@@ -223,16 +274,18 @@ fun KeyboardScreen(
         ) {
             LandscapeKeyboardTopBar(
                 modeIndex = modeIndex,
-                onSelectMode = { modeIndex = it },
-                stickyMods = stickyMods,
+                onSelectMode = ::selectMode,
+                activeMods = activeMods,
+                lockedMods = lockedMods,
                 showFRow = showFRow,
                 onToggleFRow = { showFRow = !showFRow },
-                showPunctRow = showPunctRow,
-                onTogglePunctRow = { showPunctRow = !showPunctRow },
+                showNavRow = showNavRow,
+                onToggleNavRow = { showNavRow = !showNavRow },
                 landscapeLocked = landscapeLocked,
                 onToggleLandscapeLock = onToggleLandscapeLock,
                 onEsc = {
-                    onKeyTap(stickyMods, HidCharMap.KEY_ESC)
+                    val modsForEsc = if (modeIndex == 0) activeMods else 0
+                    onKeyTap(modsForEsc, HidCharMap.KEY_ESC)
                     stickyMods = 0
                 },
                 hapticsEnabled = hapticsEnabled,
@@ -240,10 +293,12 @@ fun KeyboardScreen(
 
             when (modeIndex) {
                 0 -> Landscape65Keyboard(
-                    stickyMods = stickyMods,
-                    onStickyModsChange = { stickyMods = it },
+                    activeMods = activeMods,
+                    lockedMods = lockedMods,
+                    onToggleMod = ::toggleModifier,
+                    onClearSticky = { stickyMods = 0 },
                     showFRow = showFRow,
-                    showExtraRow = showPunctRow,
+                    showNavRow = showNavRow,
                     hapticsEnabled = hapticsEnabled,
                     onKeyTap = onKeyTap,
                     modifier = Modifier.weight(1f),
@@ -251,10 +306,7 @@ fun KeyboardScreen(
                 1 -> ImeStreamKeyboard(
                     quickKeys = imeQuickBarKeys,
                     hapticsEnabled = hapticsEnabled,
-                    onSendText = { txt ->
-                        lastSentText = txt
-                        onSendText(txt)
-                    },
+                    onSendText = onSendText,
                     onQuickChip = onQuickChip,
                     onImeReplace = onImeReplace,
                     onUpdateQuickKeys = onUpdateImeQuickBar,
@@ -276,139 +328,142 @@ fun KeyboardScreen(
     // Portrait layout: reuses the exact same TouchpadSurface (with Gyro ON/OFF + T-line L/R clicks),
     // exact mode strip + rotate button, and compact bottom-anchored 65% keyboard at thumb height.
     Column(modifier = modifier.fillMaxSize()) {
-        // Upper live OLED Touchpad (exact shared TouchpadSurface from PAD — zero duplicate code!)
-        TouchpadSurface(
-            pointerSensitivity = pointerSensitivity,
-            scrollSensitivity = scrollSensitivity,
-            gyroActive = gyroActive,
-            gyroAvailable = gyroAvailable,
-            hapticsEnabled = hapticsEnabled,
-            onMouseDelta = onMouseDelta,
-            onButtonChange = onMouseButtonChange,
-            onQuickClick = onMouseQuickClick,
-            onZoomStep = onMouseZoomStep,
-            onThreeFingerGesture = onThreeFingerGesture,
-            tiltSteeringAvailable = tiltSteeringAvailable,
-            sensorHealth = sensorHealth,
-            sensorKind = sensorKind,
-            heldButtons = heldMouseButtons,
-            onHeldButtonsChange = { heldMouseButtons = it },
-            showBottomHint = false,
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 128.dp)
-                .weight(if (modeIndex == 0) 0.78f else 1f),
-            topRightOverlay = {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (modeIndex == 0 && stickyMods != 0) {
-                        listOf(
-                            "CTL" to KeyModifiers.LCTRL,
-                            "SHF" to KeyModifiers.LSHIFT,
-                            "ALT" to KeyModifiers.LALT,
-                            "WIN" to KeyModifiers.LGUI,
-                        ).forEach { (tag, mask) ->
-                            if ((stickyMods and mask) != 0) {
-                                OledBracketBox(
-                                    text = tag,
-                                    textColor = FlipPadColors.OledAmber,
-                                    strokeColor = FlipPadColors.OledAmber,
-                                )
+        // Upper live OLED Touchpad (collapses in IME mode while soft keyboard is visible to prevent clipping)
+        if (!(modeIndex == 1 && imeVisible)) {
+            TouchpadSurface(
+                pointerSensitivity = pointerSensitivity,
+                scrollSensitivity = scrollSensitivity,
+                gyroActive = gyroActive,
+                gyroAvailable = gyroAvailable,
+                hapticsEnabled = hapticsEnabled,
+                onMouseDelta = onMouseDelta,
+                onButtonChange = onMouseButtonChange,
+                onQuickClick = onMouseQuickClick,
+                onZoomStep = onMouseZoomStep,
+                onThreeFingerGesture = onThreeFingerGesture,
+                tiltSteeringAvailable = tiltSteeringAvailable,
+                sensorHealth = sensorHealth,
+                sensorKind = sensorKind,
+                heldButtons = heldMouseButtons,
+                onHeldButtonsChange = { heldMouseButtons = it },
+                showBottomHint = false,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = if (modeIndex == 1) 96.dp else 128.dp)
+                    .weight(if (modeIndex == 0) 0.78f else 0.75f),
+                topRightOverlay = {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (modeIndex == 0 && activeMods != 0) {
+                            listOf(
+                                "CTL" to KeyModifiers.LCTRL,
+                                "SHF" to KeyModifiers.LSHIFT,
+                                "ALT" to KeyModifiers.LALT,
+                                "WIN" to KeyModifiers.LGUI,
+                                "RALT" to KeyModifiers.RALT,
+                            ).forEach { (tag, mask) ->
+                                if ((activeMods and mask) != 0) {
+                                    val isLocked = (lockedMods and mask) != 0
+                                    OledBracketBox(
+                                        text = if (isLocked) "$tag*" else tag,
+                                        textColor = FlipPadColors.OledAmber,
+                                        strokeColor = FlipPadColors.OledAmber,
+                                    )
+                                }
                             }
                         }
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = 36.dp)
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(
+                                    if (gyroActive) FlipPadColors.LedAmberCore.copy(alpha = 0.16f)
+                                    else Color.White.copy(alpha = 0.08f),
+                                )
+                                .border(
+                                    1.dp,
+                                    if (gyroActive) FlipPadColors.OledAmber.copy(alpha = 0.85f)
+                                    else FlipPadColors.OledStroke.copy(alpha = 0.55f),
+                                    RoundedCornerShape(5.dp),
+                                )
+                                .semantics {
+                                    role = Role.Switch
+                                    contentDescription = if (gyroActive) "Turn gyro air mouse off" else "Turn gyro air mouse on"
+                                    selected = gyroActive
+                                }
+                                .clickable(enabled = gyroAvailable) {
+                                    view.flippadTick(hapticsEnabled)
+                                    onToggleGyro()
+                                }
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (gyroActive) FlipPadColors.LedAmberCore else FlipPadColors.LedOff.copy(alpha = 0.65f),
+                                    ),
+                            )
+                            Text(
+                                text = if (gyroActive) "GYRO ON" else "GYRO OFF",
+                                color = if (gyroActive) FlipPadColors.OledAmber else FlipPadColors.OledInkSecondary,
+                                fontFamily = RedHatMonoFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 10.5.sp,
+                                maxLines = 1,
+                            )
+                        }
                     }
+                },
+                bottomBarContent = {
+                    // T-line split mouse clicks directly along bottom of touchpad
                     Row(
                         modifier = Modifier
-                            .height(28.dp)
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(
-                                if (gyroActive) FlipPadColors.LedAmberCore.copy(alpha = 0.16f)
-                                else Color.White.copy(alpha = 0.08f),
-                            )
-                            .border(
-                                1.dp,
-                                if (gyroActive) FlipPadColors.OledAmber.copy(alpha = 0.85f)
-                                else FlipPadColors.OledStroke.copy(alpha = 0.55f),
-                                RoundedCornerShape(5.dp),
-                            )
-                            .semantics {
-                                role = Role.Switch
-                                contentDescription = if (gyroActive) "Turn gyro air mouse off" else "Turn gyro air mouse on"
-                                selected = gyroActive
-                            }
-                            .clickable(enabled = gyroAvailable) {
-                                view.flippadTick(hapticsEnabled)
-                                onToggleGyro()
-                            }
-                            .padding(horizontal = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            .fillMaxWidth()
+                            .height(44.dp)
+                            .background(Color.Black.copy(alpha = 0.25f))
+                            .border(0.dp, Color.Transparent),
                     ) {
+                        PadSplitClickButton(
+                            short = "L",
+                            label = "LEFT",
+                            buttonMask = MouseButtons.LEFT,
+                            heldMask = heldMouseButtons,
+                            hapticsEnabled = hapticsEnabled,
+                            onButtonChange = { mask, down ->
+                                heldMouseButtons = if (down) heldMouseButtons or mask else heldMouseButtons and mask.inv()
+                                onMouseButtonChange(mask, down)
+                            },
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                        )
                         Box(
                             modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (gyroActive) FlipPadColors.LedAmberCore else FlipPadColors.LedOff.copy(alpha = 0.65f),
-                                ),
+                                .width(1.dp)
+                                .fillMaxHeight()
+                                .background(FlipPadColors.OledInk.copy(alpha = 0.22f)),
                         )
-                        Text(
-                            text = if (gyroActive) "GYRO ON" else "GYRO OFF",
-                            color = if (gyroActive) FlipPadColors.OledAmber else FlipPadColors.OledInkSecondary,
-                            fontFamily = RedHatMonoFamily,
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 10.5.sp,
-                            maxLines = 1,
+                        PadSplitClickButton(
+                            short = "R",
+                            label = "RIGHT",
+                            buttonMask = MouseButtons.RIGHT,
+                            heldMask = heldMouseButtons,
+                            hapticsEnabled = hapticsEnabled,
+                            onButtonChange = { mask, down ->
+                                heldMouseButtons = if (down) heldMouseButtons or mask else heldMouseButtons and mask.inv()
+                                onMouseButtonChange(mask, down)
+                            },
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
                         )
                     }
-                }
-            },
-            bottomBarContent = {
-                // T-line split mouse clicks directly along bottom of touchpad
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(40.dp)
-                        .background(Color.Black.copy(alpha = 0.25f))
-                        .border(0.dp, Color.Transparent),
-                ) {
-                    PadSplitClickButton(
-                        short = "L",
-                        label = "LEFT",
-                        buttonMask = MouseButtons.LEFT,
-                        heldMask = heldMouseButtons,
-                        hapticsEnabled = hapticsEnabled,
-                        onButtonChange = { mask, down ->
-                            heldMouseButtons = if (down) heldMouseButtons or mask else heldMouseButtons and mask.inv()
-                            onMouseButtonChange(mask, down)
-                        },
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .width(1.dp)
-                            .fillMaxHeight()
-                            .background(FlipPadColors.OledInk.copy(alpha = 0.22f)),
-                    )
-                    PadSplitClickButton(
-                        short = "R",
-                        label = "RIGHT",
-                        buttonMask = MouseButtons.RIGHT,
-                        heldMask = heldMouseButtons,
-                        hapticsEnabled = hapticsEnabled,
-                        onButtonChange = { mask, down ->
-                            heldMouseButtons = if (down) heldMouseButtons or mask else heldMouseButtons and mask.inv()
-                            onMouseButtonChange(mask, down)
-                        },
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                    )
-                }
-            },
-        )
-
-        ChannelSpacer(5.dp)
+                },
+            )
+            ChannelSpacer(5.dp)
+        }
 
         // Exact Image 2 strip: [ 65% | IME | NUM ]  [↻]
         Row(
@@ -424,15 +479,15 @@ fun KeyboardScreen(
                 SegmentedHardwareTabs(
                     items = listOf("65%", "IME", "NUM"),
                     selectedIndex = modeIndex,
-                    onSelect = { modeIndex = it },
+                    onSelect = ::selectMode,
                     hapticsEnabled = hapticsEnabled,
-                    height = 38.dp,
+                    height = 40.dp,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
             Box(
                 modifier = Modifier
-                    .size(46.dp)
+                    .size(48.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(FlipPadColors.CeramicHi)
                     .border(1.dp, FlipPadColors.ChassisChannel.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
@@ -446,7 +501,7 @@ fun KeyboardScreen(
             ) {
                 Icon(
                     imageVector = if (landscapeLocked) Icons.Rounded.ScreenLockRotation else Icons.Rounded.ScreenRotation,
-                    contentDescription = if (landscapeLocked) "Exit fullscreen keyboard" else "Rotate keyboard fullscreen",
+                    contentDescription = null,
                     tint = FlipPadColors.InkPrimary,
                     modifier = Modifier.size(18.dp),
                 )
@@ -455,15 +510,17 @@ fun KeyboardScreen(
 
         ChannelSpacer(5.dp)
 
-        // Bottom-anchored compact square-ish keyboard right at thumb height (exact Image 1 proportions!)
+        // Bottom-anchored compact square-ish keyboard right at thumb height
         when (modeIndex) {
             0 -> Compact65Keyboard(
-                stickyMods = stickyMods,
-                onStickyModsChange = { stickyMods = it },
+                activeMods = activeMods,
+                lockedMods = lockedMods,
+                onToggleMod = ::toggleModifier,
+                onClearSticky = { stickyMods = 0 },
                 showFRow = showFRow,
                 onToggleFRow = { showFRow = !showFRow },
-                showPunctRow = showPunctRow,
-                onTogglePunctRow = { showPunctRow = !showPunctRow },
+                showSymRow = showSymRow,
+                onToggleSymRow = { showSymRow = !showSymRow },
                 hapticsEnabled = hapticsEnabled,
                 onKeyTap = onKeyTap,
                 modifier = Modifier
@@ -474,10 +531,7 @@ fun KeyboardScreen(
             1 -> ImeStreamKeyboard(
                 quickKeys = imeQuickBarKeys,
                 hapticsEnabled = hapticsEnabled,
-                onSendText = { txt ->
-                    lastSentText = txt
-                    onSendText(txt)
-                },
+                onSendText = onSendText,
                 onQuickChip = onQuickChip,
                 onImeReplace = onImeReplace,
                 onUpdateQuickKeys = onUpdateImeQuickBar,
@@ -488,7 +542,7 @@ fun KeyboardScreen(
             2 -> HardwareNumpad(
                 hapticsEnabled = hapticsEnabled,
                 onKeyTap = onKeyTap,
-                modifier = Modifier.fillMaxWidth().height(265.dp),
+                modifier = Modifier.fillMaxWidth().weight(1f),
             )
         }
     }
@@ -603,7 +657,7 @@ private fun RotateOledButton(
     ) {
         Icon(
             imageVector = if (landscapeLocked) Icons.Rounded.ScreenLockRotation else Icons.Rounded.ScreenRotation,
-            contentDescription = if (landscapeLocked) "Exit fullscreen keyboard" else "Rotate keyboard fullscreen",
+            contentDescription = null,
             tint = if (landscapeLocked) FlipPadColors.OledAmber else FlipPadColors.OledInk,
             modifier = Modifier.size(18.dp),
         )
@@ -614,11 +668,12 @@ private fun RotateOledButton(
 private fun LandscapeKeyboardTopBar(
     modeIndex: Int,
     onSelectMode: (Int) -> Unit,
-    stickyMods: Int,
+    activeMods: Int,
+    lockedMods: Int,
     showFRow: Boolean,
     onToggleFRow: () -> Unit,
-    showPunctRow: Boolean,
-    onTogglePunctRow: () -> Unit,
+    showNavRow: Boolean,
+    onToggleNavRow: () -> Unit,
     landscapeLocked: Boolean,
     onToggleLandscapeLock: () -> Unit,
     onEsc: () -> Unit,
@@ -665,6 +720,7 @@ private fun LandscapeKeyboardTopBar(
                             .fillMaxHeight()
                             .clip(RoundedCornerShape(4.dp))
                             .background(if (sel) FlipPadColors.OledInk else Color.Transparent)
+                            .semantics { selected = sel }
                             .clickable(role = Role.Tab) { onSelectMode(idx) }
                             .padding(horizontal = 10.dp),
                         contentAlignment = Alignment.Center,
@@ -696,10 +752,10 @@ private fun LandscapeKeyboardTopBar(
                 )
                 TactileButton(
                     label = "NAV",
-                    active = showPunctRow,
-                    darkCap = !showPunctRow,
-                    ledColor = if (showPunctRow) FlipPadColors.LedAmberCore else null,
-                    onClick = onTogglePunctRow,
+                    active = showNavRow,
+                    darkCap = !showNavRow,
+                    ledColor = if (showNavRow) FlipPadColors.LedAmberCore else null,
+                    onClick = onToggleNavRow,
                     hapticsEnabled = hapticsEnabled,
                     fontSize = 10.5.sp,
                     horizontalPadding = 8.dp,
@@ -710,16 +766,18 @@ private fun LandscapeKeyboardTopBar(
 
             Spacer(Modifier.weight(1f))
 
-            if (stickyMods != 0 && modeIndex == 0) {
+            if (activeMods != 0 && modeIndex == 0) {
                 listOf(
                     "CTL" to KeyModifiers.LCTRL,
                     "SHF" to KeyModifiers.LSHIFT,
                     "ALT" to KeyModifiers.LALT,
                     "WIN" to KeyModifiers.LGUI,
+                    "RALT" to KeyModifiers.RALT,
                 ).forEach { (tag, mask) ->
-                    if ((stickyMods and mask) != 0) {
+                    if ((activeMods and mask) != 0) {
+                        val isLocked = (lockedMods and mask) != 0
                         OledBracketBox(
-                            text = tag,
+                            text = if (isLocked) "$tag*" else tag,
                             textColor = FlipPadColors.OledAmber,
                             strokeColor = FlipPadColors.OledAmber,
                         )
@@ -751,20 +809,26 @@ private fun LandscapeKeyboardTopBar(
  */
 @Composable
 private fun Landscape65Keyboard(
-    stickyMods: Int,
-    onStickyModsChange: (Int) -> Unit,
+    activeMods: Int,
+    lockedMods: Int,
+    onToggleMod: (Int) -> Unit,
+    onClearSticky: () -> Unit,
     showFRow: Boolean,
-    showExtraRow: Boolean,
+    showNavRow: Boolean,
     hapticsEnabled: Boolean,
     onKeyTap: (modifiers: Int, usageId: Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val shiftOn = (stickyMods and KeyModifiers.LSHIFT) != 0
+    val shiftOn = (activeMods and KeyModifiers.LSHIFT) != 0
+    val shiftLocked = (lockedMods and KeyModifiers.LSHIFT) != 0
 
-    fun toggleMod(mask: Int) = onStickyModsChange(stickyMods xor mask)
-    fun tapKey(usageId: Int) {
-        onKeyTap(stickyMods, usageId)
-        onStickyModsChange(0)
+    fun tapKey(usageId: Int, consumeMods: Boolean = true) {
+        if (consumeMods) {
+            onKeyTap(activeMods, usageId)
+            onClearSticky()
+        } else {
+            onKeyTap(0, usageId)
+        }
     }
 
     Column(
@@ -795,18 +859,14 @@ private fun Landscape65Keyboard(
             }
         }
 
-        if (showExtraRow) {
+        if (showNavRow) {
             Row(
                 modifier = Modifier.fillMaxWidth().weight(0.75f),
                 horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                TactileButton("INS", { tapKey(HidCharMap.KEY_INSERT) }, Modifier.weight(1f).fillMaxHeight(), darkCap = true, hapticsEnabled = hapticsEnabled, fontSize = 10.5.sp, horizontalPadding = 2.dp, useExplicitHeight = false)
-                TactileButton("PSC", { tapKey(HidCharMap.KEY_PRINT_SCREEN) }, Modifier.weight(1f).fillMaxHeight(), darkCap = true, hapticsEnabled = hapticsEnabled, fontSize = 10.5.sp, horizontalPadding = 2.dp, useExplicitHeight = false)
-                TactileButton("HOME", { tapKey(HidCharMap.KEY_HOME) }, Modifier.weight(1f).fillMaxHeight(), darkCap = true, hapticsEnabled = hapticsEnabled, fontSize = 10.5.sp, horizontalPadding = 2.dp, useExplicitHeight = false)
-                TactileButton("END", { tapKey(HidCharMap.KEY_END) }, Modifier.weight(1f).fillMaxHeight(), darkCap = true, hapticsEnabled = hapticsEnabled, fontSize = 10.5.sp, horizontalPadding = 2.dp, useExplicitHeight = false)
-                TactileButton("PGUP", { tapKey(HidCharMap.KEY_PAGE_UP) }, Modifier.weight(1f).fillMaxHeight(), darkCap = true, hapticsEnabled = hapticsEnabled, fontSize = 10.5.sp, horizontalPadding = 2.dp, useExplicitHeight = false)
-                TactileButton("PGDN", { tapKey(HidCharMap.KEY_PAGE_DOWN) }, Modifier.weight(1f).fillMaxHeight(), darkCap = true, hapticsEnabled = hapticsEnabled, fontSize = 10.5.sp, horizontalPadding = 2.dp, useExplicitHeight = false)
-                TactileButton("DEL", { tapKey(HidCharMap.KEY_DELETE) }, Modifier.weight(1f).fillMaxHeight(), darkCap = true, hapticsEnabled = hapticsEnabled, fontSize = 10.5.sp, horizontalPadding = 2.dp, useExplicitHeight = false)
+                navRow.forEach { key ->
+                    TactileButton(key.base, { tapKey(key.usageId) }, Modifier.weight(1f).fillMaxHeight(), darkCap = true, hapticsEnabled = hapticsEnabled, fontSize = 10.5.sp, horizontalPadding = 2.dp, useExplicitHeight = false)
+                }
             }
         }
 
@@ -825,7 +885,7 @@ private fun Landscape65Keyboard(
                 TactileButton(
                     label = if (key.darkCap) key.base else if (shiftOn) key.shifted else key.base,
                     darkCap = key.darkCap,
-                    onClick = { tapKey(key.usageId) },
+                    onClick = { tapKey(key.usageId, consumeMods = key.usageId != HidCharMap.KEY_CAPS_LOCK) },
                     hapticsEnabled = hapticsEnabled,
                     fontSize = if (key.darkCap) 10.5.sp else 14.sp,
                     horizontalPadding = 2.dp,
@@ -845,17 +905,17 @@ private fun Landscape65Keyboard(
             )
         }
 
-        // Row 4: SHF Z X C V B N M , . / DEL ▲ PGUP
+        // Row 4: SHF Z X C V B N M , . / DEL ▲ PGUP (double-tap SHF locks!)
         Row(
             modifier = Modifier.fillMaxWidth().weight(1f),
             horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             TactileButton(
-                label = "SHF",
+                label = if (shiftLocked) "SHF*" else "SHF",
                 active = shiftOn,
                 darkCap = !shiftOn,
-                ledColor = if (shiftOn) FlipPadColors.LedAmberCore else FlipPadColors.LedOff.copy(alpha = 0.45f),
-                onClick = { toggleMod(KeyModifiers.LSHIFT) },
+                ledColor = if (shiftLocked) FlipPadColors.StatusCyanOled else if (shiftOn) FlipPadColors.LedAmberCore else FlipPadColors.LedOff.copy(alpha = 0.45f),
+                onClick = { onToggleMod(KeyModifiers.LSHIFT) },
                 hapticsEnabled = hapticsEnabled,
                 fontSize = 10.5.sp,
                 horizontalPadding = 2.dp,
@@ -895,9 +955,9 @@ private fun Landscape65Keyboard(
                 modifier = Modifier.weight(1f).fillMaxHeight(),
             )
             TactileButton(
-                label = "PGDN",
+                label = "PGUP",
                 darkCap = true,
-                onClick = { tapKey(HidCharMap.KEY_PAGE_DOWN) },
+                onClick = { tapKey(HidCharMap.KEY_PAGE_UP) },
                 hapticsEnabled = hapticsEnabled,
                 fontSize = 10.5.sp,
                 horizontalPadding = 2.dp,
@@ -906,7 +966,7 @@ private fun Landscape65Keyboard(
             )
         }
 
-        // Row 5: CTL WIN ALT SPACE RALT HOME END ◄ ▼ ►
+        // Row 5: CTL WIN ALT SPACE RALT PGDN HOME ◄ ▼ ►
         Row(
             modifier = Modifier.fillMaxWidth().weight(1f),
             horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -916,13 +976,14 @@ private fun Landscape65Keyboard(
                 Triple("WIN", KeyModifiers.LGUI, 1.05f),
                 Triple("ALT", KeyModifiers.LALT, 1.05f),
             ).forEach { (lbl, mask, wt) ->
-                val isOn = (stickyMods and mask) != 0
+                val isOn = (activeMods and mask) != 0
+                val isLocked = (lockedMods and mask) != 0
                 TactileButton(
-                    label = lbl,
+                    label = if (isLocked) "$lbl*" else lbl,
                     active = isOn,
                     darkCap = !isOn,
-                    ledColor = if (isOn) FlipPadColors.LedAmberCore else FlipPadColors.LedOff.copy(alpha = 0.45f),
-                    onClick = { toggleMod(mask) },
+                    ledColor = if (isLocked) FlipPadColors.StatusCyanOled else if (isOn) FlipPadColors.LedAmberCore else FlipPadColors.LedOff.copy(alpha = 0.45f),
+                    onClick = { onToggleMod(mask) },
                     hapticsEnabled = hapticsEnabled,
                     fontSize = 10.5.sp,
                     horizontalPadding = 2.dp,
@@ -939,13 +1000,14 @@ private fun Landscape65Keyboard(
                 useExplicitHeight = false,
                 modifier = Modifier.weight(4.75f).fillMaxHeight(),
             )
-            val rAltOn = (stickyMods and KeyModifiers.RALT) != 0
+            val rAltOn = (activeMods and KeyModifiers.RALT) != 0
+            val rAltLocked = (lockedMods and KeyModifiers.RALT) != 0
             TactileButton(
-                label = "RALT",
+                label = if (rAltLocked) "RALT*" else "RALT",
                 active = rAltOn,
                 darkCap = !rAltOn,
-                ledColor = if (rAltOn) FlipPadColors.LedAmberCore else FlipPadColors.LedOff.copy(alpha = 0.45f),
-                onClick = { toggleMod(KeyModifiers.RALT) },
+                ledColor = if (rAltLocked) FlipPadColors.StatusCyanOled else if (rAltOn) FlipPadColors.LedAmberCore else FlipPadColors.LedOff.copy(alpha = 0.45f),
+                onClick = { onToggleMod(KeyModifiers.RALT) },
                 hapticsEnabled = hapticsEnabled,
                 fontSize = 10.5.sp,
                 horizontalPadding = 2.dp,
@@ -953,9 +1015,9 @@ private fun Landscape65Keyboard(
                 modifier = Modifier.weight(1.05f).fillMaxHeight(),
             )
             TactileButton(
-                label = "HOME",
+                label = "PGDN",
                 darkCap = true,
-                onClick = { tapKey(HidCharMap.KEY_HOME) },
+                onClick = { tapKey(HidCharMap.KEY_PAGE_DOWN) },
                 hapticsEnabled = hapticsEnabled,
                 fontSize = 10.5.sp,
                 horizontalPadding = 2.dp,
@@ -963,9 +1025,9 @@ private fun Landscape65Keyboard(
                 modifier = Modifier.weight(1f).fillMaxHeight(),
             )
             TactileButton(
-                label = "END",
+                label = "HOME",
                 darkCap = true,
-                onClick = { tapKey(HidCharMap.KEY_END) },
+                onClick = { tapKey(HidCharMap.KEY_HOME) },
                 hapticsEnabled = hapticsEnabled,
                 fontSize = 10.5.sp,
                 horizontalPadding = 2.dp,
@@ -1039,25 +1101,28 @@ private fun LandscapeKeyRow(
 
 @Composable
 private fun Compact65Keyboard(
-    stickyMods: Int,
-    onStickyModsChange: (Int) -> Unit,
+    activeMods: Int,
+    lockedMods: Int,
+    onToggleMod: (Int) -> Unit,
+    onClearSticky: () -> Unit,
     showFRow: Boolean,
     onToggleFRow: () -> Unit,
-    showPunctRow: Boolean,
-    onTogglePunctRow: () -> Unit,
+    showSymRow: Boolean,
+    onToggleSymRow: () -> Unit,
     hapticsEnabled: Boolean,
     onKeyTap: (modifiers: Int, usageId: Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val shiftOn = (stickyMods and KeyModifiers.LSHIFT) != 0
+    val shiftOn = (activeMods and KeyModifiers.LSHIFT) != 0
+    val shiftLocked = (lockedMods and KeyModifiers.LSHIFT) != 0
 
-    fun toggleMod(mask: Int) {
-        onStickyModsChange(stickyMods xor mask)
-    }
-
-    fun tapKey(usageId: Int) {
-        onKeyTap(stickyMods, usageId)
-        onStickyModsChange(0)
+    fun tapKey(usageId: Int, consumeMods: Boolean = true) {
+        if (consumeMods) {
+            onKeyTap(activeMods, usageId)
+            onClearSticky()
+        } else {
+            onKeyTap(0, usageId)
+        }
     }
 
     // Compact square-ish keycaps anchored right above bottom nav (exact Image 1 proportions!)
@@ -1118,10 +1183,10 @@ private fun Compact65Keyboard(
             )
             TactileButton(
                 label = "SYM",
-                active = showPunctRow,
-                darkCap = !showPunctRow,
-                ledColor = if (showPunctRow) FlipPadColors.LedAmberCore else null,
-                onClick = onTogglePunctRow,
+                active = showSymRow,
+                darkCap = !showSymRow,
+                ledColor = if (showSymRow) FlipPadColors.LedAmberCore else null,
+                onClick = onToggleSymRow,
                 hapticsEnabled = hapticsEnabled,
                 height = 38.dp,
                 fontSize = 10.5.sp,
@@ -1152,7 +1217,7 @@ private fun Compact65Keyboard(
             }
         }
 
-        AnimatedVisibility(visible = showPunctRow) {
+        AnimatedVisibility(visible = showSymRow) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1185,11 +1250,11 @@ private fun Compact65Keyboard(
             horizontalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             TactileButton(
-                label = "SHF",
+                label = if (shiftLocked) "SHF*" else "SHF",
                 active = shiftOn,
                 darkCap = !shiftOn,
-                ledColor = if (shiftOn) FlipPadColors.LedAmberCore else FlipPadColors.LedOff.copy(alpha = 0.5f),
-                onClick = { toggleMod(KeyModifiers.LSHIFT) },
+                ledColor = if (shiftLocked) FlipPadColors.StatusCyanOled else if (shiftOn) FlipPadColors.LedAmberCore else FlipPadColors.LedOff.copy(alpha = 0.5f),
+                onClick = { onToggleMod(KeyModifiers.LSHIFT) },
                 hapticsEnabled = hapticsEnabled,
                 height = 42.dp,
                 fontSize = 10.5.sp,
@@ -1239,13 +1304,14 @@ private fun Compact65Keyboard(
                 "RALT" to KeyModifiers.RALT,
             )
             mods.forEach { (label, mask) ->
-                val isOn = (stickyMods and mask) != 0
+                val isOn = (activeMods and mask) != 0
+                val isLocked = (lockedMods and mask) != 0
                 TactileButton(
-                    label = label,
+                    label = if (isLocked) "$label*" else label,
                     active = isOn,
                     darkCap = !isOn,
-                    ledColor = if (isOn) FlipPadColors.LedAmberCore else FlipPadColors.LedOff.copy(alpha = 0.45f),
-                    onClick = { toggleMod(mask) },
+                    ledColor = if (isLocked) FlipPadColors.StatusCyanOled else if (isOn) FlipPadColors.LedAmberCore else FlipPadColors.LedOff.copy(alpha = 0.45f),
+                    onClick = { onToggleMod(mask) },
                     hapticsEnabled = hapticsEnabled,
                     height = 40.dp,
                     fontSize = 10.5.sp,
@@ -1256,7 +1322,7 @@ private fun Compact65Keyboard(
             TactileButton(
                 label = "CAPS",
                 darkCap = true,
-                onClick = { tapKey(HidCharMap.KEY_CAPS_LOCK) },
+                onClick = { tapKey(HidCharMap.KEY_CAPS_LOCK, consumeMods = false) },
                 hapticsEnabled = hapticsEnabled,
                 height = 40.dp,
                 fontSize = 10.5.sp,
@@ -1328,6 +1394,31 @@ private fun commonPrefixLengthSafe(a: String, b: String): Int {
     return i
 }
 
+private fun countGraphemeClusters(text: String, startIndex: Int = 0): Int {
+    if (startIndex >= text.length) return 0
+    val it = BreakIterator.getCharacterInstance(Locale.ROOT)
+    it.setText(text.substring(startIndex))
+    var count = 0
+    var pos = it.first()
+    while (pos != BreakIterator.DONE) {
+        val next = it.next()
+        if (next != BreakIterator.DONE) count += 1
+        pos = next
+    }
+    return count
+}
+
+private fun isValidQuickChip(raw: String): Boolean {
+    val v = raw.trim()
+    if (v.isEmpty() || v.length > 24) return false
+    val wrapped = if (v.startsWith("{") && v.endsWith("}")) v else "{$v}"
+    val steps = ActionSequenceParser.parse(wrapped)
+    if (steps.isEmpty()) return false
+    return steps.all { it is MacroStep.KeyCombo || it is MacroStep.Consumer || it is MacroStep.MouseClick }
+}
+
+private val fKeyTokenSet: Set<String> = (1..12).map { "F$it" }.toSet()
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ImeStreamKeyboard(
@@ -1339,10 +1430,15 @@ private fun ImeStreamKeyboard(
     onUpdateQuickKeys: (List<String>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var draft by rememberSaveable { mutableStateOf("") }
+    var draft by remember { mutableStateOf(TextFieldValue("")) }
     var liveStream by rememberSaveable { mutableStateOf(true) }
+    var editChips by remember { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
     var newChip by remember { mutableStateOf("") }
+    var showBatchToLivePrompt by remember { mutableStateOf(false) }
+    val showStandaloneFRow = remember(quickKeys) {
+        quickKeys.none { it.uppercase(Locale.US) in fKeyTokenSet }
+    }
 
     Column(
         modifier = modifier
@@ -1354,10 +1450,13 @@ private fun ImeStreamKeyboard(
             OutlinedTextField(
                 value = draft,
                 onValueChange = { next ->
-                    if (liveStream && next != draft) {
-                        val lcp = commonPrefixLengthSafe(draft, next)
-                        val backspaces = draft.codePointCount(lcp, draft.length)
-                        val insert = next.substring(lcp)
+                    val prevText = draft.text
+                    val nextText = next.text
+                    val nextComposing = next.composition != null
+                    if (liveStream && nextText != prevText && !nextComposing) {
+                        val lcp = commonPrefixLengthSafe(prevText, nextText)
+                        val backspaces = countGraphemeClusters(prevText, lcp)
+                        val insert = nextText.substring(lcp)
                         if (backspaces > 0 || insert.isNotEmpty()) {
                             onImeReplace(backspaces, insert)
                         }
@@ -1400,23 +1499,30 @@ private fun ImeStreamKeyboard(
                     label = if (liveStream) "LIVE" else "BATCH",
                     active = liveStream,
                     ledColor = if (liveStream) FlipPadColors.LedAmberCore else FlipPadColors.LedOff,
-                    onClick = { liveStream = !liveStream },
+                    onClick = {
+                        if (!liveStream && draft.text.isNotEmpty()) {
+                            showBatchToLivePrompt = true
+                        } else {
+                            liveStream = !liveStream
+                        }
+                    },
                     hapticsEnabled = hapticsEnabled,
-                    height = 44.dp,
+                    height = 46.dp,
                     fontSize = 10.5.sp,
                     modifier = Modifier.weight(1f),
                 )
                 TactileButton(
                     label = "SEND",
-                    enamelFill = !liveStream && draft.isNotEmpty(),
+                    enabled = !liveStream && draft.text.isNotEmpty(),
+                    enamelFill = !liveStream && draft.text.isNotEmpty(),
                     onClick = {
-                        if (draft.isNotEmpty()) {
-                            onSendText(draft)
-                            draft = ""
+                        if (!liveStream && draft.text.isNotEmpty()) {
+                            onSendText(draft.text)
+                            draft = TextFieldValue("")
                         }
                     },
                     hapticsEnabled = hapticsEnabled,
-                    height = 44.dp,
+                    height = 46.dp,
                     fontSize = 10.5.sp,
                     modifier = Modifier.weight(1f),
                 )
@@ -1424,15 +1530,15 @@ private fun ImeStreamKeyboard(
                     label = "ENTER",
                     onClick = { onQuickChip("Enter") },
                     hapticsEnabled = hapticsEnabled,
-                    height = 44.dp,
+                    height = 46.dp,
                     fontSize = 10.5.sp,
                     modifier = Modifier.weight(1f),
                 )
                 TactileButton(
                     label = "CLEAR",
-                    onClick = { draft = "" },
+                    onClick = { draft = TextFieldValue("") },
                     hapticsEnabled = hapticsEnabled,
-                    height = 44.dp,
+                    height = 46.dp,
                     fontSize = 10.5.sp,
                     modifier = Modifier.weight(0.9f),
                 )
@@ -1442,68 +1548,197 @@ private fun ImeStreamKeyboard(
         CeramicPanel(
             title = "quick shortcuts",
             trailing = {
-                Text(
-                    text = "+ add",
-                    color = FlipPadColors.AmberInkCeramic,
-                    fontFamily = HankenGroteskFamily,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 11.5.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { showAddDialog = true }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (quickKeys.isNotEmpty()) {
+                        Text(
+                            text = if (editChips) "done" else "edit",
+                            color = FlipPadColors.InkSecondary,
+                            fontFamily = HankenGroteskFamily,
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 11.5.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .semantics { role = Role.Button }
+                                .clickable { editChips = !editChips }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+                    }
+                    Text(
+                        text = "+ add",
+                        color = FlipPadColors.AmberInkCeramic,
+                        fontFamily = HankenGroteskFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .semantics { role = Role.Button }
+                            .clickable(enabled = quickKeys.size < 48) { showAddDialog = true }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                    )
+                }
             },
         ) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                quickKeys.forEach { chip ->
-                    Box(
-                        modifier = Modifier
-                            .heightIn(min = 38.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(FlipPadColors.CeramicHi)
-                            .border(1.dp, FlipPadColors.HairlineRule, RoundedCornerShape(6.dp))
-                            .clickable { onQuickChip(chip) }
-                            .padding(horizontal = 11.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = chip,
-                            color = FlipPadColors.InkPrimary,
-                            fontFamily = RedHatMonoFamily,
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 11.sp,
-                        )
+            if (quickKeys.isEmpty()) {
+                Text(
+                    text = "No quick shortcuts yet — tap '+ add' to create one.",
+                    color = FlipPadColors.InkMuted,
+                    fontFamily = HankenGroteskFamily,
+                    fontSize = 12.sp,
+                )
+            } else {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    quickKeys.forEachIndexed { idx, chip ->
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = 40.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (editChips) FlipPadColors.AmberWashCeramic else FlipPadColors.CeramicHi)
+                                .border(
+                                    1.dp,
+                                    if (editChips) FlipPadColors.AmberInkCeramic else FlipPadColors.HairlineRule,
+                                    RoundedCornerShape(6.dp),
+                                )
+                                .semantics { role = Role.Button }
+                                .clickable {
+                                    if (!editChips) onQuickChip(chip)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            if (editChips && idx > 0) {
+                                Text(
+                                    text = "◀",
+                                    color = FlipPadColors.InkSecondary,
+                                    fontSize = 10.sp,
+                                    modifier = Modifier
+                                        .semantics { contentDescription = "Move $chip left" }
+                                        .clickable {
+                                            val next = quickKeys.toMutableList()
+                                            next[idx - 1] = quickKeys[idx]
+                                            next[idx] = quickKeys[idx - 1]
+                                            onUpdateQuickKeys(next)
+                                        }
+                                        .padding(horizontal = 2.dp),
+                                )
+                            }
+                            Text(
+                                text = chip,
+                                color = FlipPadColors.InkPrimary,
+                                fontFamily = RedHatMonoFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 11.sp,
+                            )
+                            if (editChips) {
+                                if (idx < quickKeys.lastIndex) {
+                                    Text(
+                                        text = "▶",
+                                        color = FlipPadColors.InkSecondary,
+                                        fontSize = 10.sp,
+                                        modifier = Modifier
+                                            .semantics { contentDescription = "Move $chip right" }
+                                            .clickable {
+                                                val next = quickKeys.toMutableList()
+                                                next[idx + 1] = quickKeys[idx]
+                                                next[idx] = quickKeys[idx + 1]
+                                                onUpdateQuickKeys(next)
+                                            }
+                                            .padding(horizontal = 2.dp),
+                                    )
+                                }
+                                Text(
+                                    text = "×",
+                                    color = FlipPadColors.StatusErrCeramic,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier
+                                        .semantics { contentDescription = "Remove $chip" }
+                                        .clickable {
+                                            val next = quickKeys.toMutableList().also { it.removeAt(idx) }
+                                            onUpdateQuickKeys(next)
+                                        }
+                                        .padding(horizontal = 3.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }
-            Spacer(Modifier.height(10.dp))
-            SilkscreenRule(label = "function keys")
-            Spacer(Modifier.height(8.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                (1..12).forEach { n ->
-                    TactileButton(
-                        label = "F$n",
-                        onClick = { onQuickChip("F$n") },
-                        hapticsEnabled = hapticsEnabled,
-                        height = 40.dp,
-                        fontSize = 10.5.sp,
-                        modifier = Modifier.width(46.dp),
-                    )
+            if (showStandaloneFRow) {
+                Spacer(Modifier.height(10.dp))
+                SilkscreenRule(label = "function keys")
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    (1..12).forEach { n ->
+                        TactileButton(
+                            label = "F$n",
+                            onClick = { onQuickChip("F$n") },
+                            hapticsEnabled = hapticsEnabled,
+                            height = 40.dp,
+                            fontSize = 10.5.sp,
+                            modifier = Modifier.width(46.dp),
+                        )
+                    }
                 }
             }
         }
     }
 
+    if (showBatchToLivePrompt) {
+        AlertDialog(
+            onDismissRequest = { showBatchToLivePrompt = false },
+            containerColor = FlipPadColors.Ceramic,
+            titleContentColor = FlipPadColors.InkPrimary,
+            textContentColor = FlipPadColors.InkSecondary,
+            title = {
+                Text("Switch to LIVE mode?", fontFamily = HankenGroteskFamily, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            },
+            text = {
+                Text(
+                    "Your current batch draft hasn't been sent yet. Send it now before switching, or discard it locally?",
+                    fontFamily = HankenGroteskFamily,
+                    fontSize = 12.5.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (draft.text.isNotEmpty()) onSendText(draft.text)
+                        draft = TextFieldValue("")
+                        liveStream = true
+                        showBatchToLivePrompt = false
+                    },
+                ) {
+                    Text("SEND & LIVE", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        draft = TextFieldValue("")
+                        liveStream = true
+                        showBatchToLivePrompt = false
+                    },
+                ) {
+                    Text("DISCARD", color = FlipPadColors.StatusErrCeramic, fontFamily = HankenGroteskFamily)
+                }
+            },
+        )
+    }
+
     if (showAddDialog) {
+        val trimmed = newChip.trim()
+        val isDuplicate = quickKeys.any { it.equals(trimmed, ignoreCase = true) }
+        val isValid = isValidQuickChip(trimmed)
+        val canAdd = trimmed.isNotEmpty() && isValid && !isDuplicate && quickKeys.size < 48
         AlertDialog(
             onDismissRequest = { showAddDialog = false },
             containerColor = FlipPadColors.Ceramic,
@@ -1513,32 +1748,43 @@ private fun ImeStreamKeyboard(
                 Text("Add Shortcut Chip", fontFamily = HankenGroteskFamily, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
             },
             text = {
-                OutlinedTextField(
-                    value = newChip,
-                    onValueChange = { newChip = it },
-                    placeholder = { Text("e.g. Ctrl+Shift+T or Win+E", fontFamily = RedHatMonoFamily, fontSize = 11.5.sp) },
-                    singleLine = true,
-                    textStyle = TextStyle(fontFamily = RedHatMonoFamily, fontSize = 12.5.sp, color = FlipPadColors.InkPrimary),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = FlipPadColors.InkPrimary,
-                        unfocusedBorderColor = FlipPadColors.HairlineRule,
-                        focusedContainerColor = FlipPadColors.CeramicLo,
-                        unfocusedContainerColor = FlipPadColors.CeramicLo,
-                    ),
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    OutlinedTextField(
+                        value = newChip,
+                        onValueChange = { if (it.length <= 24) newChip = it },
+                        placeholder = { Text("e.g. Ctrl+Shift+T or Win+E", fontFamily = RedHatMonoFamily, fontSize = 11.5.sp) },
+                        singleLine = true,
+                        isError = trimmed.isNotEmpty() && (!isValid || isDuplicate),
+                        textStyle = TextStyle(fontFamily = RedHatMonoFamily, fontSize = 12.5.sp, color = FlipPadColors.InkPrimary),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = FlipPadColors.InkPrimary,
+                            unfocusedBorderColor = FlipPadColors.HairlineRule,
+                            focusedContainerColor = FlipPadColors.CeramicLo,
+                            unfocusedContainerColor = FlipPadColors.CeramicLo,
+                        ),
+                    )
+                    if (trimmed.isNotEmpty() && isDuplicate) {
+                        Text("Shortcut already exists.", color = FlipPadColors.StatusWarnCeramic, fontSize = 11.sp)
+                    } else if (trimmed.isNotEmpty() && !isValid) {
+                        Text("Invalid shortcut token — e.g. Ctrl+T, Esc, F5", color = FlipPadColors.StatusErrCeramic, fontSize = 11.sp)
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
+                    enabled = canAdd,
                     onClick = {
-                        val trimmed = newChip.trim()
-                        if (trimmed.isNotEmpty() && trimmed !in quickKeys) {
-                            onUpdateQuickKeys(quickKeys + trimmed)
-                        }
+                        onUpdateQuickKeys(quickKeys + trimmed)
                         newChip = ""
                         showAddDialog = false
                     },
                 ) {
-                    Text("ADD", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
+                    Text(
+                        "ADD",
+                        color = if (canAdd) FlipPadColors.AmberInkCeramic else FlipPadColors.InkMuted,
+                        fontFamily = HankenGroteskFamily,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
             },
             dismissButton = {

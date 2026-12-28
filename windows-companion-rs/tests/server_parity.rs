@@ -205,7 +205,10 @@ async fn udp_server_discover_hello_ping_input_battery_and_close_release() -> Tes
         assert_eq!(welcome["t"], "welcome");
         assert_eq!(welcome["pinOk"], true);
         assert_eq!(welcome["os"], "windows");
-        assert_eq!(welcome["version"], "1.0.13");
+        assert_eq!(
+            welcome["version"],
+            flippad_companion::protocol::SERVER_VERSION
+        );
         assert!(welcome["vigem"].is_boolean());
 
         // ping -> pong
@@ -333,6 +336,49 @@ async fn udp_server_discover_hello_ping_input_battery_and_close_release() -> Tes
     }
     .await;
 
+    // Press mouse button again after `system: "lock"` (which intentionally calls release_all)
+    // so server.close() is verified to release held mouse buttons and gamepad keys.
+    {
+        let client = UdpSocket::bind("127.0.0.1:0").await?;
+        let _ = send_udp_and_wait(
+            &client,
+            ports.udp,
+            &json!({ "t": "hello", "name": "Close Check", "proto": 1, "pin": "2468" }),
+        )
+        .await?;
+        client
+            .send_to(
+                &serde_json::to_vec(&json!({
+                    "t": "mouse",
+                    "dx": 0,
+                    "dy": 0,
+                    "wheel": 0,
+                    "pan": 0,
+                    "btn": mouse_buttons::LEFT,
+                }))?,
+                ("127.0.0.1", ports.udp),
+            )
+            .await?;
+        client
+            .send_to(
+                &serde_json::to_vec(&json!({
+                    "t": "gamepad",
+                    "lx": 0,
+                    "ly": -1,
+                    "rx": 0,
+                    "ry": 0,
+                    "lt": 0,
+                    "rt": 0,
+                    "dx": 0,
+                    "dy": 0,
+                    "btn": gamepad_buttons::A,
+                }))?,
+                ("127.0.0.1", ports.udp),
+            )
+            .await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     // Close releases held mouse button + held gamepad keys
     let before_close = input.recorded_events().len();
     server.close().await;
@@ -386,9 +432,9 @@ async fn tcp_usb_adb_framing_loopback_trust_concat_and_oversize_guard() -> TestR
         let mut decoder = FrameDecoder::default();
         let mut received = Vec::new();
 
-        // Send hello without PIN + ping concatenated in one logical stream, split mid-frame
+        // Contract #3: loopback USB-ADB now requires valid PIN (no blind auto-trust).
         let mut combined = encode_frame(
-            &json!({ "t": "hello", "name": "USB Phone", "proto": 1 }),
+            &json!({ "t": "hello", "name": "USB Phone", "proto": 1, "pin": "7777" }),
             MAX_FRAME_SIZE,
         )?;
         combined.extend(encode_frame(
@@ -665,13 +711,46 @@ async fn server_supports_telemetry_and_clipboard_sync_over_tcp_and_http() -> Tes
     let ports = server.ports();
 
     let result: TestResult = async {
-        let tel_res = http_get(ports.web, "/api/telemetry").await?;
+        let tel_res = {
+            let desktop = http_get(ports.web, "/desktop").await?;
+            let marker = "name=\"flippad-admin-token\" content=\"";
+            let start = desktop.body.find(marker).ok_or("missing admin meta token")? + marker.len();
+            let end = desktop.body[start..].find('"').ok_or("unterminated meta")? + start;
+            let tok = &desktop.body[start..end];
+            let mut s = TcpStream::connect(("127.0.0.1", ports.web)).await?;
+            let req = format!(
+                "GET /api/telemetry HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nX-FlipPad-Admin-Token: {tok}\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).await?;
+            let mut raw = Vec::new();
+            timeout(Duration::from_secs(2), s.read_to_end(&mut raw)).await??;
+            let text = String::from_utf8(raw)?;
+            let (head, body) = text.split_once("\r\n\r\n").ok_or("missing header sep")?;
+            let status: u16 = head
+                .split("\r\n")
+                .next()
+                .ok_or("missing status line")?
+                .split_whitespace()
+                .nth(1)
+                .ok_or("missing status")?
+                .parse()?;
+            HttpResp {
+                status,
+                headers: HashMap::new(),
+                body: body.to_string(),
+            }
+        };
         assert_eq!(tel_res.status, 200);
         let tel_json: Value = serde_json::from_str(&tel_res.body)?;
         assert_eq!(tel_json["app"], "dry-run");
         assert!(tel_json["cpu"].is_number());
 
         let mut sock = TcpStream::connect(("127.0.0.1", ports.tcp)).await?;
+        sock.write_all(&encode_frame(
+            &json!({ "t": "hello", "name": "USB Phone", "proto": 1, "pin": "9999" }),
+            MAX_FRAME_SIZE,
+        )?)
+        .await?;
         sock.write_all(&encode_frame(
             &json!({ "t": "clip_set", "text": "hello-flippad" }),
             MAX_FRAME_SIZE,
@@ -684,14 +763,16 @@ async fn server_supports_telemetry_and_clipboard_sync_over_tcp_and_http() -> Tes
 
         let mut dec = FrameDecoder::default();
         let mut replies = Vec::new();
-        recv_tcp_frames_until(&mut sock, &mut dec, &mut replies, 3).await?;
+        recv_tcp_frames_until(&mut sock, &mut dec, &mut replies, 4).await?;
 
-        assert_eq!(replies[0]["t"], "clip_ack");
-        assert_eq!(replies[0]["ok"], true);
-        assert_eq!(replies[1]["t"], "clipboard");
-        assert_eq!(replies[1]["text"], "hello-flippad");
-        assert_eq!(replies[2]["t"], "telemetry");
-        assert_eq!(replies[2]["ram"], 42);
+        assert_eq!(replies[0]["t"], "welcome");
+        assert_eq!(replies[0]["pinOk"], true);
+        assert_eq!(replies[1]["t"], "clip_ack");
+        assert_eq!(replies[1]["ok"], true);
+        assert_eq!(replies[2]["t"], "clipboard");
+        assert_eq!(replies[2]["text"], "hello-flippad");
+        assert_eq!(replies[3]["t"], "telemetry");
+        assert_eq!(replies[3]["ram"], 42);
         Ok(())
     }
     .await;

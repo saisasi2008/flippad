@@ -211,7 +211,7 @@ object HidCharMap {
     fun forNamedKey(name: String): Int? {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return null
-        val normalized = trimmed.lowercase(Locale.ROOT).replace("_", "").replace(" ", "")
+        val normalized = trimmed.lowercase(Locale.ROOT).replace("_", "").replace("-", "").replace(" ", "")
         namedKeys[normalized]?.let { return it }
         if (trimmed.length == 1) {
             return charTable[trimmed[0]]?.usageId
@@ -242,7 +242,7 @@ object HidCharMap {
     fun strokeForNamedOrChar(name: String): HidKeyStroke? {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return null
-        val normalized = trimmed.lowercase(Locale.ROOT).replace("_", "").replace(" ", "")
+        val normalized = trimmed.lowercase(Locale.ROOT).replace("_", "").replace("-", "").replace(" ", "")
         namedKeys[normalized]?.let { return HidKeyStroke(KeyModifiers.NONE, it) }
         if (trimmed.length == 1) {
             return charTable[trimmed[0]]

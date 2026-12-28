@@ -28,7 +28,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.net.SocketTimeoutException
+import java.nio.charset.StandardCharsets
+import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
@@ -39,10 +40,17 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Wired USB transport over `adb reverse tcp:37284 tcp:37284`.
  * Uses TCP loopback (`127.0.0.1:port`) with 4-byte big-endian length-prefixed JSON frames,
- * `hello`/`welcome` handshake, and a 2-second RTT `ping`/`pong` heartbeat.
+ * 2-step ECDH-first AES-256-GCM authenticated handshake (Contract #2/#3), and a 2-second
+ * RTT `ping`/`pong` heartbeat.
  */
 class UsbAdbTransport(
     private val portProvider: () -> Int = { DiscoveredHost.DEFAULT_WIRE_PORT },
+    private val pinProvider: () -> String = { "" },
+    private val deviceIdProvider: () -> String = { "flippad-android" },
+    private val authTokenProvider: (hostId: String?, ip: String) -> String? = { _, _ -> null },
+    private val expectedFingerprintProvider: (hostId: String?, ip: String) -> String? = { _, _ -> null },
+    private val onHostAuthenticated: (AuthenticatedHostInfo) -> Unit = {},
+    private val onAuthTokenInvalidated: (hostId: String?, ip: String) -> Unit = { _, _ -> },
     private val onTelemetryReceived: (WireMessage.Telemetry) -> Unit = {},
     private val onClipboardReceived: (String) -> Unit = {},
     private val log: (String) -> Unit = {},
@@ -82,6 +90,18 @@ class UsbAdbTransport(
 
     @Volatile
     private var connectedHostName: String? = null
+
+    @Volatile
+    private var cryptoSession: FlipPadCryptoSession? = null
+
+    @Volatile
+    private var targetHostId: String? = null
+
+    @Volatile
+    private var lastSentAuthToken: Boolean = false
+
+    @Volatile
+    private var lastSentPin: Boolean = false
 
     private val lastRxMs = AtomicLong(0L)
     private val latestGamepadState = AtomicReference(GamepadState.NEUTRAL)
@@ -136,9 +156,20 @@ class UsbAdbTransport(
                     val input = sock.getInputStream()
                     lastRxMs.set(nowMs())
                     backoffMs = 1_000L
+                    lastSentAuthToken = false
+                    lastSentPin = false
+                    val session = FlipPadCryptoSession()
+                    cryptoSession = session
 
                     val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "FlipPad-Android"
-                    writeMessageLocked(WireMessage.Hello(name = deviceName, proto = WireMessage.PROTOCOL_VERSION))
+                    // Phase 1 (plaintext): send ONLY proto, name, and ephemeral pubKey.
+                    writeMessageLocked(
+                        WireMessage.Hello(
+                            name = deviceName,
+                            proto = WireMessage.PROTOCOL_VERSION,
+                            pubKey = session.publicKeySpkiB64,
+                        )
+                    )
                     startHeartbeat(sock)
                     startGamepadPump(sock)
                     readLoop(sock, input)
@@ -192,23 +223,27 @@ class UsbAdbTransport(
             clearMouseQueue()
             sessionJob?.cancel()
             sessionJob = null
+            val releaseSession = cryptoSession
             socket = null
             output = null
+            cryptoSession = null
             val submitted = runCatching {
                 sendExecutor.execute {
                     try {
-                        synchronized(writeLock) {
-                            runCatching { WireCodec.writeFrame(out!!, WireMessage.Mouse()) }
-                            runCatching { WireCodec.writeFrame(out!!, WireMessage.Key()) }
-                            runCatching { WireCodec.writeFrame(out!!, WireMessage.Gamepad(seq = gamepadSeq.incrementAndGet())) }
+                        if (releaseSession != null && releaseSession.isEstablished()) {
+                            synchronized(writeLock) {
+                                runCatching { writeEncodedFrameLocked(out, WireMessage.Mouse(), releaseSession) }
+                                runCatching { writeEncodedFrameLocked(out, WireMessage.Key(), releaseSession) }
+                                runCatching { writeEncodedFrameLocked(out, WireMessage.Gamepad(seq = gamepadSeq.incrementAndGet()), releaseSession) }
+                            }
                         }
                     } finally {
-                        runCatching { sock?.close() }
+                        runCatching { sock.close() }
                     }
                 }
             }.isSuccess
             if (!submitted) {
-                runCatching { sock?.close() }
+                runCatching { sock.close() }
             }
         } else {
             stopSessionOnly()
@@ -315,9 +350,7 @@ class UsbAdbTransport(
 
     override suspend fun sendText(text: String) {
         if (text.isEmpty()) return
-        withContext(Dispatchers.IO) {
-            writeMessageLocked(WireMessage.Text(text))
-        }
+        sendMessageAsync(WireMessage.Text(text))
     }
 
     override suspend fun sendMacro(steps: List<MacroStep>, chordIntervalMs: Long) {
@@ -326,20 +359,58 @@ class UsbAdbTransport(
 
     fun release() {
         disconnect()
+        sendExecutor.shutdown()
+        runCatching { sendExecutor.awaitTermination(200, TimeUnit.MILLISECONDS) }
         sendExecutor.shutdownNow()
         scope.cancel()
     }
 
     private fun readLoop(sock: Socket, input: InputStream) {
         while (wantConnected && socket === sock && !sock.isClosed) {
-            val msg = WireCodec.readMessage(input)
-            if (msg == null) {
+            val rawFrame = WireCodec.readFrame(input)
+            if (rawFrame == null) {
                 log("USB ADB host closed connection")
                 break
             }
+            val msg = decodeIncomingFrame(rawFrame) ?: continue
             lastRxMs.set(nowMs())
             handleIncoming(msg)
         }
+    }
+
+    private fun decodeIncomingFrame(body: ByteArray): WireMessage? {
+        if (body.isEmpty()) return null
+        val rawObj = try {
+            JSONObject(String(body, StandardCharsets.UTF_8))
+        } catch (_: Throwable) {
+            return null
+        }
+        val msgType = rawObj.optString("t")
+        val session = cryptoSession
+        if (msgType == WireMessage.TYPE_ENC) {
+            if (session == null || !session.isEstablished()) {
+                log("USB ADB ignored encrypted frame before session ready")
+                return null
+            }
+            return try {
+                WireCodec.decodeJson(session.decryptEnvelope(rawObj))
+            } catch (t: Throwable) {
+                log("USB ADB decrypt rejected: ${t.message ?: t.javaClass.simpleName}")
+                null
+            }
+        }
+        if (session != null && session.isEstablished()) {
+            log("USB ADB dropped plaintext '$msgType' frame on established encrypted session")
+            return null
+        }
+        val allowedPre = msgType == WireMessage.TYPE_ECDH_READY ||
+            msgType == WireMessage.TYPE_ERROR ||
+            msgType == WireMessage.TYPE_PAIR_REJECTED
+        if (!allowedPre) {
+            log("USB ADB dropped unexpected plaintext '$msgType' frame before ECDH completion")
+            return null
+        }
+        return WireCodec.decodeJson(rawObj)
     }
 
     private fun startHeartbeat(sock: Socket) {
@@ -358,9 +429,9 @@ class UsbAdbTransport(
                     }
                     break
                 }
-                writeMessageLocked(WireMessage.Ping(nowMs()))
+                writeMessageAsyncOrClose(WireMessage.Ping(nowMs()))
                 if (_status.value.state == LinkState.CONNECTED && ++tick % 2 == 0) {
-                    writeMessageLocked(WireMessage.Telemetry())
+                    writeMessageAsyncOrClose(WireMessage.Telemetry())
                 }
             }
         }
@@ -388,7 +459,7 @@ class UsbAdbTransport(
                 val dirty = gamepadDirty.getAndSet(false)
                 val stateToSend = latestGamepadState.get()
                 if (dirty || stateToSend != GamepadState.NEUTRAL) {
-                    writeMessageLocked(stateToSend.toWireMessage().copy(seq = gamepadSeq.incrementAndGet()))
+                    sendMessageAsync(stateToSend.toWireMessage().copy(seq = gamepadSeq.incrementAndGet()))
                 }
             }
         }
@@ -405,22 +476,91 @@ class UsbAdbTransport(
 
     private fun handleIncoming(msg: WireMessage) {
         when (msg) {
-            is WireMessage.Welcome -> {
-                if (!msg.pinOk) {
-                    wantConnected = false
-                    stopSessionOnly()
-                    _status.value = TransportStatus(
-                        mode = mode,
-                        state = LinkState.ERROR,
-                        label = msg.hostName,
-                        detail = "PIN rejected by PC companion",
+            is WireMessage.EcdhReady -> {
+                val session = cryptoSession
+                if (session == null || session.isEstablished()) {
+                    return
+                }
+                val serverPub = msg.pubKey?.trim().orEmpty()
+                val serverFp = msg.fp?.trim().orEmpty()
+                val idPub = msg.idPubKey?.trim().orEmpty()
+                val ecdhSig = msg.ecdhSig?.trim().orEmpty()
+                if (serverPub.isEmpty() || serverFp.isEmpty() || idPub.isEmpty() || ecdhSig.isEmpty()) {
+                    failClosed("Encryption failed", "Host omitted ECDH key/signature over USB")
+                    return
+                }
+                val expectedFp = expectedFingerprintProvider(targetHostId, "127.0.0.1")?.trim().orEmpty()
+                if (expectedFp.isNotEmpty() && !expectedFp.equals(serverFp, ignoreCase = true)) {
+                    failClosed("Fingerprint mismatch", "USB host fingerprint changed — re-pair required")
+                    return
+                }
+                val fpToCheck = expectedFp.ifEmpty { serverFp }
+                if (!FlipPadCryptoSession.verifyEcdhTranscript(idPub, fpToCheck, msg.hostId.orEmpty(), session.publicKeySpkiB64, serverPub, ecdhSig)) {
+                    failClosed("Signature invalid", "USB host ECDH signature failed verification")
+                    return
+                }
+                val ok = runCatching {
+                    session.establishFromPeerSpkiB64(serverPub)
+                    session.isEstablished()
+                }.getOrDefault(false)
+                if (!ok) {
+                    failClosed("Encryption failed", "Could not derive USB P-256 session key")
+                    return
+                }
+                // Phase 2 (strictly encrypted): send credentials inside {t:"enc"}.
+                val pin = pinProvider().trim().ifEmpty { null }
+                val savedToken = authTokenProvider(targetHostId, "127.0.0.1")?.takeIf { it.isNotBlank() }
+                lastSentAuthToken = savedToken != null
+                lastSentPin = pin != null
+                val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "FlipPad-Android"
+                sendMessageAsync(
+                    WireMessage.Hello(
+                        name = deviceName,
+                        proto = WireMessage.PROTOCOL_VERSION,
+                        pin = pin,
+                        deviceId = deviceIdProvider().takeIf { it.isNotBlank() },
+                        authToken = savedToken,
+                        fp = session.fingerprint,
+                        rotateToken = savedToken != null,
                     )
+                )
+            }
+            is WireMessage.PairRejected -> {
+                val established = cryptoSession?.isEstablished() == true
+                if ((msg.reason.equals("blocked", true) || msg.reason.equals("revoked", true)) && lastSentAuthToken && established) {
+                    onAuthTokenInvalidated(targetHostId, "127.0.0.1")
+                }
+                lastSentAuthToken = false
+                lastSentPin = false
+                failClosed("Rejected on PC", "USB pairing rejected: ${msg.reason}")
+            }
+            is WireMessage.Welcome -> {
+                val session = cryptoSession
+                if (session == null || !session.isEstablished()) {
+                    failClosed("Encryption required", "USB host skipped ECDH key exchange")
+                    return
+                }
+                if (!msg.pinOk) {
+                    if (lastSentAuthToken && !lastSentPin) {
+                        onAuthTokenInvalidated(targetHostId, "127.0.0.1")
+                    }
+                    lastSentAuthToken = false
+                    lastSentPin = false
+                    failClosed(msg.hostName, "PIN/token rejected by PC companion")
                     log("USB ADB PIN rejected by ${msg.hostName}")
                     return
                 }
+                val expectedFp = expectedFingerprintProvider(targetHostId, "127.0.0.1")?.trim().orEmpty()
+                val serverFp = msg.fp?.trim().orEmpty()
+                if (expectedFp.isNotEmpty() && (serverFp.isEmpty() || !expectedFp.equals(serverFp, ignoreCase = true))) {
+                    failClosed("Fingerprint mismatch", "USB host fingerprint changed")
+                    return
+                }
+                lastSentAuthToken = false
+                lastSentPin = false
                 connectedHostName = msg.hostName
                 val detail = buildString {
-                    append("USB • ").append(msg.os.uppercase())
+                    append("USB • E2E • ").append(msg.os.uppercase())
                     if (!msg.vigem) append(" • KB-gamepad")
                 }
                 _status.value = TransportStatus(
@@ -430,6 +570,21 @@ class UsbAdbTransport(
                     rttMs = _status.value.rttMs,
                     detail = detail,
                 )
+                val hostId = msg.hostId?.takeIf { it.isNotBlank() }
+                    ?: serverFp.replace(":", "").lowercase().ifBlank { "127.0.0.1" }
+                targetHostId = hostId
+                onHostAuthenticated(
+                    AuthenticatedHostInfo(
+                        hostId = hostId,
+                        hostName = msg.hostName,
+                        ip = "127.0.0.1",
+                        port = portProvider(),
+                        tailscaleIp = msg.tailscaleIp,
+                        fingerprint = serverFp.ifBlank { null },
+                        authToken = msg.authToken,
+                        encrypted = true,
+                    )
+                )
                 log("USB ADB connected to ${msg.hostName} ($detail)")
                 sendMessageAsync(WireMessage.Telemetry())
             }
@@ -437,9 +592,9 @@ class UsbAdbTransport(
                 val rtt = (nowMs() - msg.ts).coerceIn(0L, 9_999L).toInt()
                 val cur = _status.value
                 // Never promote CONNECTING -> CONNECTED before Welcome authenticates the session
-                _status.value = cur.copy(
-                    rttMs = rtt,
-                )
+                if (cur.state == LinkState.CONNECTED) {
+                    _status.value = cur.copy(rttMs = rtt)
+                }
             }
             is WireMessage.Ping -> {
                 sendMessageAsync(WireMessage.Pong(msg.ts))
@@ -453,14 +608,27 @@ class UsbAdbTransport(
             is WireMessage.Error -> {
                 log("USB ADB host error [${msg.code}]: ${msg.msg}")
                 if (msg.code == "AUTH_REQUIRED" || msg.code == "PAIR_LOCKED") {
-                    _status.value = _status.value.copy(
-                        state = LinkState.ERROR,
-                        detail = msg.msg.ifBlank { msg.code },
-                    )
+                    failClosed(msg.code, msg.msg.ifBlank { msg.code })
                 }
             }
             else -> Unit
         }
+    }
+
+    private fun failClosed(label: String, detail: String) {
+        wantConnected = false
+        cryptoSession = null
+        stopSessionOnly()
+        _status.value = TransportStatus(
+            mode = mode,
+            state = LinkState.ERROR,
+            label = label,
+            detail = detail,
+        )
+    }
+
+    private fun writeMessageAsyncOrClose(msg: WireMessage) {
+        sendMessageAsync(msg)
     }
 
     private fun sendMessageAsync(msg: WireMessage) {
@@ -474,11 +642,25 @@ class UsbAdbTransport(
         }
     }
 
+    private fun writeEncodedFrameLocked(out: OutputStream, msg: WireMessage, session: FlipPadCryptoSession?) {
+        val isPhase1Hello = msg is WireMessage.Hello &&
+            msg.pin == null && msg.authToken == null && msg.deviceId == null && !msg.rotateToken && !msg.pubKey.isNullOrBlank()
+        val bytes = if (!isPhase1Hello) {
+            if (session == null || !session.isEstablished()) return
+            val encBytes = session.encryptJson(WireCodec.encodeJson(msg)).toString().toByteArray(StandardCharsets.UTF_8)
+            WireCodec.encodeFrame(encBytes)
+        } else {
+            WireCodec.encodeFrame(msg)
+        }
+        out.write(bytes)
+        out.flush()
+    }
+
     private fun writeMessageLocked(msg: WireMessage) {
         synchronized(writeLock) {
             val out = output ?: return
             try {
-                WireCodec.writeFrame(out, msg)
+                writeEncodedFrameLocked(out, msg, cryptoSession)
             } catch (t: Throwable) {
                 if (wantConnected) {
                     log("USB ADB send error (${msg.type}): ${t.message ?: t.javaClass.simpleName}")
@@ -556,7 +738,6 @@ class UsbAdbTransport(
 
     companion object {
         private const val CONNECT_TIMEOUT_MS = 2_500
-        private const val SOCKET_TIMEOUT_MS = 500
         private const val HEARTBEAT_INTERVAL_MS = 2_000L
         private const val STALE_TIMEOUT_MS = 8_000L
         private const val MOTION_MIN_INTERVAL_US = 9_500L

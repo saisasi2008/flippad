@@ -173,6 +173,7 @@ class UpdateManagerTest {
                 asset("FlipPad-Rust-Setup-x64.exe", "https://github.com/saisasi2008/flippad/releases/download/v1.0.4/FlipPad-Rust-Setup-x64.exe", 2_000_000L),
                 asset(APK_ASSET_NAME, "https://github.com/saisasi2008/flippad/releases/download/v1.0.4/app-release.apk", 12_345_678L),
                 asset(CHECKSUMS_ASSET_NAME, "https://github.com/saisasi2008/flippad/releases/download/v1.0.4/SHA256SUMS.txt", 256L),
+                asset(CHECKSUMS_SIG_ASSET_NAME, "https://github.com/saisasi2008/flippad/releases/download/v1.0.4/SHA256SUMS.txt.sig", 72L),
             ),
         )
         val picked = selectReleaseAssets(valid)
@@ -357,6 +358,7 @@ class UpdateManagerTest {
         assets: List<JSONObject> = listOf(
             asset(APK_ASSET_NAME, "https://github.com/saisasi2008/flippad/releases/download/v1.0.4/app-release.apk", 4_000_000L),
             asset(CHECKSUMS_ASSET_NAME, "https://github.com/saisasi2008/flippad/releases/download/v1.0.4/SHA256SUMS.txt", 180L),
+            asset(CHECKSUMS_SIG_ASSET_NAME, "https://github.com/saisasi2008/flippad/releases/download/v1.0.4/SHA256SUMS.txt.sig", 72L),
         ),
     ): JSONObject =
         JSONObject()
@@ -366,4 +368,71 @@ class UpdateManagerTest {
             .put("html_url", htmlUrl)
             .put("body", body)
             .put("assets", JSONArray(assets))
+
+    @Test
+    fun verifyChecksumsSignatureAndMetadataEnforceContract6() {
+        val kpGen = java.security.KeyPairGenerator.getInstance("EC").apply {
+            initialize(java.security.spec.ECGenParameterSpec("secp256r1"))
+        }
+        val kp = kpGen.generateKeyPair()
+        val pubB64 = java.util.Base64.getEncoder().encodeToString(kp.public.encoded)
+        val sums = """
+            # flippad-product: flippad
+            # flippad-version: 1.0.14
+            # flippad-created: 2026-12-28T00:00:00Z
+            # flippad-expires: 2027-03-28T00:00:00Z
+            $validHash *app-release.apk
+        """.trimIndent()
+        val sumsBytes = sums.toByteArray(Charsets.UTF_8)
+        val sig = java.security.Signature.getInstance("SHA256withECDSA").apply {
+            initSign(kp.private)
+            update(sumsBytes)
+        }.sign()
+        val sigB64 = java.util.Base64.getEncoder().encodeToString(sig).toByteArray(Charsets.US_ASCII)
+
+        assertTrue(verifyChecksumsSignature(sumsBytes, sig, pubB64))
+        assertTrue(verifyChecksumsSignature(sumsBytes, sigB64, pubB64))
+        assertFalse(verifyChecksumsSignature(sumsBytes, sig, RELEASE_SIGNING_PUBKEY_SPKI_B64))
+        assertFalse(verifyChecksumsSignature("$sums\n".toByteArray(Charsets.UTF_8), sig, pubB64))
+        assertFalse(verifyChecksumsSignature(ByteArray(0), sig, pubB64))
+
+        val nowMs = java.time.Instant.parse("2026-12-29T00:00:00Z").toEpochMilli()
+        val expiredMs = java.time.Instant.parse("2027-03-29T00:00:00Z").toEpochMilli()
+        assertTrue(validateSha256SumsMetadata(sums, "1.0.14", nowMs))
+        assertFalse(validateSha256SumsMetadata(sums, "1.0.13", nowMs)) // rollback/mismatch
+        assertFalse(validateSha256SumsMetadata(sums, "1.0.14", expiredMs)) // expired
+        assertFalse(validateSha256SumsMetadata(sums.replace("flippad-product: flippad", "flippad-product: other"), "1.0.14", nowMs))
+        assertFalse(validateSha256SumsMetadata("$validHash *app-release.apk", "1.0.14", nowMs)) // missing headers
+    }
+
+    @Test
+    fun copyStreamWithHashProducesExpectedDigestAndRejectsOversize() {
+        val payload = ByteArray(1024) { (it % 251).toByte() }
+        val out = ByteArrayOutputStream()
+        val digest = MessageDigest.getInstance("SHA-256")
+        copyStreamWithHashAndCancel(
+            input = ByteArrayInputStream(payload),
+            output = out,
+            digest = digest,
+            maxBytes = 2048L,
+            cancelled = AtomicBoolean(false),
+            onProgress = {},
+        )
+        val expected = MessageDigest.getInstance("SHA-256").digest(payload)
+        assertTrue(java.security.MessageDigest.isEqual(expected, digest.digest()))
+
+        try {
+            copyStreamWithHashAndCancel(
+                input = ByteArrayInputStream(payload),
+                output = ByteArrayOutputStream(),
+                digest = MessageDigest.getInstance("SHA-256"),
+                maxBytes = 512L,
+                cancelled = AtomicBoolean(false),
+                onProgress = {},
+            )
+            fail("Expected exception when stream exceeds maxBytes")
+        } catch (_: Exception) {
+            // expected
+        }
+    }
 }

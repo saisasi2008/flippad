@@ -66,9 +66,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -96,35 +104,90 @@ private data class DeckAction(
     val cmd: String,
     val icon: ImageVector,
     val accent: Color = FlipPadColors.InkPrimary,
-    val showLedDot: Boolean = false,
+    val contentDescription: String = label,
 )
 
 private val deckActions = listOf(
-    DeckAction("VOL-", "vol_down", Icons.AutoMirrored.Rounded.VolumeDown),
-    DeckAction("VOL+", "vol_up", Icons.AutoMirrored.Rounded.VolumeUp),
-    DeckAction("MUTE", "mute", Icons.AutoMirrored.Rounded.VolumeOff, FlipPadColors.AmberInkCeramic, showLedDot = true),
-    DeckAction("PREV", "prev", Icons.Rounded.FastRewind),
-    DeckAction("PLAY", "play_pause", Icons.Rounded.PlayArrow, FlipPadColors.StatusOkCeramic, showLedDot = true),
-    DeckAction("NEXT", "next", Icons.Rounded.FastForward),
-    DeckAction("BRI-", "bright_down", Icons.Rounded.BrightnessLow),
-    DeckAction("BRI+", "bright_up", Icons.Rounded.BrightnessHigh),
-    DeckAction("LOCK", "lock", Icons.Rounded.Lock, FlipPadColors.StatusErrCeramic, showLedDot = true),
-    DeckAction("DESK", "desktop", Icons.Rounded.DesktopWindows),
-    DeckAction("TASK", "taskmgr", Icons.Rounded.Memory),
-    DeckAction("ALT+TB", "alttab", Icons.Rounded.SwapHoriz),
-    DeckAction("SHOT", "screenshot", Icons.Rounded.Screenshot, FlipPadColors.StatusCyanCeramic),
-    DeckAction("CLOSE", "close_tab", Icons.Rounded.Close, FlipPadColors.AmberInkCeramic),
-    DeckAction("NEWTAB", "new_tab", Icons.Rounded.Tab),
-    DeckAction("SLEEP", "sleep", Icons.Rounded.NightsStay, FlipPadColors.StatusErrCeramic),
+    DeckAction("VOL-", "vol_down", Icons.AutoMirrored.Rounded.VolumeDown, contentDescription = "Volume down"),
+    DeckAction("VOL+", "vol_up", Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "Volume up"),
+    DeckAction("MUTE", "mute", Icons.AutoMirrored.Rounded.VolumeOff, FlipPadColors.AmberInkCeramic, contentDescription = "Toggle mute"),
+    DeckAction("PREV", "prev", Icons.Rounded.FastRewind, contentDescription = "Previous track"),
+    DeckAction("PLAY", "play_pause", Icons.Rounded.PlayArrow, FlipPadColors.StatusOkCeramic, contentDescription = "Play or pause media"),
+    DeckAction("NEXT", "next", Icons.Rounded.FastForward, contentDescription = "Next track"),
+    DeckAction("BRI-", "bright_down", Icons.Rounded.BrightnessLow, contentDescription = "Brightness down"),
+    DeckAction("BRI+", "bright_up", Icons.Rounded.BrightnessHigh, contentDescription = "Brightness up"),
+    DeckAction("LOCK", "lock", Icons.Rounded.Lock, FlipPadColors.StatusErrCeramic, contentDescription = "Lock PC"),
+    DeckAction("DESK", "desktop", Icons.Rounded.DesktopWindows, contentDescription = "Show desktop"),
+    DeckAction("TASK", "taskmgr", Icons.Rounded.Memory, contentDescription = "Task manager"),
+    DeckAction("ALT+TB", "alttab", Icons.Rounded.SwapHoriz, contentDescription = "Switch window"),
+    DeckAction("SHOT", "screenshot", Icons.Rounded.Screenshot, FlipPadColors.StatusCyanCeramic, contentDescription = "Screenshot"),
+    DeckAction("CLOSE", "close_tab", Icons.Rounded.Close, FlipPadColors.AmberInkCeramic, contentDescription = "Close tab"),
+    DeckAction("NEWTAB", "new_tab", Icons.Rounded.Tab, contentDescription = "New tab"),
+    DeckAction("SLEEP", "sleep", Icons.Rounded.NightsStay, FlipPadColors.StatusErrCeramic, contentDescription = "Sleep PC"),
 )
 
-private val dslChips = listOf(
-    "{Win+D}", "{Ctrl+Shift+Esc}", "{Alt+Tab}", "{Win+L}",
-    "{mod+C}", "{mod+V}", "{mod+Z}", "{mod+W}", "{mod+T}",
-    "{Tab}", "{Enter}", "{Esc}", "{500ms}", "{250ms}",
-    "{VOL_UP}", "{VOL_DOWN}", "{MUTE}", "{PLAY_PAUSE}",
-    "{CLICK_LEFT}", "{CLICK_RIGHT}",
-)
+private const val MAX_CLIPBOARD_TYPE_CHARS = 2_000
+private const val MAX_IMPORT_JSON_CHARS = 256 * 1024
+private const val MAX_MACRO_NAME_CHARS = 48
+private const val MAX_MACRO_CATEGORY_CHARS = 24
+private const val MAX_MACRO_SEQUENCE_CHARS = 2_000
+
+private val dslTokenRegex = Regex("""\{([^{}]+)\}""")
+
+private fun dslChipsForOs(targetOs: TargetOs): List<String> = when (targetOs) {
+    TargetOs.MACOS -> listOf(
+        "{F11}", "{Alt+Cmd+Esc}", "{Cmd+Tab}", "{Ctrl+Cmd+Q}",
+        "{mod+C}", "{mod+V}", "{mod+Z}", "{mod+W}", "{mod+T}",
+        "{Tab}", "{Enter}", "{Esc}", "{500ms}", "{250ms}",
+        "{VOL_UP}", "{VOL_DOWN}", "{MUTE}", "{PLAY_PAUSE}",
+        "{CLICK_LEFT}", "{CLICK_RIGHT}",
+    )
+    TargetOs.LINUX -> listOf(
+        "{Win+D}", "{Ctrl+Alt+T}", "{Alt+Tab}", "{Win+L}",
+        "{mod+C}", "{mod+V}", "{mod+Z}", "{mod+W}", "{mod+T}",
+        "{Tab}", "{Enter}", "{Esc}", "{500ms}", "{250ms}",
+        "{VOL_UP}", "{VOL_DOWN}", "{MUTE}", "{PLAY_PAUSE}",
+        "{CLICK_LEFT}", "{CLICK_RIGHT}",
+    )
+    TargetOs.WINDOWS -> listOf(
+        "{Win+D}", "{Ctrl+Shift+Esc}", "{Alt+Tab}", "{Win+L}",
+        "{mod+C}", "{mod+V}", "{mod+Z}", "{mod+W}", "{mod+T}",
+        "{Tab}", "{Enter}", "{Esc}", "{500ms}", "{250ms}",
+        "{VOL_UP}", "{VOL_DOWN}", "{MUTE}", "{PLAY_PAUSE}",
+        "{CLICK_LEFT}", "{CLICK_RIGHT}",
+    )
+}
+
+private fun findUnknownDslTokens(raw: String, os: TargetOs): List<String> {
+    if (raw.isBlank()) return emptyList()
+    val unknown = mutableListOf<String>()
+    val scrubbed = raw.replace("{{", "").replace("}}", "")
+    for (match in dslTokenRegex.findAll(scrubbed)) {
+        val token = match.groupValues[1].trim()
+        if (token.isEmpty()) continue
+        val parsed = ActionSequenceParser.parse("{$token}", os)
+        if (parsed.size == 1 && parsed[0] is MacroStep.TypeText && (parsed[0] as MacroStep.TypeText).text == "{$token}") {
+            unknown.add("{$token}")
+        }
+    }
+    return unknown.distinct()
+}
+
+private fun isValidFlipPadBackupJson(raw: String): Boolean {
+    if (raw.isBlank() || raw.length > MAX_IMPORT_JSON_CHARS) return false
+    return runCatching {
+        val obj = org.json.JSONObject(raw)
+        val knownKeys = listOf("settings", "macros", "activeLayouts", "customLayouts", "hostProfiles")
+        knownKeys.any { obj.has(it) && !obj.isNull(it) }
+    }.getOrDefault(false)
+}
+
+private fun stripSecurityFieldsFromBackup(raw: String): String = runCatching {
+    val root = org.json.JSONObject(raw)
+    root.remove("hostProfiles")
+    root.optJSONObject("settings")?.remove("savedPin")
+    root.toString()
+}.getOrDefault(raw)
 
 @Composable
 fun DeckScreen(
@@ -143,15 +206,25 @@ fun DeckScreen(
     onExportJson: () -> String,
     onImportJson: (String) -> Boolean,
     onShowMessage: (String) -> Unit,
+    pcClipboardText: String? = null,
+    onRequestPcClipboard: () -> Unit = {},
+    onPushPcClipboard: (String) -> Unit = {},
+    onClearPcClipboard: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val clipboard = LocalClipboardManager.current
     var editingMacro by remember { mutableStateOf<MacroPreset?>(null) }
     var showMacroModal by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
+    var showImportConfirm by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
     var exportText by remember { mutableStateOf("") }
     var importText by remember { mutableStateOf("") }
+    var allowSecurityOverwrite by remember { mutableStateOf(false) }
+    var pendingSystemCmd by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteMacro by remember { mutableStateOf<MacroPreset?>(null) }
+    var pendingTypeClipboard by remember { mutableStateOf<String?>(null) }
+    var revealPcClipboard by remember { mutableStateOf(false) }
     var presenterExpanded by remember { mutableStateOf(false) }
     var manualProfileId by remember { mutableStateOf<String?>(null) }
     var timerSeconds by remember { mutableIntStateOf(0) }
@@ -265,14 +338,18 @@ fun DeckScreen(
                                 label = action.label,
                                 icon = action.icon,
                                 iconTint = action.accent,
-                                ledColor = if (action.showLedDot) FlipPadColors.LedOff else null,
                                 onClick = {
-                                    triggerPulse()
-                                    onSystemCommand(action.cmd)
+                                    if (action.cmd == "lock" || action.cmd == "sleep") {
+                                        pendingSystemCmd = action.cmd
+                                    } else {
+                                        triggerPulse()
+                                        onSystemCommand(action.cmd)
+                                    }
                                 },
                                 hapticsEnabled = hapticsEnabled,
                                 height = 50.dp,
                                 fontSize = 10.5.sp,
+                                contentDescriptionOverride = action.contentDescription,
                                 modifier = Modifier.weight(1f),
                             )
                         }
@@ -308,12 +385,15 @@ fun DeckScreen(
                     label = "TYPE CLIPBOARD",
                     enamelFill = true,
                     onClick = {
-                        triggerPulse()
                         val text = clipboard.getText()?.text.orEmpty()
-                        onTypeClipboard(text)
+                        if (text.isEmpty()) {
+                            onShowMessage("Clipboard is empty")
+                        } else {
+                            pendingTypeClipboard = text
+                        }
                     },
                     hapticsEnabled = hapticsEnabled,
-                    height = 44.dp,
+                    height = 48.dp,
                     fontSize = 10.5.sp,
                     modifier = Modifier.weight(1.2f),
                 )
@@ -323,10 +403,106 @@ fun DeckScreen(
                     ledColor = if (presenterExpanded) FlipPadColors.LedAmberCore else FlipPadColors.LedOff,
                     onClick = { presenterExpanded = !presenterExpanded },
                     hapticsEnabled = hapticsEnabled,
+                    height = 48.dp,
+                    fontSize = 10.5.sp,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                TactileButton(
+                    label = "PULL PC CLIP",
+                    onClick = {
+                        triggerPulse()
+                        onRequestPcClipboard()
+                    },
+                    hapticsEnabled = hapticsEnabled,
                     height = 44.dp,
                     fontSize = 10.5.sp,
                     modifier = Modifier.weight(1f),
                 )
+                TactileButton(
+                    label = "PUSH TO PC",
+                    onClick = {
+                        val text = clipboard.getText()?.text.orEmpty()
+                        if (text.isEmpty()) {
+                            onShowMessage("Phone clipboard is empty")
+                        } else {
+                            triggerPulse()
+                            onPushPcClipboard(text)
+                            onShowMessage("Sent ${text.length} chars to PC clipboard")
+                        }
+                    },
+                    hapticsEnabled = hapticsEnabled,
+                    height = 44.dp,
+                    fontSize = 10.5.sp,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            if (!pcClipboardText.isNullOrEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                OledCavity(
+                    cornerRadius = 8.dp,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { revealPcClipboard = !revealPcClipboard },
+                        ) {
+                            Text(
+                                text = "PC CLIPBOARD (${pcClipboardText.length} chars) • ${if (revealPcClipboard) "tap to hide" else "tap to reveal"}",
+                                color = FlipPadColors.OledMicro,
+                                fontFamily = RedHatMonoFamily,
+                                fontSize = 10.5.sp,
+                            )
+                            Text(
+                                text = if (revealPcClipboard) pcClipboardText.take(180) else "••••••••••••",
+                                color = FlipPadColors.OledInkSecondary,
+                                fontFamily = RedHatMonoFamily,
+                                fontSize = 10.5.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(pcClipboardText))
+                                onShowMessage("Copied PC clipboard to phone")
+                            },
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = "Copy PC clipboard to phone",
+                                tint = FlipPadColors.OledAmber,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                revealPcClipboard = false
+                                onClearPcClipboard()
+                            },
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Clear PC clipboard preview",
+                                tint = FlipPadColors.OledInkSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
             }
             AnimatedVisibility(visible = presenterExpanded) {
                 Column(modifier = Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -468,7 +644,8 @@ fun DeckScreen(
                         showExportDialog = true
                     }
                     HeaderChip("IMP", Icons.Rounded.Download) {
-                        importText = clipboard.getText()?.text.orEmpty()
+                        importText = ""
+                        allowSecurityOverwrite = false
                         showImportDialog = true
                     }
                     HeaderChip("NEW", Icons.Rounded.Add) {
@@ -492,7 +669,7 @@ fun DeckScreen(
                                 editingMacro = macro
                                 showMacroModal = true
                             },
-                            onDelete = { onDeleteCustomMacro(macro.id) },
+                            onDelete = { pendingDeleteMacro = macro },
                         )
                     }
                 }
@@ -519,6 +696,139 @@ fun DeckScreen(
         }
     }
 
+    pendingSystemCmd?.let { cmd ->
+        val actionName = if (cmd == "sleep") "Sleep PC" else "Lock PC"
+        val warning = if (cmd == "sleep") {
+            "This will suspend your PC immediately and disconnect active Wi-Fi/USB control."
+        } else {
+            "This will lock your PC session immediately."
+        }
+        AlertDialog(
+            onDismissRequest = { pendingSystemCmd = null },
+            containerColor = FlipPadColors.Ceramic,
+            titleContentColor = FlipPadColors.InkPrimary,
+            textContentColor = FlipPadColors.InkSecondary,
+            title = {
+                Text("$actionName?", fontFamily = HankenGroteskFamily, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            },
+            text = {
+                Text(warning, fontFamily = HankenGroteskFamily, fontSize = 13.sp, color = FlipPadColors.InkSecondary)
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingSystemCmd = null
+                        triggerPulse()
+                        onSystemCommand(cmd)
+                    },
+                ) {
+                    Text(actionName.uppercase(), color = FlipPadColors.StatusErrCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingSystemCmd = null }) {
+                    Text("CANCEL", color = FlipPadColors.InkSecondary, fontFamily = HankenGroteskFamily)
+                }
+            },
+        )
+    }
+
+    pendingDeleteMacro?.let { macro ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteMacro = null },
+            containerColor = FlipPadColors.Ceramic,
+            titleContentColor = FlipPadColors.InkPrimary,
+            textContentColor = FlipPadColors.InkSecondary,
+            title = {
+                Text("Delete \"${macro.name}\"?", fontFamily = HankenGroteskFamily, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            },
+            text = {
+                Text("This custom macro will be permanently removed.", fontFamily = HankenGroteskFamily, fontSize = 13.sp)
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteMacro = null
+                        onDeleteCustomMacro(macro.id)
+                    },
+                ) {
+                    Text("DELETE", color = FlipPadColors.StatusErrCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteMacro = null }) {
+                    Text("CANCEL", color = FlipPadColors.InkSecondary, fontFamily = HankenGroteskFamily)
+                }
+            },
+        )
+    }
+
+    pendingTypeClipboard?.let { text ->
+        val isTruncated = text.length > MAX_CLIPBOARD_TYPE_CHARS
+        val nonAsciiCount = text.count { it.code > 127 }
+        val preview = text.take(240)
+        AlertDialog(
+            onDismissRequest = { pendingTypeClipboard = null },
+            containerColor = FlipPadColors.Ceramic,
+            titleContentColor = FlipPadColors.InkPrimary,
+            textContentColor = FlipPadColors.InkSecondary,
+            title = {
+                Text("Type clipboard to PC?", fontFamily = HankenGroteskFamily, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = preview + if (text.length > 240) "…" else "",
+                        fontFamily = RedHatMonoFamily,
+                        fontSize = 11.sp,
+                        color = FlipPadColors.InkPrimary,
+                    )
+                    Text(
+                        text = "${text.length} chars — only confirm if you intend to type this into the focused PC window (check for passwords/OTPs).",
+                        fontFamily = HankenGroteskFamily,
+                        fontSize = 12.sp,
+                        color = FlipPadColors.InkSecondary,
+                    )
+                    if (isTruncated) {
+                        Text(
+                            text = "Warning: text exceeds $MAX_CLIPBOARD_TYPE_CHARS chars and will be truncated.",
+                            fontFamily = HankenGroteskFamily,
+                            fontSize = 12.sp,
+                            color = FlipPadColors.StatusWarnCeramic,
+                        )
+                    }
+                    if (nonAsciiCount > 0) {
+                        Text(
+                            text = "Note: $nonAsciiCount non-ASCII character(s) may be skipped on Bluetooth HID.",
+                            fontFamily = HankenGroteskFamily,
+                            fontSize = 12.sp,
+                            color = FlipPadColors.StatusWarnCeramic,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingTypeClipboard = null
+                        triggerPulse()
+                        onTypeClipboard(text)
+                    },
+                ) {
+                    Text("TYPE", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingTypeClipboard = null }) {
+                    Text("CANCEL", color = FlipPadColors.InkSecondary, fontFamily = HankenGroteskFamily)
+                }
+            },
+        )
+    }
+
     if (showMacroModal) {
         MacroEditorDialog(
             initial = editingMacro,
@@ -540,20 +850,29 @@ fun DeckScreen(
                 Text("Export JSON", fontFamily = HankenGroteskFamily, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
             },
             text = {
-                OutlinedTextField(
-                    value = exportText,
-                    onValueChange = {},
-                    readOnly = true,
-                    maxLines = 10,
-                    textStyle = TextStyle(fontFamily = RedHatMonoFamily, fontSize = 11.sp, color = FlipPadColors.InkPrimary),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = FlipPadColors.InkPrimary,
-                        unfocusedBorderColor = FlipPadColors.HairlineRule,
-                        focusedContainerColor = FlipPadColors.CeramicLo,
-                        unfocusedContainerColor = FlipPadColors.CeramicLo,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    OutlinedTextField(
+                        value = exportText,
+                        onValueChange = {},
+                        readOnly = true,
+                        maxLines = 10,
+                        textStyle = TextStyle(fontFamily = RedHatMonoFamily, fontSize = 11.sp, color = FlipPadColors.InkPrimary),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = FlipPadColors.InkPrimary,
+                            unfocusedBorderColor = FlipPadColors.HairlineRule,
+                            focusedContainerColor = FlipPadColors.CeramicLo,
+                            unfocusedContainerColor = FlipPadColors.CeramicLo,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "PIN and auth tokens are redacted. Saved IPs, MAC addresses, and fingerprints are included.",
+                        color = FlipPadColors.InkSecondary,
+                        fontFamily = HankenGroteskFamily,
+                        fontSize = 11.5.sp,
+                    )
+                }
             },
             confirmButton = {
                 TextButton(
@@ -563,7 +882,7 @@ fun DeckScreen(
                         showExportDialog = false
                     },
                 ) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy JSON", tint = FlipPadColors.AmberInkCeramic, modifier = Modifier.size(15.dp))
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = FlipPadColors.AmberInkCeramic, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("COPY", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
                 }
@@ -577,6 +896,8 @@ fun DeckScreen(
     }
 
     if (showImportDialog) {
+        val tooLarge = importText.length > MAX_IMPORT_JSON_CHARS
+        val validJson = !tooLarge && isValidFlipPadBackupJson(importText)
         AlertDialog(
             onDismissRequest = { showImportDialog = false },
             containerColor = FlipPadColors.Ceramic,
@@ -585,34 +906,124 @@ fun DeckScreen(
                 Text("Import JSON", fontFamily = HankenGroteskFamily, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
             },
             text = {
-                OutlinedTextField(
-                    value = importText,
-                    onValueChange = { importText = it },
-                    placeholder = { Text("Paste FlipPad JSON export...", fontFamily = RedHatMonoFamily, fontSize = 11.sp) },
-                    maxLines = 10,
-                    textStyle = TextStyle(fontFamily = RedHatMonoFamily, fontSize = 11.sp, color = FlipPadColors.InkPrimary),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = FlipPadColors.InkPrimary,
-                        unfocusedBorderColor = FlipPadColors.HairlineRule,
-                        focusedContainerColor = FlipPadColors.CeramicLo,
-                        unfocusedContainerColor = FlipPadColors.CeramicLo,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = importText,
+                        onValueChange = { importText = it.take(MAX_IMPORT_JSON_CHARS + 1) },
+                        placeholder = { Text("Paste FlipPad JSON export...", fontFamily = RedHatMonoFamily, fontSize = 11.sp) },
+                        maxLines = 10,
+                        isError = importText.isNotBlank() && !validJson,
+                        textStyle = TextStyle(fontFamily = RedHatMonoFamily, fontSize = 11.sp, color = FlipPadColors.InkPrimary),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = FlipPadColors.InkPrimary,
+                            unfocusedBorderColor = FlipPadColors.HairlineRule,
+                            focusedContainerColor = FlipPadColors.CeramicLo,
+                            unfocusedContainerColor = FlipPadColors.CeramicLo,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(
+                            onClick = { importText = clipboard.getText()?.text.orEmpty().take(MAX_IMPORT_JSON_CHARS + 1) },
+                        ) {
+                            Text("PASTE CLIPBOARD", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontSize = 11.5.sp)
+                        }
+                        if (tooLarge) {
+                            Text("Max 256 KB", color = FlipPadColors.StatusErrCeramic, fontFamily = RedHatMonoFamily, fontSize = 10.5.sp)
+                        } else if (importText.isNotBlank() && !validJson) {
+                            Text("Invalid backup JSON", color = FlipPadColors.StatusErrCeramic, fontFamily = RedHatMonoFamily, fontSize = 10.5.sp)
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
-                    onClick = {
-                        val ok = onImportJson(importText)
-                        onShowMessage(if (ok) "Imported settings & macros" else "Invalid JSON format")
-                        if (ok) showImportDialog = false
-                    },
+                    enabled = validJson,
+                    onClick = { showImportConfirm = true },
                 ) {
-                    Text("IMPORT", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
+                    Text(
+                        "REVIEW",
+                        color = if (validJson) FlipPadColors.AmberInkCeramic else FlipPadColors.InkMuted,
+                        fontFamily = HankenGroteskFamily,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showImportDialog = false }) {
+                    Text("CANCEL", color = FlipPadColors.InkSecondary, fontFamily = HankenGroteskFamily)
+                }
+            },
+        )
+    }
+
+    if (showImportConfirm) {
+        AlertDialog(
+            onDismissRequest = { showImportConfirm = false },
+            containerColor = FlipPadColors.Ceramic,
+            titleContentColor = FlipPadColors.InkPrimary,
+            textContentColor = FlipPadColors.InkSecondary,
+            title = {
+                Text("Replace settings & macros?", fontFamily = HankenGroteskFamily, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Importing a backup overwrites matching settings, custom macros, and layouts. Existing pinned fingerprints and saved PIN are kept unless opted in below.",
+                        fontFamily = HankenGroteskFamily,
+                        fontSize = 12.5.sp,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable { allowSecurityOverwrite = !allowSecurityOverwrite },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        androidx.compose.material3.Checkbox(
+                            checked = allowSecurityOverwrite,
+                            onCheckedChange = null,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Allow replacing pinned PC fingerprints & saved PIN",
+                            color = FlipPadColors.InkPrimary,
+                            fontFamily = HankenGroteskFamily,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showImportConfirm = false
+                        val payload = if (allowSecurityOverwrite) {
+                            importText
+                        } else {
+                            stripSecurityFieldsFromBackup(importText)
+                        }
+                        val ok = onImportJson(payload)
+                        onShowMessage(if (ok) "Imported settings & macros" else "Invalid JSON format")
+                        if (ok) {
+                            importText = ""
+                            allowSecurityOverwrite = false
+                            showImportDialog = false
+                        }
+                    },
+                ) {
+                    Text("IMPORT", color = FlipPadColors.StatusErrCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showImportConfirm = false }) {
                     Text("CANCEL", color = FlipPadColors.InkSecondary, fontFamily = HankenGroteskFamily)
                 }
             },
@@ -628,15 +1039,16 @@ private fun HeaderChip(
 ) {
     Row(
         modifier = Modifier
-            .heightIn(min = 34.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(FlipPadColors.CeramicHi)
             .border(1.dp, FlipPadColors.HairlineRule, RoundedCornerShape(6.dp))
-            .clickable(onClick = onClick)
+            .semantics { role = Role.Button }
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, contentDescription = label, tint = FlipPadColors.AmberInkCeramic, modifier = Modifier.size(13.dp))
+        Icon(icon, contentDescription = null, tint = FlipPadColors.AmberInkCeramic, modifier = Modifier.size(13.dp))
         Spacer(Modifier.width(3.dp))
         Text(
             text = label,
@@ -693,11 +1105,11 @@ private fun MacroRow(
         }
         IconButton(
             onClick = onEdit,
-            modifier = Modifier.size(40.dp),
+            modifier = Modifier.size(48.dp),
         ) {
             Icon(
                 imageVector = Icons.Rounded.Edit,
-                contentDescription = "Edit macro ${macro.name}",
+                contentDescription = if (isCustom) "Edit macro ${macro.name}" else "Duplicate macro ${macro.name}",
                 tint = FlipPadColors.InkSecondary,
                 modifier = Modifier.size(18.dp),
             )
@@ -705,7 +1117,7 @@ private fun MacroRow(
         if (isCustom) {
             IconButton(
                 onClick = onDelete,
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(48.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Delete,
@@ -720,9 +1132,9 @@ private fun MacroRow(
             active = true,
             onClick = onRun,
             hapticsEnabled = hapticsEnabled,
-            height = 40.dp,
+            height = 44.dp,
             fontSize = 10.5.sp,
-            modifier = Modifier.width(52.dp),
+            modifier = Modifier.width(54.dp),
         )
     }
 }
@@ -737,8 +1149,15 @@ private fun MacroEditorDialog(
 ) {
     var name by remember { mutableStateOf(initial?.name ?: "") }
     var category by remember { mutableStateOf(initial?.category ?: "Custom") }
-    var sequence by remember { mutableStateOf(initial?.sequence ?: "{Win+D}") }
+    var sequenceField by remember {
+        val initSeq = initial?.sequence ?: "{Win+D}"
+        mutableStateOf(TextFieldValue(initSeq, selection = TextRange(initSeq.length)))
+    }
+    val sequence = sequenceField.text
     val parsedSteps = remember(sequence, targetOs) { ActionSequenceParser.parse(sequence, targetOs) }
+    val unknownTokens = remember(sequence, targetOs) { findUnknownDslTokens(sequence, targetOs) }
+    val canSave = sequence.trim().isNotEmpty()
+    val chips = remember(targetOs) { dslChipsForOs(targetOs) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -760,7 +1179,7 @@ private fun MacroEditorDialog(
             ) {
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { name = it },
+                    onValueChange = { name = it.take(MAX_MACRO_NAME_CHARS) },
                     label = { Text("Name", fontFamily = HankenGroteskFamily, fontSize = 11.5.sp) },
                     singleLine = true,
                     textStyle = TextStyle(fontFamily = HankenGroteskFamily, fontSize = 13.sp, color = FlipPadColors.InkPrimary),
@@ -774,7 +1193,7 @@ private fun MacroEditorDialog(
                 )
                 OutlinedTextField(
                     value = category,
-                    onValueChange = { category = it },
+                    onValueChange = { category = it.take(MAX_MACRO_CATEGORY_CHARS) },
                     label = { Text("Category", fontFamily = HankenGroteskFamily, fontSize = 11.5.sp) },
                     singleLine = true,
                     textStyle = TextStyle(fontFamily = HankenGroteskFamily, fontSize = 13.sp, color = FlipPadColors.InkPrimary),
@@ -787,9 +1206,14 @@ private fun MacroEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
-                    value = sequence,
-                    onValueChange = { sequence = it },
+                    value = sequenceField,
+                    onValueChange = { next ->
+                        if (next.text.length <= MAX_MACRO_SEQUENCE_CHARS) {
+                            sequenceField = next
+                        }
+                    },
                     label = { Text("Bracket DSL Sequence", fontFamily = HankenGroteskFamily, fontSize = 11.5.sp) },
+                    isError = !canSave,
                     textStyle = TextStyle(fontFamily = RedHatMonoFamily, fontSize = 11.5.sp, color = FlipPadColors.AmberInkCeramic),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = FlipPadColors.InkPrimary,
@@ -801,20 +1225,40 @@ private fun MacroEditorDialog(
                     maxLines = 4,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (unknownTokens.isNotEmpty()) {
+                    Text(
+                        text = "Unrecognized tokens (typed literally): ${unknownTokens.joinToString(", ")}",
+                        color = FlipPadColors.StatusWarnCeramic,
+                        fontFamily = RedHatMonoFamily,
+                        fontSize = 10.5.sp,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
 
                 SilkscreenRule(label = "quick insert")
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    dslChips.forEach { chip ->
+                    chips.forEach { chip ->
                         Box(
                             modifier = Modifier
+                                .heightIn(min = 36.dp)
                                 .clip(RoundedCornerShape(5.dp))
                                 .background(FlipPadColors.CeramicHi)
                                 .border(1.dp, FlipPadColors.HairlineRule, RoundedCornerShape(5.dp))
-                                .clickable { sequence += chip }
+                                .semantics { role = Role.Button }
+                                .clickable(role = Role.Button) {
+                                    val cur = sequenceField
+                                    val start = cur.selection.min.coerceIn(0, cur.text.length)
+                                    val end = cur.selection.max.coerceIn(start, cur.text.length)
+                                    val updated = (cur.text.substring(0, start) + chip + cur.text.substring(end))
+                                        .take(MAX_MACRO_SEQUENCE_CHARS)
+                                    val newCursor = (start + chip.length).coerceAtMost(updated.length)
+                                    sequenceField = TextFieldValue(updated, TextRange(newCursor))
+                                }
                                 .padding(horizontal = 8.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
                             Text(chip, color = FlipPadColors.InkPrimary, fontFamily = RedHatMonoFamily, fontSize = 10.5.sp)
                         }
@@ -841,6 +1285,7 @@ private fun MacroEditorDialog(
         },
         confirmButton = {
             TextButton(
+                enabled = canSave,
                 onClick = {
                     val trimmedName = name.trim().ifEmpty { "Macro" }
                     val id = initial?.id?.takeIf { it.isNotEmpty() } ?: "custom_${UUID.randomUUID().toString().take(8)}"
@@ -855,7 +1300,12 @@ private fun MacroEditorDialog(
                     )
                 },
             ) {
-                Text("SAVE", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
+                Text(
+                    "SAVE",
+                    color = if (canSave) FlipPadColors.AmberInkCeramic else FlipPadColors.InkMuted,
+                    fontFamily = HankenGroteskFamily,
+                    fontWeight = FontWeight.Bold,
+                )
             }
         },
         dismissButton = {

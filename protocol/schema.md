@@ -1,6 +1,6 @@
 # FlipPad Wire & HID Protocol Schema
 
-Protocol Version: `1` (frozen contract shared by Android app, Windows companion, and Browser/Tailscale controller)
+Protocol Version: `1` (contract shared by Android app, Windows companion, and Browser/Tailscale controller; Companion `SERVER_VERSION = "1.0.13"`)
 
 All network transports carry **UTF-8 JSON objects** keyed by `"t"` (message type).  
 Optional fields may be omitted when zero/default unless noted otherwise.
@@ -11,12 +11,21 @@ Optional fields may be omitted when zero/default unless noted otherwise.
 
 | Transport | Endpoint | Framing | Primary Use |
 | --- | --- | --- | --- |
-| **Bluetooth HID** (`BLUETOOTH_HID`) | Paired Host (`BluetoothHidDevice`) | Native USB HID 1.11 reports (IDs `1..5`) | Zero-software PC/Linux/macOS control |
+| **Bluetooth HID** (`BLUETOOTH_HID`) | Paired Host (`BluetoothHidDevice`) | Native USB HID 1.11 reports (`COMBO_ALL`: IDs `1..4`; `MOUSE_KB_MEDIA`: IDs `1,2,3,5`) | Zero-software PC/Linux/macOS control |
 | **Wi-Fi / Tailscale UDP** (`WIFI_UDP`) | `<host>:37284/udp` (LAN broadcast `255.255.255.255:37284` + subnet + direct Tailscale `100.64.0.0/10`) | 1 UTF-8 JSON message per datagram | Ultra-low-latency local or Tailscale control |
-| **USB Cable ADB TCP** (`USB_ADB`) | `127.0.0.1:37284/tcp` via `adb reverse tcp:37284 tcp:37284` | `uint32be length` (4 bytes big-endian, max `65536` bytes) + UTF-8 JSON payload | Deterministic wired zero-interference link |
-| **Browser / WebUI HTTP + WebSocket** | `http://<host>:37285/` + `ws://<host>:37285/ws` (RFC 6455) | Standard WebSocket UTF-8 text frames carrying the same JSON schema | Zero-install fallback & Tailscale browser control |
+| **Direct USB AOA** (`USB_AOA`) | Android Open Accessory (Google VID `0x18D1`, PID `0x2D00`/`0x2D01`) | `uint32be length` (max `65536` bytes) + UTF-8 JSON | Zero-ADB direct USB control |
+| **USB Cable ADB TCP** (`USB_ADB`) | `127.0.0.1:37284/tcp` via `adb reverse tcp:37284 tcp:37284` | `uint32be length` (4 bytes big-endian, max `65536` bytes) + UTF-8 JSON payload | Deterministic wired link (uses same 2-step ECDH + auth flow — no blind loopback trust) |
+| **Browser / WebUI HTTP + WebSocket** | `http://<host>:37285/` + `ws://<host>:37285/ws` (RFC 6455) | Standard WebSocket UTF-8 text frames carrying the same JSON schema | Zero-install LAN/Tailscale fallback |
+| **Browser / WebUI HTTPS + WSS** | `https://<host>:37286/` + `wss://<host>:37286/ws` (local private Root CA) | TLS-wrapped HTTP + RFC 6455 WebSocket | Encrypted browser transport & iOS/Android motion APIs |
+| **Cemuhook DSU v1001** | `127.0.0.1:26760/udp` (loopback only) | Cemuhook DSU v1001 binary packets (CRC32 + `µs` monotonic timestamp) | Local emulator motion/controller feed |
 
-### TCP Length-Prefixed Framing (`USB_ADB`)
+### Local Desktop Admin HTTP API (`/desktop`, `/api/*`)
+- Companion generates a random 32-byte hex admin token per launch.
+- Loopback `GET /desktop` injects `<meta name="flippad-admin-token" content="<token>">` and sets `Set-Cookie: flippad_admin=<token>; HttpOnly; SameSite=Strict; Path=/`.
+- Admin routes (`/api/devices*`, `/api/pair/*`, `/api/input/release`, `/api/system/*`, `/api/update/*`, `/api/telemetry`, `/api/shutdown`) require loopback origin + matching `X-FlipPad-Admin-Token` header or `flippad_admin` cookie.
+- Public LAN routes (`/api/info`, `/api/qr`, `/cert`, `/flippad-ca.crt`, static assets, `/ws`) remain accessible without the admin token.
+
+### TCP / USB Length-Prefixed Framing (`USB_ADB` / `USB_AOA`)
 
 ```text
 +-------------------------------+----------------------------------------+
@@ -58,50 +67,81 @@ Optional fields may be omitted when zero/default unless noted otherwise.
 - `tailscaleIp`: string or `null` when Tailscale is not active.
 - `pinRequired`: `true` if the server requires pairing approval or a PIN on non-loopback transports.
 
-### `hello` (Client -> Host)
+### 2-Step ECDH-First Handshake (Phase 1 Plaintext → Phase 2 Encrypted)
+
+#### Phase 1 `hello` (Client -> Host, Plaintext — NO secrets)
 ```json
 {
   "t": "hello",
   "name": "Android Phone",
   "proto": 1,
-  "pin": "4821",
-  "deviceId": "fp-dev-uuid",
-  "authToken": "<previously-issued-token>",
-  "pubKey": "<base64-P256-SPKI-DER>",
-  "fp": "11:22:33:44:55:66:77:88"
+  "pubKey": "<base64-P256-SPKI-DER>"
 }
 ```
-- `pin`: optional string (used on WebUI or explicit `--pin` mode; ignored for UDP bypass when host runs in default `approval` mode).
-- `deviceId` + `authToken`: TOFU reconnect credential issued on first approved pairing.
-- `pubKey`: ephemeral client P-256 SPKI DER public key (base64) for ECDH session establishment.
+- Must NOT carry `pin`, `authToken`, `deviceId`, `rotateToken`, or `pairTicket` in plaintext.
 
-### `pair_pending` (Host -> Client UDP, 1-tap approval mode)
+#### `ecdh_ready` (Host -> Client, Plaintext — NO `authToken`)
+```json
+{
+  "t": "ecdh_ready",
+  "hostId": "a1b2c3d4e5f6",
+  "hostName": "DESKTOP-PC",
+  "version": "1.0.13",
+  "fp": "AA:BB:CC:DD:EE:FF:00:11",
+  "pubKey": "<base64-server-ephemeral-P256-SPKI-DER>",
+  "idPubKey": "<base64-host-identity-P256-SPKI-DER>",
+  "ecdhSig": "<base64-ECDSA-SHA256-DER-signature>",
+  "pinRequired": true,
+  "pairMode": "approval",
+  "encRequired": true
+}
+```
+- Client verifies `formatFingerprint(idPubKey) == fp`, enforces TOFU pinning on `fp`, and verifies `SHA256withECDSA` over `flippad-ecdh-v1|<hostId>|<FP_UPPER>|<clientPubKey>|<serverPubKey>` before deriving the AES-256-GCM session key.
+
+#### Phase 2 `hello` (Client -> Host, Strictly inside `enc`)
+```json
+{
+  "t": "hello",
+  "name": "Android Phone",
+  "proto": 1,
+  "deviceId": "fp-dev-uuid",
+  "pin": "4821",
+  "authToken": "<previously-issued-token>",
+  "rotateToken": false,
+  "pairTicket": "<optional-one-time-ticket>",
+  "clientPubKey": "<base64-client-ephemeral-P256-SPKI-DER>"
+}
+```
+- Companion responds **encrypted** inside `enc` with `welcome`, `pair_pending`, `pair_rejected`, or `error`.
+- `pairMode` defaults to `"approval"` (`--pair-mode approval`).
+
+### `pair_pending` (Host -> Client, encrypted inside `enc` in approval mode)
 ```json
 {
   "t": "pair_pending",
   "hostId": "a1b2c3d4e5f6",
   "hostName": "DESKTOP-PC",
   "fp": "AA:BB:CC:DD:EE:FF:00:11",
-  "verifyCode": "482-913",
+  "verifyCode": "A3F9-1C2B",
   "timeoutSec": 30
 }
 ```
-- Sent when an untrusted UDP client connects in `approval` mode and the desktop host prompts the user to click **Allow** or **Block**.
+- Sent when an untrusted client connects in `approval` mode and the desktop host prompts the user to click **Allow** or **Block**. `verifyCode` is 8 uppercase hex chars formatted `XXXX-XXXX`; `timeoutSec` is clamped `1..300`.
 
-### `pair_rejected` (Host -> Client UDP)
+### `pair_rejected` (Host -> Client)
 ```json
 { "t": "pair_rejected", "reason": "denied" }
 ```
-- `reason`: `"denied"` or `"blocked"`.
+- `reason`: `"denied"`, `"blocked"`, `"revoked"`, or `"ticket_invalid"`.
 
-### `welcome` (Host -> Client)
+### `welcome` (Host -> Client, encrypted inside `enc`)
 ```json
 {
   "t": "welcome",
   "hostId": "a1b2c3d4e5f6",
   "hostName": "DESKTOP-PC",
   "os": "windows",
-  "version": "1.0.0",
+  "version": "1.0.13",
   "tailscaleIp": null,
   "vigem": false,
   "pinOk": true,
@@ -109,14 +149,14 @@ Optional fields may be omitted when zero/default unless noted otherwise.
   "pubKey": "<base64-server-ephemeral-P256-SPKI-DER>",
   "idPubKey": "<base64-host-identity-P256-SPKI-DER>",
   "ecdhSig": "<base64-ECDSA-SHA256-DER-signature>",
-  "authToken": "<new-token-on-first-pair>"
+  "authToken": "<new-token-on-first-pair-or-rotation>"
 }
 ```
 - `vigem`: `true` if ViGEmBus virtual XInput controller driver is available; `false` means keyboard-fallback gamepad mode is active.
 - `pinOk`: `false` (default fail-closed if omitted) when authentication failed.
-- `idPubKey` + `ecdhSig`: host persistent P-256 public key and `SHA256withECDSA` signature over UTF-8 transcript `flippad-ecdh-v1|<hostId>|<fp>|<clientPubKey>|<serverPubKey>`. Clients verify `formatFingerprint(idPubKey) == fp` and the signature before deriving the session key.
+- `idPubKey` + `ecdhSig`: host persistent P-256 public key and `SHA256withECDSA` signature over UTF-8 transcript `flippad-ecdh-v1|<hostId>|<FP_UPPER>|<clientPubKey>|<serverPubKey>` (trimmed).
 
-### `enc` (Encrypted UDP Envelope — Bidirectional after `welcome`)
+### `enc` (Encrypted Envelope — Bidirectional after Phase 1 `ecdh_ready`)
 ```json
 {
   "t": "enc",
@@ -127,14 +167,14 @@ Optional fields may be omitted when zero/default unless noted otherwise.
 }
 ```
 - Session key: 32-byte AES-256-GCM key derived via P-256 ECDH + HKDF-SHA256 (`salt="flippad-v2-salt"`, `info="flippad-v2-aes256gcm"`).
-- `seq`: strictly positive 32-bit monotonic counter passed as 4-byte big-endian GCM AAD and validated against a 64-bit sliding anti-replay window.
-- Once an encrypted session is established, plaintext input frames are rejected with `error` (`ENC_REQUIRED`).
+- `seq`: strictly positive 32-bit monotonic integer counter passed as 4-byte big-endian GCM AAD and validated against a **128-bit sliding anti-replay window** (Rust, Android, and Web).
+- Once an encrypted session is established, plaintext input frames (and plaintext credential-less `hello` without `pubKey`) are rejected with `error` (`ENC_REQUIRED`) without mutating the active session.
 
 ### `error` (Host -> Client)
 ```json
 { "t": "error", "code": "AUTH_REQUIRED", "msg": "Not authenticated" }
 ```
-- Common codes: `AUTH_REQUIRED`, `RATE_LIMITED`, `ENC_REQUIRED`, `ENC_INVALID`, `REPLAY`.
+- Common codes: `AUTH_REQUIRED`, `RATE_LIMITED`, `ENC_REQUIRED`, `ENC_NOT_READY`, `ENC_INVALID`, `ECDH_FAILED`, `INVALID_TRANSPORT`, `UNKNOWN_TYPE`, `REPLAY`.
 
 ### `ping` (Client -> Host, every 2000 ms)
 ```json
@@ -183,7 +223,7 @@ Optional fields may be omitted when zero/default unless noted otherwise.
 ```json
 { "t": "text", "s": "Hello, FlipPad!" }
 ```
-- Host injects Unicode characters (`KEYEVENTF_UNICODE` on Windows).
+- Host injects Unicode characters (`KEYEVENTF_UNICODE` on Windows, capped at `4,096` UTF-16 code units).
 - Over Bluetooth HID (no Unicode wire command), Android translates ASCII/supported characters using `HidCharMap`.
 
 ### `consumer` (Media / system usage code)
@@ -245,6 +285,12 @@ Optional fields may be omitted when zero/default unless noted otherwise.
 ```
 - `lvl`: integer clamped to `0..100`.
 
+### `motion` (IMU accel/gyro telemetry forwarded to DSU)
+```json
+{ "t": "motion", "ax": 0.0, "ay": 0.98, "az": 0.0, "gx": 0.0, "gy": 0.0, "gz": 0.0, "tsUs": 1735056000000 }
+```
+- `ax`, `ay`, `az` (in `g`): clamped to `[-32.0, 32.0]` on both Android and Windows Companion.
+
 ### `telemetry` (Request: Client -> Host; Response: Host -> Client)
 ```json
 {
@@ -258,7 +304,7 @@ Optional fields may be omitted when zero/default unless noted otherwise.
   "elevated": false
 }
 ```
-- Clients send `{ "t": "telemetry" }` to poll active window & system stats; `elevated` (aliased to `admin` on Android) indicates an elevated/UIPI foreground window.
+- Clients send `{ "t": "telemetry" }` to poll active window & system stats; `elevated` (accepted as `elevated` or legacy `admin` on Android decode) indicates an elevated/UIPI foreground window.
 
 ### `clip_get`, `clip_set`, `clipboard`, `clip_ack` (2-Way Clipboard Sync)
 ```json
@@ -267,7 +313,7 @@ Optional fields may be omitted when zero/default unless noted otherwise.
 { "t": "clip_set", "text": "copied from phone" }
 { "t": "clip_ack", "ok": true }
 ```
-- Text payloads are truncated to 8,192 characters on the host.
+- Text payloads are truncated to `8,192` UTF-16 code units (preserving surrogate pairs) on the host. `clip_set` always responds with `clip_ack` (`ok: false` if `text` is missing or not a string).
 
 ### `system` (Deck quick commands)
 ```json
@@ -283,8 +329,8 @@ On `BLUETOOTH_HID` mode (where there is no companion daemon), Android maps `syst
 ## 4. Bluetooth USB HID 1.11 Report IDs
 
 Composite HID descriptor profiles:
-- **`COMBO_ALL`**: Report IDs `1, 2, 3, 4, 5`
-- **`MOUSE_KB_MEDIA`**: Report IDs `1, 2, 3, 5` (compatibility fallback for hosts that misbehave with composite gamepads)
+- **`COMBO_ALL`**: Report IDs `1, 2, 3, 4` (**235 bytes** total; omits optional Battery report ID `5` to stay `<= 240 bytes` so Android 11 / MediaTek SDP records never drop)
+- **`MOUSE_KB_MEDIA`**: Report IDs `1, 2, 3, 5` (**180 bytes** total; compatibility fallback for hosts that misbehave with composite gamepads)
 
 | Report ID | Device | Direction | Payload Layout (excluding Report ID byte) |
 | --- | --- | --- | --- |

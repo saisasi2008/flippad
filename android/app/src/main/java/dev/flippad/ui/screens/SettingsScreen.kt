@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -45,6 +46,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -311,8 +316,8 @@ private fun GyroSettingsSection(
                     label = "gyro sens",
                     value = settings.gyroSensitivity,
                     valueRange = 0.2f..5.0f,
-                    defaultValue = 1.6f,
-                    valueText = "${String.format("%.1f", settings.gyroSensitivity)}×",
+                    defaultValue = 1.2f,
+                    valueText = "${String.format(Locale.US, "%.1f", settings.gyroSensitivity)}×",
                     onValueChange = { v -> onUpdateSettings { it.copy(gyroSensitivity = v) } },
                     hapticsEnabled = settings.hapticsEnabled,
                 )
@@ -320,8 +325,8 @@ private fun GyroSettingsSection(
                     label = "deadzone",
                     value = settings.gyroDeadzone,
                     valueRange = 0.0f..10.0f,
-                    defaultValue = 1.2f,
-                    valueText = "${String.format("%.1f", settings.gyroDeadzone)}°/s",
+                    defaultValue = 1.5f,
+                    valueText = "${String.format(Locale.US, "%.1f", settings.gyroDeadzone)}°/s",
                     onValueChange = { v -> onUpdateSettings { it.copy(gyroDeadzone = v) } },
                     hapticsEnabled = settings.hapticsEnabled,
                 )
@@ -330,7 +335,7 @@ private fun GyroSettingsSection(
                     value = settings.gyroAccel,
                     valueRange = 1.0f..3.0f,
                     defaultValue = 1.0f,
-                    valueText = if (settings.gyroAccel <= 1.05f) "OFF" else "${String.format("%.2f", settings.gyroAccel)}×",
+                    valueText = if (settings.gyroAccel <= 1.05f) "OFF" else "${String.format(Locale.US, "%.2f", settings.gyroAccel)}×",
                     onValueChange = { v -> onUpdateSettings { it.copy(gyroAccel = v) } },
                     hapticsEnabled = settings.hapticsEnabled,
                 )
@@ -510,8 +515,8 @@ private fun GyroSettingsSection(
                     label = "deadzone",
                     value = settings.tiltDeadzoneDeg,
                     valueRange = 0f..15f,
-                    defaultValue = 1.5f,
-                    valueText = "${String.format("%.1f", settings.tiltDeadzoneDeg)}°",
+                    defaultValue = 0.6f,
+                    valueText = "${String.format(Locale.US, "%.1f", settings.tiltDeadzoneDeg)}°",
                     onValueChange = { v ->
                         onUpdateSettings { it.copy(tiltDeadzoneDeg = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
                     },
@@ -522,8 +527,8 @@ private fun GyroSettingsSection(
                         label = "curve exp",
                         value = settings.tiltExponent,
                         valueRange = 0.5f..3.0f,
-                        defaultValue = 1.35f,
-                        valueText = String.format("%.2f", settings.tiltExponent),
+                        defaultValue = 1.25f,
+                        valueText = String.format(Locale.US, "%.2f", settings.tiltExponent),
                         onValueChange = { v ->
                             onUpdateSettings { it.copy(tiltExponent = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
                         },
@@ -535,8 +540,8 @@ private fun GyroSettingsSection(
                         label = "1€ beta",
                         value = settings.tiltBeta,
                         valueRange = 0.0f..0.40f,
-                        defaultValue = 0.08f,
-                        valueText = String.format("%.2f", settings.tiltBeta),
+                        defaultValue = 0.12f,
+                        valueText = String.format(Locale.US, "%.2f", settings.tiltBeta),
                         onValueChange = { v ->
                             onUpdateSettings { it.copy(tiltBeta = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
                         },
@@ -546,8 +551,8 @@ private fun GyroSettingsSection(
                         label = "1€ cutoff",
                         value = settings.tiltMinCutoffHz,
                         valueRange = 0.5f..8.0f,
-                        defaultValue = 2.5f,
-                        valueText = "${String.format("%.1f", settings.tiltMinCutoffHz)} Hz",
+                        defaultValue = 1.8f,
+                        valueText = "${String.format(Locale.US, "%.1f", settings.tiltMinCutoffHz)} Hz",
                         onValueChange = { v ->
                             onUpdateSettings { it.copy(tiltMinCutoffHz = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
                         },
@@ -559,8 +564,8 @@ private fun GyroSettingsSection(
                         label = "rtc boost",
                         value = settings.tiltRtcBoost,
                         valueRange = 1.0f..3.0f,
-                        defaultValue = 1.4f,
-                        valueText = "${String.format("%.1f", settings.tiltRtcBoost)}×",
+                        defaultValue = 1.8f,
+                        valueText = "${String.format(Locale.US, "%.1f", settings.tiltRtcBoost)}×",
                         onValueChange = { v ->
                             onUpdateSettings { it.copy(tiltRtcBoost = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
                         },
@@ -573,7 +578,7 @@ private fun GyroSettingsSection(
                         value = settings.tiltAnchorTauGSec,
                         valueRange = 0.4f..3.0f,
                         defaultValue = 1.2f,
-                        valueText = "${String.format("%.1f", settings.tiltAnchorTauGSec)} s",
+                        valueText = "${String.format(Locale.US, "%.1f", settings.tiltAnchorTauGSec)} s",
                         onValueChange = { v ->
                             onUpdateSettings { it.copy(tiltAnchorTauGSec = v, racingGyroPreset = RacingGyroPreset.CUSTOM) }
                         },
@@ -632,8 +637,13 @@ private fun GyroSettingsSection(
         trailing = {
             Row(
                 modifier = Modifier
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(6.dp))
-                    .clickable(onClick = onToggleAdvanced)
+                    .semantics {
+                        role = Role.Button
+                        stateDescription = if (advancedExpanded) "Expanded" else "Collapsed"
+                    }
+                    .clickable(role = Role.Button, onClick = onToggleAdvanced)
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -647,7 +657,7 @@ private fun GyroSettingsSection(
                 )
                 Icon(
                     imageVector = if (advancedExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = "Toggle advanced gyro",
+                    contentDescription = null,
                     tint = FlipPadColors.AmberInkCeramic,
                     modifier = Modifier.size(18.dp),
                 )
@@ -716,8 +726,8 @@ private fun GyroSettingsSection(
                         label = "v-scale",
                         value = settings.gyroVerticalScale,
                         valueRange = 0.4f..1.6f,
-                        defaultValue = 1.0f,
-                        valueText = "${String.format("%.2f", settings.gyroVerticalScale)}×",
+                        defaultValue = 0.89f,
+                        valueText = "${String.format(Locale.US, "%.2f", settings.gyroVerticalScale)}×",
                         onValueChange = { v -> onUpdateSettings { it.copy(gyroVerticalScale = v) } },
                         hapticsEnabled = settings.hapticsEnabled,
                     )
@@ -726,8 +736,8 @@ private fun GyroSettingsSection(
                             label = "smooth",
                             value = settings.gyroSmoothThresholdDps,
                             valueRange = 0f..40f,
-                            defaultValue = 8f,
-                            valueText = "${String.format("%.1f", settings.gyroSmoothThresholdDps)}°/s",
+                            defaultValue = 4.0f,
+                            valueText = "${String.format(Locale.US, "%.1f", settings.gyroSmoothThresholdDps)}°/s",
                             onValueChange = { v -> onUpdateSettings { it.copy(gyroSmoothThresholdDps = v) } },
                             hapticsEnabled = settings.hapticsEnabled,
                         )
@@ -745,7 +755,7 @@ private fun GyroSettingsSection(
                         label = "trig damp",
                         value = settings.gyroTriggerDampening,
                         valueRange = 0f..0.9f,
-                        defaultValue = 0f,
+                        defaultValue = 0.35f,
                         valueText = if (settings.gyroTriggerDampening < 0.01f) "OFF" else "${(settings.gyroTriggerDampening * 100).toInt()}%",
                         onValueChange = { v -> onUpdateSettings { it.copy(gyroTriggerDampening = v) } },
                         hapticsEnabled = settings.hapticsEnabled,
@@ -782,6 +792,7 @@ private fun GyroSettingsSection(
                             )
                             Text(
                                 text = String.format(
+                                    Locale.US,
                                     "X %.2f  Y %.2f  Z %.2f",
                                     settings.gyroBiasX,
                                     settings.gyroBiasY,
@@ -854,7 +865,7 @@ private fun InputSettingsSection(
                 value = settings.pointerSensitivity,
                 valueRange = 0.4f..4.0f,
                 defaultValue = 1.4f,
-                valueText = "${String.format("%.1f", settings.pointerSensitivity)}×",
+                valueText = "${String.format(Locale.US, "%.1f", settings.pointerSensitivity)}×",
                 onValueChange = { v -> onUpdateSettings { it.copy(pointerSensitivity = v) } },
                 hapticsEnabled = settings.hapticsEnabled,
             )
@@ -863,7 +874,7 @@ private fun InputSettingsSection(
                 value = settings.scrollSensitivity,
                 valueRange = 0.4f..3.5f,
                 defaultValue = 1.0f,
-                valueText = "${String.format("%.1f", settings.scrollSensitivity)}×",
+                valueText = "${String.format(Locale.US, "%.1f", settings.scrollSensitivity)}×",
                 onValueChange = { v -> onUpdateSettings { it.copy(scrollSensitivity = v) } },
                 hapticsEnabled = settings.hapticsEnabled,
             )
@@ -871,7 +882,7 @@ private fun InputSettingsSection(
                 label = "chord window",
                 value = settings.chordIntervalMs.toFloat(),
                 valueRange = 0f..100f,
-                defaultValue = 25f,
+                defaultValue = 12f,
                 valueText = "${settings.chordIntervalMs} ms",
                 onValueChange = { v -> onUpdateSettings { it.copy(chordIntervalMs = v.toLong()) } },
                 hapticsEnabled = settings.hapticsEnabled,
@@ -968,7 +979,12 @@ private fun SettingSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 44.dp)
+            .heightIn(min = 48.dp)
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
             .padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
@@ -983,7 +999,7 @@ private fun SettingSwitchRow(
         )
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
                 checkedTrackColor = FlipPadColors.AmberFillCeramic,
@@ -1260,22 +1276,24 @@ private fun AppUpdatesCard(
                     if (isSafeReleaseUrl(activeRelease.releaseUrl)) {
                         Row(
                             modifier = Modifier
-                                .clickable { onOpenReleaseUrl(activeRelease.releaseUrl) }
-                                .padding(top = 2.dp),
+                                .heightIn(min = 48.dp)
+                                .semantics { role = Role.Button }
+                                .clickable(role = Role.Button) { onOpenReleaseUrl(activeRelease.releaseUrl) }
+                                .padding(horizontal = 4.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                                contentDescription = "Open GitHub release",
+                                contentDescription = null,
                                 tint = FlipPadColors.StatusCyanOled,
-                                modifier = Modifier.size(13.dp),
+                                modifier = Modifier.size(14.dp),
                             )
                             Text(
                                 text = "View release on GitHub",
                                 color = FlipPadColors.StatusCyanOled,
                                 fontFamily = RedHatMonoFamily,
-                                fontSize = 10.5.sp,
+                                fontSize = 11.sp,
                             )
                         }
                     }

@@ -4,9 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use flippad_companion::input;
-use flippad_companion::protocol::SERVER_VERSION;
-use flippad_companion::qr;
-use flippad_companion::server::{FlipPadServer, ServerConfig, parse_args, print_help};
+use flippad_companion::server::{FlipPadServer, parse_args, print_help};
 use flippad_companion::tray::{self, TrayConfig};
 
 fn report_fatal(gui_mode: bool, message: &str) {
@@ -15,47 +13,6 @@ fn report_fatal(gui_mode: bool, message: &str) {
     } else {
         eprintln!("FlipPad Companion error: {message}");
     }
-}
-
-fn extract_query_param(uri: &str, key: &str) -> Option<String> {
-    let query = uri.split_once('?')?.1;
-    for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
-        if k == key && !v.is_empty() {
-            return Some(v.replace("%20", " "));
-        }
-    }
-    None
-}
-
-fn print_startup_banner(server: &FlipPadServer, config: &ServerConfig) {
-    if config.quiet {
-        return;
-    }
-    let ports = server.ports();
-    let uri = server.connect_uri();
-    let lan_ip = extract_query_param(uri, "lan").unwrap_or_else(|| String::from("127.0.0.1"));
-    let ts_ip = extract_query_param(uri, "ts");
-
-    println!("FlipPad Companion v{SERVER_VERSION}");
-    println!("  LAN IP:      {lan_ip}");
-    if let Some(ts) = ts_ip {
-        println!("  Tailscale:   {ts}");
-    }
-    println!("  UDP / TCP:   {} / {}", ports.udp, ports.tcp);
-    println!("  Web UI:      http://127.0.0.1:{}/", ports.web);
-    println!("  Control App: http://127.0.0.1:{}/desktop", ports.web);
-    println!("  Pair mode:   {}", server.pair_mode());
-    if let Some(pin) = server.required_pin() {
-        println!("  Pairing PIN: {pin}");
-    }
-    println!("  Host ID:     {}", server.host_id());
-    println!("  Fingerprint: {}", server.fingerprint());
-
-    if let Ok(ascii_qr) = qr::render_ascii_qr(uri, 1) {
-        println!("\n{ascii_qr}");
-    }
-    println!("Press Ctrl+C to stop.");
 }
 
 async fn wait_for_shutdown_signal(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
@@ -158,7 +115,6 @@ fn main() -> ExitCode {
             exit_code = ExitCode::FAILURE;
         }
     } else {
-        print_startup_banner(&server, &config);
         let srv_wait = Arc::clone(&server);
         runtime.block_on(async move {
             tokio::select! {

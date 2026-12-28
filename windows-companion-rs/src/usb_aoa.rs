@@ -49,6 +49,7 @@ const CONTROL_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// Cooldown before retrying an AOA handshake on the same non-AOA device.
 const SWITCH_COOLDOWN: Duration = Duration::from_secs(5);
+const MAX_SWITCH_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// Known Android smartphone/tablet OEM USB Vendor IDs so we never probe keyboards,
 /// mice, audio interfaces, or hubs with vendor-specific EP0 requests.
@@ -106,10 +107,26 @@ pub fn parse_aoa_protocol_version(bytes: &[u8]) -> Option<u16> {
     if version >= 1 { Some(version) } else { None }
 }
 
+/// Strips control characters and caps length for safe inclusion in keys and logs.
+fn sanitize_usb_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Returns `true` if a non-AOA USB device class is obviously a non-phone peripheral
+/// (audio, HID, printer, mass storage, hub, video) so we avoid probing keyboards/mice/SSDs.
+fn is_excluded_usb_class(class: u8) -> bool {
+    matches!(class, 0x01 | 0x03 | 0x07 | 0x08 | 0x09 | 0x0E)
+}
+
 /// Rounds `target` up to a non-zero multiple of `max_packet_size` (minimum `AOA_READ_BUFFER_BYTES`).
 /// `nusb` requires Bulk IN transfer sizes to be a non-zero multiple of the endpoint's max packet size.
 pub fn align_read_len(target: usize, max_packet_size: usize) -> usize {
-    let mps = max_packet_size.max(64);
+    let mps = max_packet_size.clamp(64, 1024);
     let base = target.max(AOA_READ_BUFFER_BYTES);
     let rem = base % mps;
     if rem == 0 {
@@ -129,7 +146,7 @@ pub fn needs_zlp(frame_len: usize, out_max_packet_size: usize) -> bool {
 /// Stable deduplication key for a connected USB device.
 /// Prefers serial number, then physical `bus_id` + `port_chain` (stable across re-enumeration).
 pub fn device_key(info: &DeviceInfo) -> String {
-    let serial = info.serial_number().unwrap_or("");
+    let serial = sanitize_usb_text(info.serial_number().unwrap_or(""), 128);
     if !serial.is_empty() {
         return format!(
             "{:04x}:{:04x}:{serial}",
@@ -195,14 +212,25 @@ pub async fn switch_device_to_aoa(dev_info: &DeviceInfo) -> Result<u16, String> 
         )
     })?;
 
+    // Ensure configuration is active before claiming an interface on normal Android devices.
+    let active_cfg = match device.active_configuration() {
+        Ok(c) => Some(c),
+        Err(_) => {
+            if device.set_configuration(1).await.is_ok() {
+                device.active_configuration().ok()
+            } else {
+                None
+            }
+        }
+    };
+
     // On Windows (WinUSB), nusb 0.2 exposes EP0 control transfers on a claimed Interface handle
     // rather than on Device. Claiming interface 0 (or the first available interface) works
     // across normal Android MTP/PTP/ADB modes and is dropped immediately after AOA START.
     #[cfg(windows)]
     let iface = {
-        let iface_num = device
-            .active_configuration()
-            .ok()
+        let iface_num = active_cfg
+            .as_ref()
             .and_then(|cfg| {
                 cfg.interface_alt_settings()
                     .next()
@@ -214,6 +242,8 @@ pub async fn switch_device_to_aoa(dev_info: &DeviceInfo) -> Result<u16, String> 
             .await
             .map_err(|e| format!("claim_interface({iface_num}) for AOA failed: {e}"))?
     };
+    #[cfg(not(windows))]
+    let _ = active_cfg;
     #[cfg(not(windows))]
     let iface = &device;
 
@@ -296,9 +326,13 @@ pub async fn open_aoa_endpoints(dev_info: &DeviceInfo) -> Result<AoaEndpoints, S
     };
 
     let mut preferred: Option<(u8, u8, u8, usize, usize)> = None;
-    let mut fallback: Option<(u8, u8, u8, usize, usize)> = None;
     for alt in cfg.interface_alt_settings() {
         if alt.alternate_setting() != 0 {
+            continue;
+        }
+        // Official AOA Accessory interface: vendor-specific class 0xFF / subclass 0xFF / protocol 0x00.
+        // Never claim ADB (0xFF / 0x42 / 0x01) or unrelated interfaces on composite PIDs.
+        if !(alt.class() == 0xFF && alt.subclass() == 0xFF && alt.protocol() == 0x00) {
             continue;
         }
         let mut bulk_in: Option<(u8, usize)> = None;
@@ -320,30 +354,20 @@ pub async fn open_aoa_endpoints(dev_info: &DeviceInfo) -> Result<AoaEndpoints, S
             }
         }
         if let (Some((in_addr, in_mps)), Some((out_addr, out_mps))) = (bulk_in, bulk_out) {
-            let candidate = (
+            preferred = Some((
                 alt.interface_number(),
                 in_addr,
                 out_addr,
                 in_mps,
-                out_mps.max(64),
-            );
-            // Official AOA Accessory interface: vendor-specific class 0xFF / subclass 0xFF / protocol 0x00.
-            // Avoid mistaking ADB (0xFF / 0x42 / 0x01) on composite PIDs 0x2D01 / 0x2D05.
-            if alt.class() == 0xFF && alt.subclass() == 0xFF && alt.protocol() == 0x00 {
-                preferred = Some(candidate);
-                break;
-            }
-            if fallback.is_none()
-                && !(alt.class() == 0xFF && alt.subclass() == 0x42 && alt.protocol() == 0x01)
-            {
-                fallback = Some(candidate);
-            }
+                out_mps.clamp(64, 1024),
+            ));
+            break;
         }
     }
 
-    let (iface_num, in_addr, out_addr, in_mps, out_mps) = preferred
-        .or(fallback)
-        .ok_or_else(|| String::from("No Bulk IN/OUT endpoint pair found on AOA device"))?;
+    let (iface_num, in_addr, out_addr, in_mps, out_mps) = preferred.ok_or_else(|| {
+        String::from("No official AOA (0xFF/0xFF/0x00) Bulk IN/OUT interface found")
+    })?;
 
     let interface = device
         .claim_interface(iface_num)
@@ -360,9 +384,8 @@ pub async fn open_aoa_endpoints(dev_info: &DeviceInfo) -> Result<AoaEndpoints, S
     let read_len = align_read_len(AOA_READ_BUFFER_BYTES, in_mps);
     let label = dev_info
         .product_string()
-        .map(str::trim)
+        .map(|s| sanitize_usb_text(s, 64))
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
         .unwrap_or_else(|| {
             format!(
                 "USB-AOA {:04x}:{:04x}",
@@ -400,6 +423,7 @@ pub async fn scan_and_switch_aoa(
     let mut switched_count = 0usize;
     let mut total_aoa_visible = 0usize;
     let mut visible_aoa_keys = HashSet::new();
+    let mut candidates = Vec::new();
 
     for info in devices {
         let vid = info.vendor_id();
@@ -415,17 +439,28 @@ pub async fn scan_and_switch_aoa(
             continue;
         }
 
-        if !is_candidate_android_vid(vid) {
+        if !is_candidate_android_vid(vid) || is_excluded_usb_class(info.class()) {
             continue;
         }
         if cooldowns.get(&key).is_some_and(|until| *until > now) {
             continue;
         }
+        candidates.push((key, info));
+    }
 
-        // Record cooldown immediately so non-WinUSB or unsupported devices are not hammered.
-        cooldowns.insert(key, now + SWITCH_COOLDOWN);
+    // Probe candidate Android OEM devices after collecting all already-ready AOA devices
+    // so slow EP0 timeouts never delay ready AOA enumeration.
+    for (key, info) in candidates {
+        let backoff = if cooldowns.contains_key(&key) {
+            MAX_SWITCH_COOLDOWN
+        } else {
+            SWITCH_COOLDOWN
+        };
+        cooldowns.insert(key.clone(), now + backoff);
         if switch_device_to_aoa(&info).await.is_ok() {
             switched_count = switched_count.saturating_add(1);
+        } else {
+            cooldowns.insert(key, now + MAX_SWITCH_COOLDOWN);
         }
     }
 

@@ -63,4 +63,20 @@ class UsbAoaFrameAccumulatorTest {
         val badHeader = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(4096).array()
         acc.push(badHeader)
     }
+
+    @Test
+    fun signedIntHighBitOverflowThrowsAndResetsForNextFrame() {
+        val acc = AoaFrameAccumulator()
+        val overflowHeader = byteArrayOf(0x80.toByte(), 0, 0, 1)
+        var threw = false
+        try {
+            acc.push(overflowHeader)
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue(threw)
+        val valid = acc.push(frameOf(WireMessage.Pong(ts = 777L)))
+        assertEquals(1, valid.size)
+        assertEquals(777L, (valid[0] as WireMessage.Pong).ts)
+    }
 }

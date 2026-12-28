@@ -10,14 +10,23 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows-companion-rs:
     runs-on: windows-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: windows-companion-rs
     steps:
+      # NOTE: Pin all third-party actions to verified 40-char commit SHAs (managed via Dependabot)
+      # before enabling branch-protected release signing.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -31,6 +40,27 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run tests
         run: cargo test --locked
+      - name: Advisory audit (cargo-audit)
+        # Non-blocking until p256 is migrated from 0.13.2 to 0.14.0 (RUSTSEC-2026-0387 in crypto-bigint 0.5.5).
+        continue-on-error: true
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit --file Cargo.lock
+      - name: Check web JS syntax (best-effort if node present)
+        shell: pwsh
+        run: |
+          if (Get-Command node -ErrorAction SilentlyContinue) {
+            node --check web/app.js
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            node --check web/sw.js
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path web/desktop.js) {
+              node --check web/desktop.js
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } else {
+            Write-Host "node not available; skipping JS syntax check"
+          }
       - name: Build release binary
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
       - name: Report release binary size
@@ -49,14 +79,18 @@ jobs:
           name: flippad-windows-rs-exe
           path: windows-companion-rs/target/x86_64-pc-windows-msvc/release/FlipPad.exe
           if-no-files-found: error
+          retention-days: 14
 
   android:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: android
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -76,11 +110,12 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Make gradlew executable
         run: chmod +x gradlew
-      - name: Run unit tests and build debug APK
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --console=plain
+      - name: Run unit tests, lint, and build debug APK
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon --console=plain
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: flippad-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          retention-days: 14

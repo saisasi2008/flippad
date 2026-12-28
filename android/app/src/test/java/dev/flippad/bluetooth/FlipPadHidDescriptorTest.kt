@@ -38,7 +38,9 @@ class FlipPadHidDescriptorTest {
             val prefix = bytes[idx].toInt() and 0xFF
             idx += 1
             if (prefix == 0xFE) {
+                assertTrue("Long item header truncated at byte $idx", idx + 1 < bytes.size)
                 val dataLen = bytes[idx].toInt() and 0xFF
+                assertTrue("Long item payload truncated at byte $idx", idx + 2 + dataLen <= bytes.size)
                 idx += 2 + dataLen
                 continue
             }

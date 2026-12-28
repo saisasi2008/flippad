@@ -60,6 +60,11 @@ android {
         buildConfig = true
     }
 
+    lint {
+        abortOnError = true
+        checkReleaseBuilds = false
+    }
+
     testOptions {
         unitTests.isReturnDefaultValues = true
     }

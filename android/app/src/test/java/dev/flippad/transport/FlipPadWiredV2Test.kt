@@ -127,7 +127,6 @@ class FlipPadWiredV2Test {
         assertEquals("media", PerAppMacroProfiles.matchForProcess("vlc")?.id)
         assertNull(PerAppMacroProfiles.matchForProcess("notepad.exe"))
         assertNull(PerAppMacroProfiles.matchForProcess(null))
-        assertNotNull(JSONObject().put("ok", true))
     }
 
     @Test
@@ -162,19 +161,19 @@ class FlipPadWiredV2Test {
     }
 
     @Test
-    fun usbAdbWelcomePinRejectedTransitionsToErrorAndClearsWantConnected() {
+    fun usbAdbWelcomeWithoutEcdhFailsClosed() {
         val transport = UsbAdbTransport(port = 37284)
         try {
             transport.handleIncomingForTest(
                 WireMessage.Welcome(
                     hostName = "Test-PC",
                     os = "windows",
-                    version = "1.0.10",
+                    version = "1.0.13",
                     pinOk = false,
                 )
             )
             assertEquals(LinkState.ERROR, transport.status.value.state)
-            assertEquals("PIN rejected by PC companion", transport.status.value.detail)
+            assertEquals("USB host skipped ECDH key exchange", transport.status.value.detail)
         } finally {
             transport.release()
         }

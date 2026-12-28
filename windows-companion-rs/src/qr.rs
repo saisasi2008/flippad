@@ -393,7 +393,13 @@ pub fn encode_qr(text: &str) -> Result<QrMatrix, QrError> {
 /// Renders a QR code using Unicode half-blocks inverted for dark terminals.
 pub fn render_ascii_qr(text: &str, border: usize) -> Result<String, QrError> {
     let matrix = encode_qr(text)?;
-    let total = matrix.size + border * 2;
+    let border2 = border
+        .checked_mul(2)
+        .ok_or_else(|| QrError(String::from("QR border overflow")))?;
+    let total = matrix
+        .size
+        .checked_add(border2)
+        .ok_or_else(|| QrError(String::from("QR size overflow")))?;
     let at = |x: usize, y: usize| -> bool {
         if x < border || y < border {
             return false;
@@ -442,7 +448,13 @@ fn xml_escape_attr(s: &str) -> String {
 /// Renders a crisp inline SVG QR code with XML-escaped `fg` and `bg` attributes.
 pub fn render_svg_qr(text: &str, border: usize, fg: &str, bg: &str) -> Result<String, QrError> {
     let matrix = encode_qr(text)?;
-    let total = matrix.size + border * 2;
+    let border2 = border
+        .checked_mul(2)
+        .ok_or_else(|| QrError(String::from("QR border overflow")))?;
+    let total = matrix
+        .size
+        .checked_add(border2)
+        .ok_or_else(|| QrError(String::from("QR size overflow")))?;
     let mut path_data = String::new();
     for y in 0..matrix.size {
         for x in 0..matrix.size {
@@ -506,7 +518,8 @@ pub fn build_connect_uri(
         pairs.push(("fp", form_urlencode(fp)));
     }
     if let Some(host) = host_name.filter(|s| !s.is_empty()) {
-        pairs.push(("host", form_urlencode(host)));
+        let truncated: String = host.chars().take(48).collect();
+        pairs.push(("host", form_urlencode(&truncated)));
     }
 
     let query = pairs

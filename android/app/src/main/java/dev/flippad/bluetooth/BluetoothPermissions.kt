@@ -30,6 +30,15 @@ object BluetoothPermissions {
                 PackageManager.PERMISSION_GRANTED
         }
 
+    fun hasAdvertisePermission(context: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            context.checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            context.checkSelfPermission(Manifest.permission.BLUETOOTH) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+
     fun hasAllPermissions(context: Context): Boolean {
         val perms = requiredRuntimePermissions()
         return if (perms.isEmpty()) {

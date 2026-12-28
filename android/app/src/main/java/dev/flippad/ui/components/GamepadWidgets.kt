@@ -23,9 +23,12 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,6 +51,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -94,7 +98,7 @@ internal fun applyScaledRadialDeadzone(
  */
 private fun isPointerCanceled(event: PointerEvent, pointerId: PointerId): Boolean {
     return event.type == PointerEventType.Exit ||
-        event.changes.any { it.id == pointerId && !it.pressed && it.isConsumed }
+        event.changes.any { it.id == pointerId && it.isConsumed }
 }
 
 /**
@@ -120,6 +124,7 @@ fun AnalogStickPad(
     modifier: Modifier = Modifier,
 ) {
     val view: View = LocalView.current
+    val scope = rememberCoroutineScope()
     val thumbXState = remember { mutableFloatStateOf(0f) }
     val thumbYState = remember { mutableFloatStateOf(0f) }
     val externalXState = remember { mutableFloatStateOf(externalX) }
@@ -168,14 +173,21 @@ fun AnalogStickPad(
                     view.flippadTick(latestHaptics)
                     latestOnPress(true)
 
-                    val geometricCenter = Offset(this.size.width / 2f, this.size.height / 2f)
-                    val maxRadius = (minOf(this.size.width, this.size.height) * 0.35f).coerceAtLeast(1f)
-                    val downDist = hypot(down.position.x - geometricCenter.x, down.position.y - geometricCenter.y)
-                    val origin = if (downDist <= maxRadius * 0.45f) down.position else geometricCenter
+                    val initCenter = Offset(this.size.width / 2f, this.size.height / 2f)
+                    val initMaxRadius = (minOf(this.size.width, this.size.height) * 0.35f).coerceAtLeast(1f)
+                    val downDist = hypot(down.position.x - initCenter.x, down.position.y - initCenter.y)
+                    val useDownOrigin = downDist <= initMaxRadius * 0.45f
+                    val originOffsetX = if (useDownOrigin) down.position.x - initCenter.x else 0f
+                    val originOffsetY = if (useDownOrigin) down.position.y - initCenter.y else 0f
 
                     fun emitFrom(pos: Offset) {
-                        var dx = pos.x - origin.x
-                        var dy = pos.y - origin.y
+                        val centerX = this.size.width / 2f
+                        val centerY = this.size.height / 2f
+                        val maxRadius = (minOf(this.size.width, this.size.height) * 0.35f).coerceAtLeast(1f)
+                        val ox = (centerX + originOffsetX).coerceIn(0f, this.size.width.toFloat())
+                        val oy = (centerY + originOffsetY).coerceIn(0f, this.size.height.toFloat())
+                        var dx = pos.x - ox
+                        var dy = pos.y - oy
                         val dist = hypot(dx, dy)
                         if (dist > maxRadius) {
                             dx = dx / dist * maxRadius
@@ -327,17 +339,17 @@ fun AnalogStickPad(
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .size(width = 34.dp, height = 26.dp)
-                    .clip(RoundedCornerShape(5.dp))
-                    .background(if (clickHeld) FlipPadColors.InkPrimary else FlipPadColors.CeramicHi)
-                    .border(
-                        width = 1.dp,
-                        color = if (clickHeld) accent else FlipPadColors.HairlineRule,
-                        shape = RoundedCornerShape(5.dp),
-                    )
+                    .size(width = 48.dp, height = 40.dp)
                     .semantics {
                         role = Role.Button
                         contentDescription = "$stickClickLabel stick click"
+                        onClick(label = "$stickClickLabel click") {
+                            scope.launch {
+                                latestOnStickClick?.invoke(true)
+                                try { delay(60L) } finally { latestOnStickClick?.invoke(false) }
+                            }
+                            true
+                        }
                     }
                     .pointerInput(stickClickLabel) {
                         awaitEachGesture {
@@ -367,17 +379,30 @@ fun AnalogStickPad(
                             }
                         }
                     },
-                contentAlignment = Alignment.Center,
+                contentAlignment = Alignment.BottomEnd,
             ) {
-                Text(
-                    text = stickClickLabel,
-                    color = if (clickHeld) FlipPadColors.OledInk else FlipPadColors.InkPrimary,
-                    fontFamily = RedHatMonoFamily,
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 10.5.sp,
-                    maxLines = 1,
-                    softWrap = false,
-                )
+                Box(
+                    modifier = Modifier
+                        .size(width = 34.dp, height = 26.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(if (clickHeld) FlipPadColors.InkPrimary else FlipPadColors.CeramicHi)
+                        .border(
+                            width = 1.dp,
+                            color = if (clickHeld) accent else FlipPadColors.HairlineRule,
+                            shape = RoundedCornerShape(5.dp),
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = stickClickLabel,
+                        color = if (clickHeld) FlipPadColors.OledInk else FlipPadColors.InkPrimary,
+                        fontFamily = RedHatMonoFamily,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
             }
         }
     }
@@ -394,8 +419,8 @@ fun DPadControl(
     modifier: Modifier = Modifier,
 ) {
     val view: View = LocalView.current
-    var curDx by remember { mutableStateOf(0) }
-    var curDy by remember { mutableStateOf(0) }
+    var curDx by remember { mutableIntStateOf(0) }
+    var curDy by remember { mutableIntStateOf(0) }
     val arrowPath = remember { Path() }
     val latestOnDir by rememberUpdatedState(onDirection)
     val latestHaptics by rememberUpdatedState(hapticsEnabled)
@@ -515,6 +540,8 @@ fun HoldTouchButton(
     modifier: Modifier = Modifier,
 ) {
     val view: View = LocalView.current
+    val scope = rememberCoroutineScope()
+    val trianglePath = remember { Path() }
     var pressed by remember { mutableStateOf(false) }
     val latestOnPress by rememberUpdatedState(onPressChange)
     val latestHaptics by rememberUpdatedState(hapticsEnabled)
@@ -525,6 +552,13 @@ fun HoldTouchButton(
             .semantics {
                 role = Role.Button
                 contentDescription = label
+                onClick(label = "Press $label") {
+                    scope.launch {
+                        latestOnPress(true)
+                        try { delay(60L) } finally { latestOnPress(false) }
+                    }
+                    true
+                }
             }
             .graphicsLayer {
                 translationY = if (pressed) 1.5.dp.toPx() else 0f
@@ -592,13 +626,12 @@ fun HoldTouchButton(
                 drawRect(fg, Offset(2f, 2f), Size(size.width - 4f, size.height - 4f), style = Stroke(2.4.dp.toPx()))
             }
             FaceGlyphKind.PS_TRIANGLE -> Canvas(Modifier.size(16.dp)) {
-                val p = Path().apply {
-                    moveTo(size.width / 2f, 1.5f)
-                    lineTo(size.width - 1.5f, size.height - 2f)
-                    lineTo(1.5f, size.height - 2f)
-                    close()
-                }
-                drawPath(p, fg, style = Stroke(2.2.dp.toPx()))
+                trianglePath.reset()
+                trianglePath.moveTo(size.width / 2f, 1.5f)
+                trianglePath.lineTo(size.width - 1.5f, size.height - 2f)
+                trianglePath.lineTo(1.5f, size.height - 2f)
+                trianglePath.close()
+                drawPath(trianglePath, fg, style = Stroke(2.2.dp.toPx()))
             }
         }
     }
@@ -616,6 +649,7 @@ fun AnalogTriggerPad(
     modifier: Modifier = Modifier,
 ) {
     val view: View = LocalView.current
+    val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val dragSlopPx = remember(density) { with(density) { 10.dp.toPx() } }
     var value by remember { mutableFloatStateOf(0f) }
@@ -624,10 +658,17 @@ fun AnalogTriggerPad(
 
     Box(
         modifier = modifier
-            .height(34.dp)
+            .height(38.dp)
             .semantics {
                 role = Role.Button
                 contentDescription = "$label analog trigger"
+                onClick(label = "Pull $label") {
+                    scope.launch {
+                        latestOnChange(1f)
+                        try { delay(60L) } finally { latestOnChange(0f) }
+                    }
+                    true
+                }
             }
             .clip(RoundedCornerShape(7.dp))
             .background(FlipPadColors.OledBg)
@@ -812,6 +853,7 @@ fun SteamTrackpad(
                     }
 
                     var canceled = false
+                    var completedNormally = false
                     try {
                         if (activeMode == TrackpadMode.DPAD) emitDpad(down.position)
 
@@ -824,6 +866,7 @@ fun SteamTrackpad(
                             }
                             val change = event.changes.firstOrNull { it.id == pid } ?: break
                             if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                completedNormally = !change.isConsumed
                                 change.consume()
                                 break
                             }
@@ -864,7 +907,7 @@ fun SteamTrackpad(
                         val elapsed = System.currentTimeMillis() - startAt
                         when (activeMode) {
                             TrackpadMode.MOUSE_LOOK -> {
-                                if (!canceled && elapsed < 220L && totalTravel < tapSlopPx) {
+                                if (completedNormally && !canceled && elapsed < 220L && totalTravel < tapSlopPx) {
                                     val now = System.currentTimeMillis()
                                     if (now - lastTapUpAt < 280L) {
                                         lastTapUpAt = 0L
@@ -981,6 +1024,7 @@ fun GripPaddleButton(
     modifier: Modifier = Modifier,
 ) {
     val view: View = LocalView.current
+    val scope = rememberCoroutineScope()
     var pressed by remember { mutableStateOf(false) }
     val latestOnPress by rememberUpdatedState(onPressChange)
     val latestHaptics by rememberUpdatedState(hapticsEnabled)
@@ -995,7 +1039,14 @@ fun GripPaddleButton(
         modifier = modifier
             .semantics {
                 role = Role.Button
-                contentDescription = "$label grip paddle"
+                contentDescription = if (!remapBadge.isNullOrBlank()) "$label grip paddle ($remapBadge)" else "$label grip paddle"
+                onClick(label = "Press $label") {
+                    scope.launch {
+                        latestOnPress(true)
+                        try { delay(60L) } finally { latestOnPress(false) }
+                    }
+                    true
+                }
             }
             .graphicsLayer {
                 translationY = if (pressed) 1.dp.toPx() else 0f
@@ -1078,6 +1129,7 @@ fun SteamEmblemButton(
     modifier: Modifier = Modifier,
 ) {
     val view: View = LocalView.current
+    val scope = rememberCoroutineScope()
     var pressed by remember { mutableStateOf(false) }
     val latestOnPress by rememberUpdatedState(onPressChange)
     val latestHaptics by rememberUpdatedState(hapticsEnabled)
@@ -1087,6 +1139,13 @@ fun SteamEmblemButton(
             .semantics {
                 role = Role.Button
                 contentDescription = "Home emblem"
+                onClick(label = "Press Home") {
+                    scope.launch {
+                        latestOnPress(true)
+                        try { delay(60L) } finally { latestOnPress(false) }
+                    }
+                    true
+                }
             }
             .graphicsLayer {
                 val s = if (pressed) 0.94f else 1f
@@ -1156,7 +1215,7 @@ fun QuickMenuButton(
         accent = FlipPadColors.AmberInkCeramic,
         onClick = onClick,
         hapticsEnabled = hapticsEnabled,
-        height = 30.dp,
+        height = 40.dp,
         fontSize = 11.sp,
         contentDescriptionOverride = "Quick menu",
         modifier = modifier,

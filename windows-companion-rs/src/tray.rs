@@ -23,7 +23,7 @@ pub enum PairingDecision {
 #[cfg(windows)]
 mod platform {
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
@@ -51,13 +51,14 @@ mod platform {
         DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
         GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, HMENU, ICONINFO, IDC_ARROW, IDNO,
         IDYES, KillTimer, LoadCursorW, MB_DEFBUTTON3, MB_ICONERROR, MB_ICONQUESTION,
-        MB_SETFOREGROUND, MB_TOPMOST, MB_YESNOCANCEL, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
-        PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_HIDE,
-        SW_SHOWNORMAL, SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowLongPtrW,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        TrackPopupMenu, TranslateMessage, UnregisterClassW, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSEXW,
-        WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+        MB_SETFOREGROUND, MB_TOPMOST, MB_YESNOCANCEL, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+        MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+        SW_HIDE, SW_SHOWNORMAL, SetForegroundWindow, SetMenuDefaultItem, SetTimer,
+        SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnregisterClassW, WM_CLOSE,
+        WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NULL,
+        WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+        WS_OVERLAPPED,
     };
     use windows_sys::core::{PCWSTR, w};
 
@@ -80,11 +81,13 @@ mod platform {
     const IDM_CHECK_UPDATES: usize = 1006;
     const IDM_FIREWALL: usize = 1004;
     const IDM_QUIT: usize = 1005;
+    const MAX_PROMPT_COOLDOWN_ENTRIES: usize = 256;
+    const MAX_BALLOON_QUEUE: usize = 8;
 
     const TRAY_CLASS_NAME: PCWSTR = w!("FlipPadTrayWindow");
     const TRAY_WINDOW_TITLE: PCWSTR = w!("FlipPad Companion");
     const TRAY_TOOLTIP: &str = "FlipPad Companion (Running \u{2014} Ready on Wi-Fi)";
-    const MUTEX_NAME: PCWSTR = w!("Global\\FlipPadCompanionSingleInstance");
+    const MUTEX_NAME_BASE: &str = "Global\\FlipPadCompanionSingleInstance";
 
     /// RAII guard for the `Global\FlipPadCompanionSingleInstance` mutex.
     #[derive(Debug)]
@@ -220,7 +223,7 @@ mod platform {
         menu_open: AtomicBool,
         dialog_open: Arc<AtomicBool>,
         prompt_tracker: RefCell<PromptTracker>,
-        pending_balloon: Arc<Mutex<Option<BalloonMessage>>>,
+        pending_balloons: Arc<Mutex<VecDeque<BalloonMessage>>>,
         server_weak: Weak<FlipPadServer>,
         runtime: Handle,
         shutdown_flag: Arc<AtomicBool>,
@@ -263,13 +266,42 @@ mod platform {
         }
 
         fn flush_pending_balloon(&self) {
-            let maybe_msg = self
-                .pending_balloon
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            if let Some(msg) = maybe_msg {
+            let mut drained = Vec::new();
+            {
+                let mut q = self
+                    .pending_balloons
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while let Some(msg) = q.pop_front() {
+                    drained.push(msg);
+                }
+            }
+            for msg in drained {
                 self.show_balloon(&msg.title, &msg.body, msg.warning);
+            }
+        }
+
+        fn update_tooltip(&self) {
+            let Some(srv) = self.server_weak.upgrade() else {
+                return;
+            };
+            let snap = srv.updater().status_snapshot();
+            let tip = match snap.state {
+                crate::updater::UpdateState::Available | crate::updater::UpdateState::Ready => {
+                    if let Some(ver) = snap.latest_version {
+                        format!("FlipPad Companion (Update v{ver} ready)")
+                    } else {
+                        String::from(TRAY_TOOLTIP)
+                    }
+                }
+                _ => String::from(TRAY_TOOLTIP),
+            };
+            let mut nid = *self.nid.borrow();
+            nid.uFlags = NIF_TIP;
+            copy_utf16_trunc(&mut nid.szTip, &tip);
+            // SAFETY: `nid` is initialized on the stack with valid `hWnd`/`uID` and NUL-terminated `szTip`.
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
             }
         }
 
@@ -286,18 +318,30 @@ mod platform {
             let Some(server) = self.server_weak.upgrade() else {
                 return;
             };
-            let pending = server.pending_pairs();
+            let mut pending = server.pending_pairs();
             drop(server);
             if pending.is_empty() {
                 return;
             }
+            // Deterministic FIFO order so multi-device prompts never depend on HashMap order.
+            pending.sort_by_key(|p| p.created_at);
 
             let info = {
                 let mut tracker = self.prompt_tracker.borrow_mut();
-                tracker.last_prompt_by_device.retain(|dev_id, at| {
-                    at.elapsed() < PAIR_PROMPT_COOLDOWN
-                        && pending.iter().any(|p| p.device_id == *dev_id)
-                });
+                // Keep cooldown entries for the full PAIR_PROMPT_COOLDOWN even after Deny/Defer
+                // removes the request from `pending_pairs`, preventing topmost popup spam.
+                tracker
+                    .last_prompt_by_device
+                    .retain(|_, at| at.elapsed() < PAIR_PROMPT_COOLDOWN);
+                if tracker.last_prompt_by_device.len() >= MAX_PROMPT_COOLDOWN_ENTRIES
+                    && let Some(oldest_key) = tracker
+                        .last_prompt_by_device
+                        .iter()
+                        .max_by_key(|(_, at)| at.elapsed())
+                        .map(|(k, _)| k.clone())
+                {
+                    tracker.last_prompt_by_device.remove(&oldest_key);
+                }
                 let next = pending.into_iter().find(|p| {
                     tracker
                         .last_prompt_by_device
@@ -325,7 +369,7 @@ mod platform {
             let server_weak = Weak::clone(&self.server_weak);
             let runtime = self.runtime.clone();
             let shutdown_flag = Arc::clone(&self.shutdown_flag);
-            let pending_balloon = Arc::clone(&self.pending_balloon);
+            let pending_balloons = Arc::clone(&self.pending_balloons);
             let hwnd_slot = Arc::clone(&self.hwnd_slot);
 
             let spawned = std::thread::Builder::new()
@@ -341,16 +385,7 @@ mod platform {
                     };
                     let safe_name = sanitize_dialog_field(&info.name, 48);
                     let notify_balloon = |balloon: BalloonMessage| {
-                        *pending_balloon.lock().unwrap_or_else(|e| e.into_inner()) = Some(balloon);
-                        let raw_hwnd = hwnd_slot.load(Ordering::SeqCst);
-                        if raw_hwnd != 0 {
-                            // SAFETY: `raw_hwnd` is either 0 (cleared on `WM_DESTROY`) or a
-                            // tray window HWND; `PostMessageW` is thread-safe and safely
-                            // returns FALSE if the window was just destroyed.
-                            unsafe {
-                                let _ = PostMessageW(raw_hwnd as HWND, WM_APP_BALLOON, 0, 0);
-                            }
-                        }
+                        enqueue_balloon_shared(&pending_balloons, &hwnd_slot, balloon);
                     };
                     match decision {
                         PairingDecision::Allow => {
@@ -457,12 +492,56 @@ mod platform {
         }
     }
 
+    fn enqueue_balloon_shared(
+        queue: &Arc<Mutex<VecDeque<BalloonMessage>>>,
+        hwnd_slot: &Arc<AtomicUsize>,
+        balloon: BalloonMessage,
+    ) {
+        {
+            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() >= MAX_BALLOON_QUEUE {
+                q.pop_front();
+            }
+            q.push_back(balloon);
+        }
+        let raw_hwnd = hwnd_slot.load(Ordering::SeqCst);
+        if raw_hwnd != 0 {
+            // SAFETY: `raw_hwnd` is either 0 (cleared on `WM_DESTROY`) or a tray window HWND;
+            // `PostMessageW` is thread-safe and safely returns FALSE if the window was just destroyed.
+            unsafe {
+                let _ = PostMessageW(raw_hwnd as HWND, WM_APP_BALLOON, 0, 0);
+            }
+        }
+    }
+
+    fn current_instance_mutex_name() -> Vec<u16> {
+        // Scope mutex by username when available to prevent cross-user DoS/collision on
+        // multi-user Windows, falling back to `Global\FlipPadCompanionSingleInstance`.
+        let user_suffix: String = std::env::var("USERNAME")
+            .ok()
+            .map(|u| {
+                u.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .take(32)
+                    .collect()
+            })
+            .filter(|s: &String| !s.is_empty())
+            .unwrap_or_default();
+        let name = if user_suffix.is_empty() {
+            String::from(MUTEX_NAME_BASE)
+        } else {
+            format!("{MUTEX_NAME_BASE}-{user_suffix}")
+        };
+        to_wide_nul(&name)
+    }
+
     /// Acquires the process-wide single-instance mutex. Returns `None` if another
     /// instance already holds it.
     pub fn acquire_single_instance_lock() -> Option<SingleInstanceGuard> {
-        // SAFETY: `MUTEX_NAME` is a valid static NUL-terminated UTF-16 string; passing null
+        let wide_mutex = current_instance_mutex_name();
+        // SAFETY: `wide_mutex` is a valid NUL-terminated UTF-16 string; passing null
         // security attributes and `FALSE` initial owner avoids thread-owned lock abandonment.
-        let handle = unsafe { CreateMutexW(ptr::null(), FALSE, MUTEX_NAME) };
+        let handle = unsafe { CreateMutexW(ptr::null(), FALSE, wide_mutex.as_ptr()) };
         // SAFETY: `GetLastError` reads the calling thread's last-error value immediately after
         // `CreateMutexW`.
         let err = unsafe { GetLastError() };
@@ -563,51 +642,126 @@ mod platform {
     }
 
     /// Elevates via UAC to add idempotent Windows Defender Firewall inbound rules
-    /// for FlipPad UDP (37284), Web/WS TCP (37285), and HTTPS/WSS TCP (37286)
-    /// on Private/Domain profiles.
+    /// for FlipPad UDP, Web/WS TCP, and HTTPS/WSS TCP on Private/Domain profiles.
+    /// Invokes `netsh.exe` directly via PowerShell/cmd-free argument execution or
+    /// validates the executable path strictly without any shell metacharacters.
     pub fn run_firewall_setup() {
+        run_firewall_setup_ports(37284, 37285, Some(37286));
+    }
+
+    /// Applies Windows Defender Firewall inbound rules for the given bound ports without
+    /// invoking `cmd.exe` or interpolating paths into a shell command line.
+    pub fn run_firewall_setup_ports(udp_port: u16, web_port: u16, https_port: Option<u16>) -> bool {
         let Some(sys_dir) = std::env::var_os("SystemRoot")
             .map(|root| PathBuf::from(root).join("System32"))
             .filter(|dir| dir.is_dir())
         else {
-            return;
+            return false;
         };
-        let cmd_path = sys_dir.join("cmd.exe");
         let netsh_path = sys_dir.join("netsh.exe");
-        if !cmd_path.is_file() || !netsh_path.is_file() {
-            return;
+        if !netsh_path.is_file() {
+            return false;
         }
-        let netsh = format!("\"{}\"", netsh_path.display());
+        let exe_path = std::env::current_exe().ok().filter(|p| p.is_file());
+        // Build direct `netsh.exe` invocations with zero `cmd.exe` shell interpretation.
+        // If `netsh` fails due to missing elevation (non-zero exit), elevate `netsh.exe`
+        // directly per rule via `ShellExecuteW("runas", netsh_path, args, ...)` — never `cmd.exe`.
+        let mut rules: Vec<(String, &'static str, u16)> = vec![
+            (
+                format!("FlipPad Companion UDP ({udp_port})"),
+                "UDP",
+                udp_port,
+            ),
+            (
+                format!("FlipPad Companion Web/WS ({web_port})"),
+                "TCP",
+                web_port,
+            ),
+        ];
+        if let Some(hp) = https_port {
+            rules.push((format!("FlipPad Companion HTTPS/WSS ({hp})"), "TCP", hp));
+        }
 
-        let prog_clause = std::env::current_exe()
-            .ok()
-            .filter(|p| p.is_file())
-            .map(|p| format!(" program=\"{}\"", p.display()))
-            .unwrap_or_default();
-
-        let params = format!(
-            "/d /s /c \"{netsh} advfirewall firewall delete rule name=\"FlipPad Companion UDP (37284)\" >nul 2>&1 \
-& {netsh} advfirewall firewall add rule name=\"FlipPad Companion UDP (37284)\" dir=in action=allow protocol=UDP localport=37284{prog_clause} profile=private,domain >nul 2>&1 \
-& {netsh} advfirewall firewall delete rule name=\"FlipPad Companion Web/WS (37285)\" >nul 2>&1 \
-& {netsh} advfirewall firewall add rule name=\"FlipPad Companion Web/WS (37285)\" dir=in action=allow protocol=TCP localport=37285{prog_clause} profile=private,domain >nul 2>&1 \
-& {netsh} advfirewall firewall delete rule name=\"FlipPad Companion HTTPS/WSS (37286)\" >nul 2>&1 \
-& {netsh} advfirewall firewall add rule name=\"FlipPad Companion HTTPS/WSS (37286)\" dir=in action=allow protocol=TCP localport=37286{prog_clause} profile=private,domain >nul 2>&1\""
-        );
-
-        let wide_cmd = os_to_wide_nul(cmd_path.as_os_str());
-        let wide_params = to_wide_nul(&params);
-        // SAFETY: `w!("runas")`, `wide_cmd`, and `wide_params` are valid NUL-terminated UTF-16
-        // strings that remain live for the duration of `ShellExecuteW`.
-        unsafe {
-            let _ = ShellExecuteW(
-                ptr::null_mut(),
-                w!("runas"),
-                wide_cmd.as_ptr(),
-                wide_params.as_ptr(),
-                ptr::null(),
-                SW_HIDE,
+        let wide_netsh = os_to_wide_nul(netsh_path.as_os_str());
+        let mut all_ok = true;
+        for (rule_name, proto, port) in rules {
+            let mut add_args = format!(
+                "advfirewall firewall add rule name=\"{rule_name}\" dir=in action=allow protocol={proto} localport={port} profile=private,domain"
             );
+            if let Some(ref exe) = exe_path {
+                // Reject quotes/control chars so `netsh` argument splitting cannot be broken.
+                let exe_str = exe.to_string_lossy();
+                if !exe_str.contains('"') && !exe_str.chars().any(char::is_control) {
+                    add_args.push_str(&format!(" program=\"{exe_str}\""));
+                }
+            }
+            let del_args = format!("advfirewall firewall delete rule name=\"{rule_name}\"");
+
+            let del_ok = std::process::Command::new(&netsh_path)
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "delete",
+                    "rule",
+                    &format!("name={rule_name}"),
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            let mut direct_add = std::process::Command::new(&netsh_path);
+            direct_add.args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={rule_name}"),
+                "dir=in",
+                "action=allow",
+                &format!("protocol={proto}"),
+                &format!("localport={port}"),
+                "profile=private,domain",
+            ]);
+            if let Some(ref exe) = exe_path {
+                let exe_str = exe.to_string_lossy();
+                if !exe_str.contains('"') && !exe_str.chars().any(char::is_control) {
+                    direct_add.arg(format!("program={exe_str}"));
+                }
+            }
+            let add_ok = direct_add.output().is_ok_and(|o| o.status.success());
+            if del_ok && add_ok {
+                continue;
+            }
+            // Fall back to direct UAC elevation of `netsh.exe` (no cmd.exe / shell).
+            let wide_del = to_wide_nul(&del_args);
+            let wide_add = to_wide_nul(&add_args);
+            // SAFETY: `w!("runas")`, `wide_netsh`, `wide_del`, and `wide_add` are valid
+            // NUL-terminated UTF-16 strings that outlive each synchronous `ShellExecuteW` call.
+            let _ = unsafe {
+                ShellExecuteW(
+                    ptr::null_mut(),
+                    w!("runas"),
+                    wide_netsh.as_ptr(),
+                    wide_del.as_ptr(),
+                    ptr::null(),
+                    SW_HIDE,
+                )
+            };
+            // SAFETY: `w!("runas")`, `wide_netsh`, and `wide_add` are valid NUL-terminated
+            // UTF-16 strings that outlive this synchronous `ShellExecuteW` call.
+            let rc_add = unsafe {
+                ShellExecuteW(
+                    ptr::null_mut(),
+                    w!("runas"),
+                    wide_netsh.as_ptr(),
+                    wide_add.as_ptr(),
+                    ptr::null(),
+                    SW_HIDE,
+                )
+            };
+            if (rc_add as isize) <= 32 {
+                all_ok = false;
+            }
         }
+        all_ok
     }
 
     /// Strips newlines and control characters from untrusted pairing fields so a remote
@@ -632,8 +786,13 @@ mod platform {
         let safe_name = sanitize_dialog_field(&info.name, 48);
         let safe_ip = sanitize_dialog_field(&info.ip, 48);
         let safe_code = sanitize_dialog_field(&info.verify_code, 16);
+        let enc_line = if info.encrypted {
+            "Encryption: P-256 E2E verified"
+        } else {
+            "WARNING: Unencrypted (plaintext) connection!"
+        };
         let body = format!(
-            "\"{safe_name}\" ({safe_ip}) wants to control this PC.\n\nVerify code: {safe_code}\n\nYes = Allow & Trust\nNo = Deny once\nCancel = Decide later (use Control Window to Block)"
+            "\"{safe_name}\" ({safe_ip}) wants to control this PC.\n\n{enc_line}\nVerify code: {safe_code}\n\nYes = Allow & Trust\nNo = Deny once\nCancel = Decide later (use Control Window to Block)"
         );
         let wide_body = to_wide_nul(&body);
         let title = w!("FlipPad Pairing Request");
@@ -833,7 +992,7 @@ mod platform {
             return;
         }
 
-        let (update_label, update_ready_or_avail) = state
+        let (update_label, update_ready_or_avail, update_busy) = state
             .server_weak
             .upgrade()
             .map(|srv| {
@@ -842,13 +1001,16 @@ mod platform {
                     snap.state,
                     crate::updater::UpdateState::Available | crate::updater::UpdateState::Ready
                 );
-                if is_actionable && let Some(ver) = snap.latest_version {
-                    (format!("Update to v{ver}"), true)
+                let is_busy = snap.state.is_busy();
+                if is_busy {
+                    (String::from("Checking / Updating..."), false, true)
+                } else if is_actionable && let Some(ver) = snap.latest_version {
+                    (format!("Update Available (v{ver})..."), true, false)
                 } else {
-                    (String::from("Check for Updates"), false)
+                    (String::from("Check for Updates"), false, false)
                 }
             })
-            .unwrap_or_else(|| (String::from("Check for Updates"), false));
+            .unwrap_or_else(|| (String::from("Check for Updates"), false, false));
         let wide_update_label = to_wide_nul(&update_label);
 
         // SAFETY: `menu.0` is a valid popup menu, all static item label pointers are
@@ -874,9 +1036,14 @@ mod platform {
                 w!("Release Stuck Keys / Inputs"),
             );
             let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, ptr::null());
+            let update_flags = if update_busy {
+                MF_STRING | MF_GRAYED
+            } else {
+                MF_STRING
+            };
             let _ = AppendMenuW(
                 menu.0,
-                MF_STRING,
+                update_flags,
                 IDM_CHECK_UPDATES,
                 wide_update_label.as_ptr(),
             );
@@ -928,15 +1095,31 @@ mod platform {
             }
             IDM_CHECK_UPDATES => {
                 if let Some(srv) = state.server_weak.upgrade() {
-                    if update_ready_or_avail {
-                        let _ = srv.updater().trigger_install();
-                    } else {
+                    if !update_ready_or_avail && !update_busy {
                         let _ = srv.updater().trigger_check();
                     }
+                    // Always open Control Window so the user reviews release notes before
+                    // confirming an elevated silent install (no surprise silent UAC install).
                     open_control_window(state.web_port);
                 }
             }
-            IDM_FIREWALL => run_firewall_setup(),
+            IDM_FIREWALL => {
+                let (udp_port, web_port, https_port) = state
+                    .server_weak
+                    .upgrade()
+                    .map(|srv| {
+                        let p = srv.ports();
+                        (p.udp, p.web, p.https)
+                    })
+                    .unwrap_or((37284, state.web_port, Some(37286)));
+                if !run_firewall_setup_ports(udp_port, web_port, https_port) {
+                    state.show_balloon(
+                        "FlipPad Firewall Setup",
+                        "Firewall rules were not applied (administrator permission declined or failed).",
+                        true,
+                    );
+                }
+            }
             IDM_QUIT => {
                 state.shutdown_flag.store(true, Ordering::SeqCst);
                 // SAFETY: Calling `PostQuitMessage` on the GUI thread exits `GetMessageW`.
@@ -1003,6 +1186,16 @@ mod platform {
             }
             WM_APP_BALLOON => {
                 state.flush_pending_balloon();
+                state.update_tooltip();
+                0
+            }
+            WM_QUERYENDSESSION => 1,
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    state.shutdown_flag.store(true, Ordering::SeqCst);
+                    // SAFETY: Exits the current thread's `GetMessageW` loop cleanly on OS logoff/shutdown.
+                    unsafe { PostQuitMessage(0) };
+                }
                 0
             }
             WM_APP_SHUTDOWN | WM_CLOSE => {
@@ -1116,7 +1309,7 @@ mod platform {
             prompt_tracker: RefCell::new(PromptTracker {
                 last_prompt_by_device: HashMap::new(),
             }),
-            pending_balloon: Arc::new(Mutex::new(None)),
+            pending_balloons: Arc::new(Mutex::new(VecDeque::new())),
             server_weak: Arc::downgrade(&server),
             runtime: runtime.clone(),
             shutdown_flag: Arc::clone(&shutdown_flag),
@@ -1201,24 +1394,20 @@ mod platform {
             }
         });
 
-        let pending_balloon = Arc::clone(&state.pending_balloon);
+        let pending_balloons = Arc::clone(&state.pending_balloons);
         let notify_hwnd_slot = Arc::clone(&hwnd_slot);
         server
             .updater()
             .set_notify_callback(Arc::new(move |title, body| {
-                *pending_balloon.lock().unwrap_or_else(|e| e.into_inner()) = Some(BalloonMessage {
-                    title,
-                    body,
-                    warning: false,
-                });
-                let raw_hwnd = notify_hwnd_slot.load(Ordering::SeqCst);
-                if raw_hwnd != 0 {
-                    // SAFETY: `raw_hwnd` is either 0 (cleared on `WM_DESTROY`) or a tray window
-                    // HWND; `PostMessageW` is thread-safe and safely returns FALSE if destroyed.
-                    unsafe {
-                        let _ = PostMessageW(raw_hwnd as HWND, WM_APP_BALLOON, 0, 0);
-                    }
-                }
+                enqueue_balloon_shared(
+                    &pending_balloons,
+                    &notify_hwnd_slot,
+                    BalloonMessage {
+                        title,
+                        body,
+                        warning: false,
+                    },
+                );
             }));
 
         // Release strong `Arc<FlipPadServer>` inside `run_tray_loop_with_shutdown` so only

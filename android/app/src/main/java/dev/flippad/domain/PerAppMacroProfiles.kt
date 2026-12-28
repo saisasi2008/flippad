@@ -1,5 +1,7 @@
 package dev.flippad.domain
 
+import java.util.Locale
+
 /**
  * Context-aware per-app macro profiles that auto-switch when the Windows companion
  * reports the active foreground process via live telemetry (`app` field).
@@ -69,7 +71,7 @@ object PerAppMacroProfiles {
     )
 
     fun matchForProcess(processName: String?): AppMacroProfile? {
-        val norm = processName?.trim()?.lowercase()?.removeSuffix(".exe") ?: return null
+        val norm = processName?.trim()?.lowercase(Locale.ROOT)?.removeSuffix(".exe") ?: return null
         if (norm.isEmpty()) return null
         return profiles.firstOrNull { norm in it.processNames }
     }

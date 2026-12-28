@@ -33,6 +33,8 @@ use crate::registry::{DeviceRegistry, SanitizedDevice};
 
 const ASSET_INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
 const ASSET_DESKTOP_HTML: &[u8] = include_bytes!("../web/desktop.html");
+const ASSET_DESKTOP_CSS: &[u8] = include_bytes!("../web/desktop.css");
+const ASSET_DESKTOP_JS: &[u8] = include_bytes!("../web/desktop.js");
 const ASSET_APP_JS: &[u8] = include_bytes!("../web/app.js");
 const ASSET_STYLE_CSS: &[u8] = include_bytes!("../web/style.css");
 const ASSET_MANIFEST_JSON: &[u8] = include_bytes!("../web/manifest.json");
@@ -61,8 +63,23 @@ const MAX_PENDING_PAIRS_PER_IP: usize = 3;
 const MAX_UDP_SESSIONS: usize = 256;
 const MAX_PIN_FAILURES: usize = 128;
 const MAX_TCP_CLIENTS: usize = 64;
+const MAX_TCP_CLIENTS_PER_IP: usize = 8;
 const MAX_WS_CLIENTS: usize = 64;
+const MAX_WS_CLIENTS_PER_IP: usize = 8;
+const MAX_USB_AOA_CLIENTS: usize = 16;
 const MAX_HTTP_CONNECTIONS: usize = 64;
+const MAX_HTTP_NON_LOOPBACK: usize = 48;
+const MAX_HTTP_PER_IP: usize = 8;
+const TCP_AUTH_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_AUTH_TIMEOUT_MS: u64 = 30_000;
+const MAX_SLOW_UDP_OPS: usize = 4;
+const MAX_CMD_STDOUT_BYTES: usize = 256 * 1024;
+const MAX_DEVICE_ID_LEN: usize = 64;
+const MAX_REGISTRY_DEVICES: usize = 128;
+const ADMIN_COOKIE_NAME: &str = "flippad_admin";
+const ADMIN_TOKEN_HEADER: &str = "x-flippad-admin-token";
+const ADMIN_TOKEN_PLACEHOLDER: &str = "__FLIPPAD_ADMIN_TOKEN__";
+const MOTION_ACCEL_CLAMP: f32 = 32.0;
 const MAX_HTTP_HEADER_BYTES: usize = 16_384;
 const MAX_HTTP_BODY_BYTES: usize = 16_384;
 const MAX_UDP_PACKET_BYTES: usize = 65_535;
@@ -84,7 +101,7 @@ const BASE_RATE_LIMIT_MS: u64 = 30_000;
 const PIN_LOCKOUT_THRESHOLD: u32 = 5;
 
 const CSP_HEADER: &str = "default-src 'self'; font-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; base-uri 'none'; frame-ancestors 'none'";
-const CSP_DESKTOP_HEADER: &str = "default-src 'self'; font-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; base-uri 'none'; frame-ancestors 'none'";
+const CSP_DESKTOP_HEADER: &str = "default-src 'self'; font-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'";
 const PERMISSIONS_POLICY_HEADER: &str =
     "accelerometer=(self), gyroscope=(self), magnetometer=(self)";
 const QR_FG_COLOR: &str = "#111214";
@@ -246,11 +263,13 @@ struct ClientCtx {
     transport: Transport,
     remote: String,
     remote_ip: String,
-    is_loopback: bool,
     authenticated: bool,
     name: Option<String>,
     session: Option<EncryptedSession>,
+    pending_session: Option<EncryptedSession>,
+    pending_peer_pub: Option<String>,
     device_id: Option<String>,
+    connected_at: u64,
     last_seen: u64,
     last_auth_at: u64,
 }
@@ -268,6 +287,7 @@ struct PendingPairEntry {
     insert_seq: u64,
     session_key: SessionKey,
     msg: Value,
+    encrypted_reply: bool,
     ctx: Arc<Mutex<ClientCtx>>,
     sink: ReplySink,
 }
@@ -281,6 +301,7 @@ struct PinFailure {
 struct PairTicketEntry {
     device_id: Option<String>,
     name: Option<String>,
+    source_ip: Option<String>,
     expires_at: u64,
 }
 
@@ -288,6 +309,33 @@ struct HelloOutcome {
     reply: Value,
     close_after: bool,
     displaced_sinks: Vec<(ReplySink, &'static str)>,
+}
+
+struct HttpConnLimiter {
+    non_loopback_total: usize,
+    per_ip: HashMap<String, usize>,
+}
+
+struct HttpConnGuard {
+    limiter: Arc<Mutex<HttpConnLimiter>>,
+    ip: String,
+    is_loopback: bool,
+}
+
+impl Drop for HttpConnGuard {
+    fn drop(&mut self) {
+        if self.is_loopback {
+            return;
+        }
+        let mut lim = lock_unpoisoned(&self.limiter);
+        lim.non_loopback_total = lim.non_loopback_total.saturating_sub(1);
+        if let Some(count) = lim.per_ip.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                lim.per_ip.remove(&self.ip);
+            }
+        }
+    }
 }
 
 struct ServerState {
@@ -311,6 +359,7 @@ struct SharedServer {
     host_name: String,
     host_id: String,
     identity: HostIdentity,
+    admin_token: String,
     required_pin: Option<String>,
     pair_mode: String,
     gamepad_mode: String,
@@ -321,12 +370,15 @@ struct SharedServer {
     net_info_cache: Mutex<(Instant, NetworkInfo)>,
     network_profile: Mutex<Option<String>>,
     lan_firewall_warning: AtomicBool,
+    https_error: Mutex<Option<String>>,
     tls: Option<Arc<crate::tls::TlsManager>>,
     dsu: Option<Arc<DsuServer>>,
     updater: Arc<crate::updater::UpdateManager>,
     started_at: Instant,
     input: Arc<WinInputController>,
     state: Mutex<ServerState>,
+    http_limiter: Arc<Mutex<HttpConnLimiter>>,
+    slow_udp_sem: Arc<Semaphore>,
     messages_received: AtomicU64,
     usb_adb_devices: AtomicU64,
     usb_aoa_devices: AtomicU64,
@@ -355,6 +407,11 @@ impl SharedServer {
 
     fn connect_uri(&self) -> String {
         let net_info = self.current_net_info();
+        let pin_opt = if self.pair_mode == "approval" {
+            None
+        } else {
+            self.required_pin.as_deref()
+        };
         build_connect_uri(
             if net_info.primary_ip.is_empty() {
                 None
@@ -364,7 +421,7 @@ impl SharedServer {
             net_info.tailscale_ip.as_deref(),
             self.ports.udp,
             self.ports.web,
-            self.required_pin.as_deref(),
+            pin_opt,
             Some(self.identity.fingerprint.as_str()),
             Some(self.host_name.as_str()),
         )
@@ -487,13 +544,38 @@ impl SharedServer {
         }
 
         if let Some(dsu) = &self.dsu {
+            dsu.reset_all();
             dsu.close();
         }
         self.input.release_all();
         self.input.close();
     }
 
-    fn info_payload(&self) -> Value {
+    fn verify_admin_token(&self, headers: &HashMap<String, String>) -> bool {
+        use subtle::ConstantTimeEq as _;
+        let expected = self.admin_token.as_bytes();
+        if let Some(header_tok) = headers.get(ADMIN_TOKEN_HEADER).map(String::as_str) {
+            let candidate = header_tok.trim().as_bytes();
+            if candidate.len() == expected.len() && bool::from(expected.ct_eq(candidate)) {
+                return true;
+            }
+        }
+        if let Some(cookie_hdr) = headers.get("cookie").map(String::as_str) {
+            for part in cookie_hdr.split(';') {
+                if let Some((k, v)) = part.trim().split_once('=')
+                    && k.trim() == ADMIN_COOKIE_NAME
+                {
+                    let candidate = v.trim().as_bytes();
+                    if candidate.len() == expected.len() && bool::from(expected.ct_eq(candidate)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn info_payload(&self, include_private: bool) -> Value {
         let net_info = self.current_net_info();
         let (paired_devices_count, battery, last_client) = {
             let st = lock_unpoisoned(&self.state);
@@ -506,7 +588,7 @@ impl SharedServer {
             (count, st.battery, st.last_client.clone())
         };
         let active_clients = self.active_clients_count();
-        json!({
+        let mut obj = json!({
             "hostId": self.host_id,
             "hostName": self.host_name,
             "os": "windows",
@@ -520,28 +602,56 @@ impl SharedServer {
             "httpsPort": self.ports.https,
             "caFingerprint": self.ca_fingerprint(),
             "primaryIp": net_info.primary_ip,
-            "lanIps": net_info.lan_ips,
-            "tailscaleIp": net_info.tailscale_ip,
-            "networkProfile": lock_unpoisoned(&self.network_profile).clone(),
-            "lanFirewallWarning": self.lan_firewall_warning.load(Ordering::Relaxed),
-            "repoUrl": REPO_URL,
             "pinRequired": self.required_pin.is_some(),
             "pairMode": self.pair_mode,
-            "pairedDevicesCount": paired_devices_count,
             "connected": active_clients > 0,
             "activeClients": active_clients,
-            "usbAdbDevices": self.usb_adb_devices.load(Ordering::Relaxed),
-            "usbAoaDevices": self.usb_aoa_devices.load(Ordering::Relaxed),
             "vigem": self.input.is_vigem_connected(),
             "dsuEnabled": self.dsu.is_some(),
             "dsuPort": self.dsu.as_ref().map(|d| d.port()),
             "gamepadMode": self.gamepad_mode,
             "dryRun": self.dry_run,
-            "battery": battery,
-            "lastClient": last_client,
-            "messagesReceived": self.messages_received.load(Ordering::Relaxed),
-            "uptimeSec": self.started_at.elapsed().as_secs(),
-        })
+            "repoUrl": REPO_URL,
+        });
+        if include_private && let Some(map) = obj.as_object_mut() {
+            map.insert(String::from("lanIps"), json!(net_info.lan_ips));
+            map.insert(String::from("tailscaleIp"), json!(net_info.tailscale_ip));
+            map.insert(
+                String::from("networkProfile"),
+                json!(lock_unpoisoned(&self.network_profile).clone()),
+            );
+            map.insert(
+                String::from("lanFirewallWarning"),
+                json!(self.lan_firewall_warning.load(Ordering::Relaxed)),
+            );
+            map.insert(
+                String::from("httpsError"),
+                json!(lock_unpoisoned(&self.https_error).clone()),
+            );
+            map.insert(
+                String::from("pairedDevicesCount"),
+                json!(paired_devices_count),
+            );
+            map.insert(
+                String::from("usbAdbDevices"),
+                json!(self.usb_adb_devices.load(Ordering::Relaxed)),
+            );
+            map.insert(
+                String::from("usbAoaDevices"),
+                json!(self.usb_aoa_devices.load(Ordering::Relaxed)),
+            );
+            map.insert(String::from("battery"), json!(battery));
+            map.insert(String::from("lastClient"), json!(last_client));
+            map.insert(
+                String::from("messagesReceived"),
+                json!(self.messages_received.load(Ordering::Relaxed)),
+            );
+            map.insert(
+                String::from("uptimeSec"),
+                json!(self.started_at.elapsed().as_secs()),
+            );
+        }
+        obj
     }
 
     fn list_pending_pairs(&self) -> Vec<PendingPairInfo> {
@@ -575,7 +685,12 @@ impl SharedServer {
             .any(|d| d.device_id == id && !d.revoked && !d.blocked)
     }
 
-    fn mint_pair_ticket(&self, device_id: Option<String>, name: Option<String>) -> (String, u64) {
+    fn mint_pair_ticket(
+        &self,
+        device_id: Option<String>,
+        name: Option<String>,
+        source_ip: Option<String>,
+    ) -> Result<(String, u64), &'static str> {
         use base64::Engine as _;
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use rand::RngCore as _;
@@ -584,38 +699,59 @@ impl SharedServer {
         let now = now_ms();
         let mut st = lock_unpoisoned(&self.state);
         prune_pair_tickets(&mut st.pair_tickets, now);
-        if st.pair_tickets.len() >= MAX_PAIR_TICKETS
-            && let Some(oldest_key) = st
+        let clean_dev_id = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref did) = clean_dev_id {
+            if !is_valid_device_id(did) {
+                return Err("Invalid deviceId");
+            }
+            if st.registry.is_blocked(did) || st.registry.is_revoked(did) {
+                return Err("Device is blocked or revoked");
+            }
+        }
+        if let Some(ref ip) = source_ip
+            && st
                 .pair_tickets
-                .iter()
-                .min_by_key(|(_, e)| e.expires_at)
-                .map(|(k, _)| k.clone())
+                .values()
+                .filter(|e| e.source_ip.as_deref() == Some(ip.as_str()))
+                .count()
+                >= 2
         {
-            st.pair_tickets.remove(&oldest_key);
+            return Err("Too many active tickets for this client");
+        }
+        if st.pair_tickets.len() >= MAX_PAIR_TICKETS {
+            return Err("Ticket queue full; retry shortly");
         }
         let mut raw = [0u8; PAIR_TICKET_BYTES_LEN];
         OsRng.fill_bytes(&mut raw);
         let ticket = URL_SAFE_NO_PAD.encode(raw);
         let expires_at = now.saturating_add(PAIR_TICKET_TTL_MS);
+        let clean_name = name
+            .map(|s| sanitize_device_name(Some(&s), "FlipPad Client"))
+            .filter(|s| !s.is_empty());
         st.pair_tickets.insert(
             ticket.clone(),
             PairTicketEntry {
-                device_id: device_id
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
-                name: name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                device_id: clean_dev_id,
+                name: clean_name,
+                source_ip,
                 expires_at,
             },
         );
-        (ticket, PAIR_TICKET_TTL_MS / 1000)
+        Ok((ticket, PAIR_TICKET_TTL_MS / 1000))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_authentication(
         &self,
         st: &mut ServerState,
         ctx_arc: &Arc<Mutex<ClientCtx>>,
         msg: &Value,
         trusted_device: Option<(SanitizedDevice, bool)>,
+        candidate_session: Option<EncryptedSession>,
+        net_info: &NetworkInfo,
+        allow_existing_trusted: bool,
     ) -> Value {
         let now = now_ms();
         let peer_pub = msg
@@ -624,17 +760,37 @@ impl SharedServer {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let (remote, transport_str) = {
+        let (
+            remote,
+            transport_str,
+            existing_pending_session,
+            existing_active_pub,
+            pending_peer_pub,
+        ) = {
             let ctx = lock_unpoisoned(ctx_arc);
-            (ctx.remote.clone(), ctx.transport.as_str())
+            (
+                ctx.remote.clone(),
+                ctx.transport.as_str(),
+                ctx.pending_session
+                    .as_ref()
+                    .map(|s| s.public_key_spki_b64().to_string()),
+                ctx.session
+                    .as_ref()
+                    .filter(|s| s.is_established())
+                    .map(|s| s.public_key_spki_b64().to_string()),
+                ctx.pending_peer_pub.clone(),
+            )
         };
 
-        let mut next_session: Option<EncryptedSession> = None;
+        let mut next_session: Option<EncryptedSession> = candidate_session;
         let mut server_pub_key: Option<String> = None;
         let mut ecdh_sig: Option<String> = None;
+        let mut derived_pub_fp: Option<String> = None;
 
-        // Complete ECDH + transcript signing BEFORE mutating auth state or persisting tokens.
-        if let Some(client_pub) = peer_pub {
+        if next_session.is_none()
+            && let Some(client_pub) = peer_pub
+        {
+            // Complete ECDH + transcript signing BEFORE mutating auth state or persisting tokens.
             let mut session = EncryptedSession::new();
             let establish = session.establish_from_peer_spki_b64(client_pub);
             let signed = establish.and_then(|()| {
@@ -646,21 +802,22 @@ impl SharedServer {
                     client_pub,
                     &spub,
                 )?;
-                Ok((spub, sig))
+                let fp = decode_base64_strict(client_pub)
+                    .ok()
+                    .map(|der| format_fingerprint(&der));
+                Ok((spub, sig, fp))
             });
             match signed {
-                Ok((spub, sig)) => {
+                Ok((spub, sig, fp)) => {
                     next_session = Some(session);
                     server_pub_key = Some(spub);
                     ecdh_sig = Some(sig);
+                    derived_pub_fp = fp;
                 }
                 Err(err) => {
                     self.log(&format!(
                         "[crypto] ECDH handshake failed for {remote}: {err}"
                     ));
-                    let mut ctx = lock_unpoisoned(ctx_arc);
-                    ctx.authenticated = false;
-                    ctx.session = None;
                     return json!({
                         "t": "error",
                         "code": "ECDH_FAILED",
@@ -668,6 +825,13 @@ impl SharedServer {
                     });
                 }
             }
+        } else if next_session.is_some() {
+            derived_pub_fp = msg
+                .get("clientPubKey")
+                .and_then(Value::as_str)
+                .or(pending_peer_pub.as_deref())
+                .and_then(|b64| decode_base64_strict(b64).ok())
+                .map(|der| format_fingerprint(&der));
         }
 
         let safe_name = sanitize_device_name(msg.get("name").and_then(Value::as_str), &remote);
@@ -681,29 +845,87 @@ impl SharedServer {
                     .rotate_token_preserving_grace(&trusted.device_id, matched_grace);
             }
             assigned_device_id = Some(trusted.device_id);
-        } else if let Some(dev_id) = msg
-            .get("deviceId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let fp_opt = msg
-                .get("fp")
+        } else {
+            let raw_dev_id = msg
+                .get("deviceId")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let (dev, token) =
-                st.registry
-                    .pair_device(Some(dev_id), Some(&safe_name), peer_pub, fp_opt);
-            issued_auth_token = Some(token);
-            assigned_device_id = Some(dev.device_id);
+            if let Some(dev_id) = raw_dev_id {
+                if !is_valid_device_id(dev_id) {
+                    return json!({
+                        "t": "error",
+                        "code": "INVALID_DEVICE_ID",
+                        "msg": "Invalid deviceId format",
+                    });
+                }
+                let already_active = st
+                    .registry
+                    .list_devices()
+                    .iter()
+                    .any(|d| d.device_id == dev_id && !d.revoked && !d.blocked);
+                if already_active {
+                    if allow_existing_trusted {
+                        issued_auth_token =
+                            st.registry.rotate_token_preserving_grace(dev_id, false);
+                        assigned_device_id = Some(dev_id.to_string());
+                    } else {
+                        return json!({
+                            "t": "error",
+                            "code": "DEVICE_ID_CONFLICT",
+                            "msg": "deviceId is already paired to another trusted device",
+                        });
+                    }
+                } else {
+                    if st.registry.list_devices().len() >= MAX_REGISTRY_DEVICES {
+                        return json!({
+                            "t": "error",
+                            "code": "REGISTRY_FULL",
+                            "msg": "Paired device limit reached; remove unused devices first",
+                        });
+                    }
+                    // Save pending_peer_pub in registry when Phase 2 came via ECDH-first without inline pubKey.
+                    let pub_for_reg = if next_session.is_some()
+                        || existing_pending_session.is_some()
+                        || existing_active_pub.is_some()
+                    {
+                        peer_pub
+                            .or_else(|| {
+                                msg.get("clientPubKey")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .or(pending_peer_pub.as_deref())
+                            .or(existing_pending_session.as_deref())
+                            .or(existing_active_pub.as_deref())
+                    } else {
+                        peer_pub
+                    };
+                    let (dev, token) = st.registry.pair_device(
+                        Some(dev_id),
+                        Some(&safe_name),
+                        pub_for_reg,
+                        derived_pub_fp.as_deref(),
+                    );
+                    issued_auth_token = Some(token);
+                    assigned_device_id = Some(dev.device_id);
+                }
+            }
         }
 
+        let has_ecdh = next_session.is_some()
+            || existing_pending_session.is_some()
+            || existing_active_pub.is_some();
         {
             let mut ctx = lock_unpoisoned(ctx_arc);
             ctx.authenticated = true;
             ctx.last_auth_at = now;
-            ctx.session = next_session;
+            if let Some(sess) = next_session {
+                ctx.session = Some(sess);
+                ctx.pending_session = None;
+                ctx.pending_peer_pub = None;
+            }
             ctx.name = Some(safe_name.clone());
             if let Some(dev_id) = assigned_device_id {
                 ctx.device_id = Some(dev_id);
@@ -712,11 +934,7 @@ impl SharedServer {
 
         st.last_client = Some(format!("{safe_name} ({transport_str})"));
 
-        let enc_suffix = if server_pub_key.is_some() {
-            " [P-256 AES-GCM]"
-        } else {
-            ""
-        };
+        let enc_suffix = if has_ecdh { " [P-256 AES-GCM]" } else { "" };
         self.log(&format!(
             "[pair] Connected: {safe_name} via {transport_str} [{remote}]{enc_suffix}"
         ));
@@ -727,7 +945,7 @@ impl SharedServer {
             "hostName": self.host_name,
             "os": "windows",
             "version": SERVER_VERSION,
-            "tailscaleIp": self.current_net_info().tailscale_ip,
+            "tailscaleIp": net_info.tailscale_ip,
             "vigem": self.input.is_vigem_connected(),
             "fp": self.identity.fingerprint,
             "pinOk": true,
@@ -870,30 +1088,46 @@ impl SharedServer {
         expected_verify_code: Option<&str>,
     ) -> bool {
         let id = device_id.trim();
+        let net_info = self.current_net_info();
         let outcome = {
             let mut st = lock_unpoisoned(&self.state);
             let expired_sinks = prune_pending_pairs(&mut st);
-            let code_ok = expected_verify_code
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none_or(|expected| {
-                    st.pending_pairs
-                        .get(id)
-                        .is_some_and(|e| e.info.verify_code == expected)
-                });
+            let code_ok = match st.pending_pairs.get(id) {
+                Some(pending_entry) if !pending_entry.info.verify_code.is_empty() => {
+                    expected_verify_code
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|expected| pending_entry.info.verify_code == expected)
+                }
+                Some(_) => true,
+                None => false,
+            };
             if !code_ok {
                 Err(expired_sinks)
             } else if let Some(entry) = st.pending_pairs.remove(id) {
-                let reply = self.finalize_authentication(&mut st, &entry.ctx, &entry.msg, None);
-                Ok((entry.sink, reply, expired_sinks))
+                let cand = if entry.encrypted_reply {
+                    lock_unpoisoned(&entry.ctx).pending_session.take()
+                } else {
+                    None
+                };
+                let reply = self.finalize_authentication(
+                    &mut st, &entry.ctx, &entry.msg, None, cand, &net_info, false,
+                );
+                Ok((
+                    entry.ctx,
+                    entry.sink,
+                    entry.encrypted_reply,
+                    reply,
+                    expired_sinks,
+                ))
             } else {
                 Err(expired_sinks)
             }
         };
         match outcome {
-            Ok((sink, reply, expired_sinks)) => {
+            Ok((ctx_arc, sink, enc_reply, reply, expired_sinks)) => {
                 notify_rejected_sinks(expired_sinks, "timeout").await;
-                sink.send_json(reply).await;
+                send_reply(&sink, &ctx_arc, enc_reply, reply).await;
                 true
             }
             Err(expired_sinks) => {
@@ -930,7 +1164,9 @@ impl SharedServer {
                 }
                 let reason = if block { "blocked" } else { "denied" };
                 Ok((
+                    entry.ctx,
                     entry.sink,
+                    entry.encrypted_reply,
                     reason,
                     kicked_sessions,
                     entry.info.name,
@@ -941,19 +1177,25 @@ impl SharedServer {
                 Err(expired_sinks)
             }
         };
-        let (sink, reason, kicked_sessions, name, remote, expired_sinks) = match outcome {
-            Ok(tuple) => tuple,
-            Err(expired_sinks) => {
-                notify_rejected_sinks(expired_sinks, "timeout").await;
-                return false;
-            }
-        };
+        let (ctx_arc, sink, enc_reply, reason, kicked_sessions, name, remote, expired_sinks) =
+            match outcome {
+                Ok(tuple) => tuple,
+                Err(expired_sinks) => {
+                    notify_rejected_sinks(expired_sinks, "timeout").await;
+                    return false;
+                }
+            };
         notify_rejected_sinks(expired_sinks, "timeout").await;
         for sid in kicked_sessions {
             self.input.release_session(sid);
         }
-        sink.send_json(json!({ "t": "pair_rejected", "reason": reason }))
-            .await;
+        send_reply(
+            &sink,
+            &ctx_arc,
+            enc_reply,
+            json!({ "t": "pair_rejected", "reason": reason }),
+        )
+        .await;
         if block {
             sink.try_send_close();
         }
@@ -982,15 +1224,36 @@ impl SharedServer {
 
         let mut msg = raw_msg;
         let mut encrypted_reply = false;
+        let mut used_pending_session = false;
 
         if raw_type == "enc" {
             let decrypt_result = {
                 let mut ctx = lock_unpoisoned(ctx_arc);
-                match ctx.session.as_mut() {
-                    Some(session) if session.is_established() => {
-                        Some((session.decrypt_value(&msg), ctx.remote.clone()))
+                let try_pending = ctx
+                    .pending_session
+                    .as_ref()
+                    .is_some_and(EncryptedSession::is_established);
+                if try_pending {
+                    let pending_res = ctx.pending_session.as_mut().map(|s| s.decrypt_value(&msg));
+                    match pending_res {
+                        Some(Ok(decrypted)) => {
+                            used_pending_session = true;
+                            Some((Ok(decrypted), ctx.remote.clone()))
+                        }
+                        _ => match ctx.session.as_mut() {
+                            Some(session) if session.is_established() => {
+                                Some((session.decrypt_value(&msg), ctx.remote.clone()))
+                            }
+                            _ => pending_res.map(|r| (r, ctx.remote.clone())),
+                        },
                     }
-                    _ => None,
+                } else {
+                    match ctx.session.as_mut() {
+                        Some(session) if session.is_established() => {
+                            Some((session.decrypt_value(&msg), ctx.remote.clone()))
+                        }
+                        _ => None,
+                    }
                 }
             };
             match decrypt_result {
@@ -1030,10 +1293,11 @@ impl SharedServer {
                         self.log(&format!(
                             "[crypto] Malformed decrypted message from {remote}"
                         ));
-                        send_reply(
+                        send_reply_with_pending(
                             sink,
                             ctx_arc,
                             true,
+                            used_pending_session,
                             json!({
                                 "t": "error",
                                 "code": "ENC_INVALID",
@@ -1047,11 +1311,16 @@ impl SharedServer {
                 }
             }
         } else {
-            let established = lock_unpoisoned(ctx_arc)
-                .session
-                .as_ref()
-                .is_some_and(EncryptedSession::is_established);
-            if established && raw_type != "hello" && raw_type != "discover" {
+            let (established, is_ecdh_init) = {
+                let ctx = lock_unpoisoned(ctx_arc);
+                let est = ctx
+                    .session
+                    .as_ref()
+                    .is_some_and(EncryptedSession::is_established);
+                let init = raw_type == "hello" && is_phase1_ecdh_hello(&msg);
+                (est, init)
+            };
+            if established && raw_type != "discover" && !is_ecdh_init {
                 sink.send_json(json!({
                     "t": "error",
                     "code": "ENC_REQUIRED",
@@ -1078,13 +1347,46 @@ impl SharedServer {
                 return;
             }
             "hello" => {
-                let outcome = self.handle_hello(&msg, ctx_arc, session_key, sink);
-                for (old_sink, reason) in outcome.displaced_sinks {
-                    old_sink
-                        .send_json(json!({ "t": "pair_rejected", "reason": reason }))
-                        .await;
+                if !encrypted_reply && is_phase1_ecdh_hello(&msg) {
+                    let reply = self.handle_ecdh_init(&msg, ctx_arc);
+                    sink.send_json(reply).await;
+                    return;
                 }
-                sink.send_json(outcome.reply).await;
+                let net_info = self.current_net_info();
+                let outcome = self.handle_hello(
+                    &msg,
+                    ctx_arc,
+                    session_key,
+                    sink,
+                    encrypted_reply,
+                    used_pending_session,
+                    &net_info,
+                );
+                if matches!(session_key, SessionKey::Udp(_)) && !outcome.displaced_sinks.is_empty()
+                {
+                    let displaced = outcome.displaced_sinks;
+                    tokio::spawn(async move {
+                        for (old_sink, reason) in displaced {
+                            old_sink
+                                .send_json(json!({ "t": "pair_rejected", "reason": reason }))
+                                .await;
+                        }
+                    });
+                } else {
+                    for (old_sink, reason) in outcome.displaced_sinks {
+                        old_sink
+                            .send_json(json!({ "t": "pair_rejected", "reason": reason }))
+                            .await;
+                    }
+                }
+                send_reply_with_pending(
+                    sink,
+                    ctx_arc,
+                    encrypted_reply,
+                    used_pending_session,
+                    outcome.reply,
+                )
+                .await;
                 if outcome.close_after && matches!(session_key, SessionKey::Ws(_)) {
                     sink.try_send_close();
                 }
@@ -1111,23 +1413,23 @@ impl SharedServer {
                 .await;
                 return;
             }
-            "announce" | "error" | "pair_pending" | "pair_rejected" => {
+            "announce" | "ecdh_ready" | "error" | "pair_pending" | "pair_rejected" => {
                 // Silently drop server-originated frames to avoid self-echo storms.
                 return;
             }
             _ => {}
         }
 
+        // Strict lock ordering: ALWAYS acquire self.state BEFORE ctx_arc to prevent AB-BA deadlock.
         let (is_trusted, input_session_id) = {
+            let st = lock_unpoisoned(&self.state);
             let mut ctx = lock_unpoisoned(ctx_arc);
-            let device_blocked_or_revoked = ctx.device_id.as_deref().is_some_and(|did| {
-                let st = lock_unpoisoned(&self.state);
-                st.registry.is_blocked(did) || st.registry.is_revoked(did)
-            });
-            let trusted = !device_blocked_or_revoked
-                && (ctx.authenticated
-                    || self.required_pin.is_none()
-                    || (ctx.transport == Transport::TcpAdb && ctx.is_loopback));
+            let device_blocked_or_revoked = ctx
+                .device_id
+                .as_deref()
+                .is_some_and(|did| st.registry.is_blocked(did) || st.registry.is_revoked(did));
+            let trusted =
+                !device_blocked_or_revoked && (ctx.authenticated || self.pair_mode == "open");
             if trusted {
                 ctx.last_auth_at = now_ms();
             } else if device_blocked_or_revoked {
@@ -1143,7 +1445,7 @@ impl SharedServer {
                 json!({
                     "t": "error",
                     "code": "AUTH_REQUIRED",
-                    "msg": "Pair with valid PIN via hello first",
+                    "msg": "Pair via ECDH handshake and valid credentials first",
                 }),
             )
             .await;
@@ -1299,48 +1601,122 @@ impl SharedServer {
             }
             "telemetry" => {
                 let input = Arc::clone(&self.input);
-                if let Ok(snap) =
+                let sink_c = sink.clone();
+                let ctx_c = Arc::clone(ctx_arc);
+                if matches!(session_key, SessionKey::Udp(_)) {
+                    if let Ok(permit) = Arc::clone(&self.slow_udp_sem).try_acquire_owned() {
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if let Ok(snap) =
+                                tokio::task::spawn_blocking(move || input.request_telemetry()).await
+                                && let Ok(mut val) = serde_json::to_value(snap)
+                                && let Some(obj) = val.as_object_mut()
+                            {
+                                obj.insert(
+                                    String::from("t"),
+                                    Value::String(String::from("telemetry")),
+                                );
+                                send_reply(&sink_c, &ctx_c, encrypted_reply, val).await;
+                            }
+                        });
+                    }
+                } else if let Ok(snap) =
                     tokio::task::spawn_blocking(move || input.request_telemetry()).await
                     && let Ok(mut val) = serde_json::to_value(snap)
                     && let Some(obj) = val.as_object_mut()
                 {
                     obj.insert(String::from("t"), Value::String(String::from("telemetry")));
-                    send_reply(sink, ctx_arc, encrypted_reply, val).await;
+                    send_reply(&sink_c, &ctx_c, encrypted_reply, val).await;
                 }
             }
             "clip_get" => {
                 let input = Arc::clone(&self.input);
-                let text = tokio::task::spawn_blocking(move || input.get_clipboard())
-                    .await
-                    .unwrap_or_default();
-                send_reply(
-                    sink,
-                    ctx_arc,
-                    encrypted_reply,
-                    json!({ "t": "clipboard", "text": text }),
-                )
-                .await;
+                let sink_c = sink.clone();
+                let ctx_c = Arc::clone(ctx_arc);
+                if matches!(session_key, SessionKey::Udp(_)) {
+                    if let Ok(permit) = Arc::clone(&self.slow_udp_sem).try_acquire_owned() {
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let text = tokio::task::spawn_blocking(move || input.get_clipboard())
+                                .await
+                                .unwrap_or_default();
+                            send_reply(
+                                &sink_c,
+                                &ctx_c,
+                                encrypted_reply,
+                                json!({ "t": "clipboard", "text": text }),
+                            )
+                            .await;
+                        });
+                    }
+                } else {
+                    let text = tokio::task::spawn_blocking(move || input.get_clipboard())
+                        .await
+                        .unwrap_or_default();
+                    send_reply(
+                        &sink_c,
+                        &ctx_c,
+                        encrypted_reply,
+                        json!({ "t": "clipboard", "text": text }),
+                    )
+                    .await;
+                }
             }
             "clip_set" => {
                 if let Some(text) = msg.get("text").and_then(Value::as_str) {
                     let owned = text.to_string();
                     let input = Arc::clone(&self.input);
-                    let ok = tokio::task::spawn_blocking(move || input.set_clipboard(&owned))
-                        .await
-                        .unwrap_or(false);
+                    let sink_c = sink.clone();
+                    let ctx_c = Arc::clone(ctx_arc);
+                    if matches!(session_key, SessionKey::Udp(_)) {
+                        if let Ok(permit) = Arc::clone(&self.slow_udp_sem).try_acquire_owned() {
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let ok = tokio::task::spawn_blocking(move || {
+                                    input.set_clipboard(&owned)
+                                })
+                                .await
+                                .unwrap_or(false);
+                                send_reply(
+                                    &sink_c,
+                                    &ctx_c,
+                                    encrypted_reply,
+                                    json!({ "t": "clip_ack", "ok": ok }),
+                                )
+                                .await;
+                            });
+                        }
+                    } else {
+                        let ok = tokio::task::spawn_blocking(move || input.set_clipboard(&owned))
+                            .await
+                            .unwrap_or(false);
+                        send_reply(
+                            &sink_c,
+                            &ctx_c,
+                            encrypted_reply,
+                            json!({ "t": "clip_ack", "ok": ok }),
+                        )
+                        .await;
+                    }
+                } else {
                     send_reply(
                         sink,
                         ctx_arc,
                         encrypted_reply,
-                        json!({ "t": "clip_ack", "ok": ok }),
+                        json!({ "t": "clip_ack", "ok": false }),
                     )
                     .await;
                 }
             }
             "handoff_req" => {
-                let (transport, dev_id, name) = {
+                let (transport, dev_id, name, remote_ip) = {
                     let ctx = lock_unpoisoned(ctx_arc);
-                    (ctx.transport, ctx.device_id.clone(), ctx.name.clone())
+                    (
+                        ctx.transport,
+                        ctx.device_id.clone(),
+                        ctx.name.clone(),
+                        ctx.remote_ip.clone(),
+                    )
                 };
                 if transport != Transport::Ws {
                     send_reply(
@@ -1355,19 +1731,35 @@ impl SharedServer {
                     )
                     .await;
                 } else {
-                    let (ticket, expires_in_sec) = self.mint_pair_ticket(dev_id, name);
-                    send_reply(
-                        sink,
-                        ctx_arc,
-                        encrypted_reply,
-                        json!({
-                            "t": "handoff_ticket",
-                            "ticket": ticket,
-                            "expiresInSec": expires_in_sec,
-                            "httpsPort": self.ports.https,
-                        }),
-                    )
-                    .await;
+                    match self.mint_pair_ticket(dev_id, name, Some(remote_ip)) {
+                        Ok((ticket, expires_in_sec)) => {
+                            send_reply(
+                                sink,
+                                ctx_arc,
+                                encrypted_reply,
+                                json!({
+                                    "t": "handoff_ticket",
+                                    "ticket": ticket,
+                                    "expiresInSec": expires_in_sec,
+                                    "httpsPort": self.ports.https,
+                                }),
+                            )
+                            .await;
+                        }
+                        Err(err_msg) => {
+                            send_reply(
+                                sink,
+                                ctx_arc,
+                                encrypted_reply,
+                                json!({
+                                    "t": "error",
+                                    "code": "RATE_LIMITED",
+                                    "msg": err_msg,
+                                }),
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
             other => {
@@ -1386,22 +1778,125 @@ impl SharedServer {
         }
     }
 
+    fn handle_ecdh_init(&self, msg: &Value, ctx_arc: &Arc<Mutex<ClientCtx>>) -> Value {
+        let Some(client_pub) = msg
+            .get("pubKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return json!({
+                "t": "error",
+                "code": "ECDH_FAILED",
+                "msg": "Missing client public key",
+            });
+        };
+        let remote = lock_unpoisoned(ctx_arc).remote.clone();
+        let mut session = EncryptedSession::new();
+        let signed = session
+            .establish_from_peer_spki_b64(client_pub)
+            .and_then(|()| {
+                let spub = session.public_key_spki_b64().to_string();
+                let sig = sign_ecdh_transcript(
+                    &self.identity,
+                    &self.host_id,
+                    Some(&self.identity.fingerprint),
+                    client_pub,
+                    &spub,
+                )?;
+                Ok((spub, sig))
+            });
+        match signed {
+            Ok((spub, sig)) => {
+                // Store as candidate session so active authenticated state is never clobbered
+                // by an unauthenticated or spoofed plaintext Phase-1 hello.
+                let mut ctx = lock_unpoisoned(ctx_arc);
+                ctx.pending_session = Some(session);
+                ctx.pending_peer_pub = Some(client_pub.to_string());
+                json!({
+                    "t": "ecdh_ready",
+                    "hostId": self.host_id,
+                    "hostName": self.host_name,
+                    "version": SERVER_VERSION,
+                    "fp": self.identity.fingerprint,
+                    "pubKey": spub,
+                    "idPubKey": self.identity.public_key_spki_b64,
+                    "ecdhSig": sig,
+                    "pinRequired": self.required_pin.is_some(),
+                    "pairMode": self.pair_mode,
+                    "encRequired": true,
+                })
+            }
+            Err(err) => {
+                self.log(&format!("[crypto] ECDH init failed for {remote}: {err}"));
+                json!({
+                    "t": "error",
+                    "code": "ECDH_FAILED",
+                    "msg": "ECDH key exchange failed",
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_hello(
         &self,
         msg: &Value,
         ctx_arc: &Arc<Mutex<ClientCtx>>,
         session_key: SessionKey,
         sink: &ReplySink,
+        encrypted_reply: bool,
+        used_pending_session: bool,
+        net_info: &NetworkInfo,
     ) -> HelloOutcome {
         let (remote, remote_ip, transport) = {
             let ctx = lock_unpoisoned(ctx_arc);
             (ctx.remote.clone(), ctx.remote_ip.clone(), ctx.transport)
         };
+        let mut displaced_sinks: Vec<(ReplySink, &'static str)> = Vec::new();
+        let preserve_active_session = {
+            let ctx = lock_unpoisoned(ctx_arc);
+            !encrypted_reply
+                && ctx.authenticated
+                && ctx
+                    .session
+                    .as_ref()
+                    .is_some_and(EncryptedSession::is_established)
+        };
+
+        if let Some(proto) = msg.get("proto")
+            && strict_u32_field(msg, "proto") != Some(1)
+            && !proto.is_null()
+        {
+            return HelloOutcome {
+                reply: json!({
+                    "t": "error",
+                    "code": "PROTO_UNSUPPORTED",
+                    "msg": "Unsupported protocol version",
+                }),
+                close_after: false,
+                displaced_sinks,
+            };
+        }
+
         let raw_dev_id = msg
             .get("deviceId")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        if let Some(did) = raw_dev_id
+            && !is_valid_device_id(did)
+        {
+            return HelloOutcome {
+                reply: json!({
+                    "t": "error",
+                    "code": "INVALID_DEVICE_ID",
+                    "msg": "Invalid deviceId format",
+                }),
+                close_after: false,
+                displaced_sinks,
+            };
+        }
         let dev_id = raw_dev_id.unwrap_or(&remote).to_string();
         let raw_auth_token = msg
             .get("authToken")
@@ -1429,9 +1924,27 @@ impl SharedServer {
         } else {
             None
         };
+        let rate_key = if transport == Transport::UsbAoa {
+            raw_dev_id.unwrap_or(&remote).to_string()
+        } else {
+            remote_ip.clone()
+        };
+
+        let clear_auth_on_fail = |ctx_arc: &Arc<Mutex<ClientCtx>>| {
+            if !preserve_active_session && !used_pending_session {
+                lock_unpoisoned(ctx_arc).authenticated = false;
+            }
+        };
 
         let mut st = lock_unpoisoned(&self.state);
-        let mut displaced_sinks: Vec<(ReplySink, &'static str)> = Vec::new();
+        // Only take `pending_session` right when promoting into `ctx.session` or `PendingPairEntry`;
+        // keeping it in `ctx.pending_session` during `pair_pending` / error replies ensures
+        // `send_reply_with_pending` still encrypts the Phase-2 response!
+        let has_pending_session = used_pending_session
+            && lock_unpoisoned(ctx_arc)
+                .pending_session
+                .as_ref()
+                .is_some_and(EncryptedSession::is_established);
 
         // 1. Check blocklist first (including anon fallback key so pair_mode switches cannot bypass).
         if st.registry.is_blocked(&dev_id)
@@ -1439,7 +1952,7 @@ impl SharedServer {
                 .as_deref()
                 .is_some_and(|aid| st.registry.is_blocked(aid))
         {
-            lock_unpoisoned(ctx_arc).authenticated = false;
+            clear_auth_on_fail(ctx_arc);
             return HelloOutcome {
                 reply: json!({ "t": "pair_rejected", "reason": "blocked" }),
                 close_after: true,
@@ -1447,24 +1960,62 @@ impl SharedServer {
             };
         }
 
-        // 2. Verify trusted authToken (+ pinned public key if paired with one) BEFORE IP lockout check.
+        // Validate any client-supplied pubKey eagerly before entering approval/pairing so
+        // malformed keys always fail closed with ECDH_FAILED (even if deviceId is also set).
         let raw_pub_key = msg
             .get("pubKey")
+            .or_else(|| msg.get("clientPubKey"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        if let Some(pub_b64) = raw_pub_key {
+            use p256::pkcs8::DecodePublicKey as _;
+            let valid_spki = decode_base64_strict(pub_b64)
+                .ok()
+                .and_then(|der| p256::PublicKey::from_public_key_der(&der).ok())
+                .is_some();
+            if !valid_spki {
+                clear_auth_on_fail(ctx_arc);
+                return HelloOutcome {
+                    reply: json!({
+                        "t": "error",
+                        "code": "ECDH_FAILED",
+                        "msg": "Invalid client P-256 public key",
+                    }),
+                    close_after: false,
+                    displaced_sinks,
+                };
+            }
+        }
+        // 2. Verify trusted authToken (+ pinned public key if paired with one) BEFORE IP lockout check.
+        let pending_peer_for_verify = lock_unpoisoned(ctx_arc).pending_peer_pub.clone();
+        let pub_for_verify = raw_pub_key.or(pending_peer_for_verify.as_deref());
         let trusted_device = match (raw_dev_id, raw_auth_token) {
-            (Some(d), Some(tok)) => st
-                .registry
-                .verify_token_with_key_detailed(d, tok, raw_pub_key),
+            (Some(d), Some(tok)) => {
+                st.registry
+                    .verify_token_with_key_detailed(d, tok, pub_for_verify)
+            }
             _ => None,
         };
         if trusted_device.is_some() {
-            st.pin_failures.remove(&remote_ip);
+            st.pin_failures.remove(&rate_key);
             if let Some(old_sink) = take_displaced_pending(&mut st, &dev_id, session_key) {
                 displaced_sinks.push((old_sink, "replaced"));
             }
-            let reply = self.finalize_authentication(&mut st, ctx_arc, msg, trusted_device);
+            let cand = if has_pending_session {
+                lock_unpoisoned(ctx_arc).pending_session.take()
+            } else {
+                None
+            };
+            let reply = self.finalize_authentication(
+                &mut st,
+                ctx_arc,
+                msg,
+                trusted_device,
+                cand,
+                net_info,
+                false,
+            );
             return HelloOutcome {
                 reply,
                 close_after: false,
@@ -1478,7 +2029,7 @@ impl SharedServer {
             && st.registry.is_revoked(&dev_id)
             && (raw_auth_token.is_some() || self.pair_mode == "approval")
         {
-            lock_unpoisoned(ctx_arc).authenticated = false;
+            clear_auth_on_fail(ctx_arc);
             return HelloOutcome {
                 reply: json!({ "t": "pair_rejected", "reason": "revoked" }),
                 close_after: true,
@@ -1489,9 +2040,9 @@ impl SharedServer {
         // 3. Enforce bounded per-IP exponential-backoff rate limit on failed PIN/ticket attempts.
         let now = now_ms();
         prune_pin_failures(&mut st.pin_failures, now);
-        let prev_count = if let Some(fail) = st.pin_failures.get(&remote_ip) {
+        let prev_count = if let Some(fail) = st.pin_failures.get(&rate_key) {
             if fail.lock_until > now {
-                lock_unpoisoned(ctx_arc).authenticated = false;
+                clear_auth_on_fail(ctx_arc);
                 return HelloOutcome {
                     reply: json!({
                         "t": "error",
@@ -1505,7 +2056,7 @@ impl SharedServer {
             fail.count
         } else if st.pin_failures.len() >= MAX_PIN_FAILURES {
             // All tracked slots hold active lockouts — fail closed rather than evicting them.
-            lock_unpoisoned(ctx_arc).authenticated = false;
+            clear_auth_on_fail(ctx_arc);
             return HelloOutcome {
                 reply: json!({
                     "t": "error",
@@ -1523,22 +2074,41 @@ impl SharedServer {
         if let Some(ticket) = raw_pair_ticket {
             prune_pair_tickets(&mut st.pair_tickets, now);
             let Some(entry) = st.pair_tickets.remove(ticket) else {
-                record_pin_failure(&mut st.pin_failures, remote_ip, prev_count, now);
-                lock_unpoisoned(ctx_arc).authenticated = false;
+                record_pin_failure(&mut st.pin_failures, rate_key, prev_count, now);
+                clear_auth_on_fail(ctx_arc);
                 return HelloOutcome {
                     reply: json!({ "t": "pair_rejected", "reason": "ticket_invalid" }),
                     close_after: true,
                     displaced_sinks,
                 };
             };
-            let carried_dev_id = entry.device_id.as_deref().or(raw_dev_id);
+            if let Some(ref bound_ip) = entry.source_ip
+                && bound_ip != &remote_ip
+            {
+                record_pin_failure(&mut st.pin_failures, rate_key, prev_count, now);
+                clear_auth_on_fail(ctx_arc);
+                return HelloOutcome {
+                    reply: json!({ "t": "pair_rejected", "reason": "ticket_invalid" }),
+                    close_after: true,
+                    displaced_sinks,
+                };
+            }
+            let generated_id;
+            let carried_dev_id: Option<&str> = match entry.device_id.as_deref() {
+                Some(id) => Some(id),
+                None if raw_dev_id.is_some() => raw_dev_id,
+                None => {
+                    generated_id = format!("ticket-{}", uuid::Uuid::new_v4());
+                    Some(generated_id.as_str())
+                }
+            };
             let carried_name = entry
                 .name
                 .as_deref()
                 .or_else(|| msg.get("name").and_then(Value::as_str));
             if let Some(cid) = carried_dev_id {
                 if st.registry.is_blocked(cid) {
-                    lock_unpoisoned(ctx_arc).authenticated = false;
+                    clear_auth_on_fail(ctx_arc);
                     return HelloOutcome {
                         reply: json!({ "t": "pair_rejected", "reason": "blocked" }),
                         close_after: true,
@@ -1546,7 +2116,7 @@ impl SharedServer {
                     };
                 }
                 if st.registry.is_revoked(cid) {
-                    lock_unpoisoned(ctx_arc).authenticated = false;
+                    clear_auth_on_fail(ctx_arc);
                     return HelloOutcome {
                         reply: json!({ "t": "pair_rejected", "reason": "revoked" }),
                         close_after: true,
@@ -1569,8 +2139,22 @@ impl SharedServer {
                     obj.insert(String::from("name"), Value::String(cname.to_string()));
                 }
             }
-            st.pin_failures.remove(&remote_ip);
-            let reply = self.finalize_authentication(&mut st, ctx_arc, &ticket_msg, None);
+            st.pin_failures.remove(&rate_key);
+            let cand = if has_pending_session {
+                lock_unpoisoned(ctx_arc).pending_session.take()
+            } else {
+                None
+            };
+            let allow_existing_ticket_dev = entry.device_id.is_some();
+            let reply = self.finalize_authentication(
+                &mut st,
+                ctx_arc,
+                &ticket_msg,
+                None,
+                cand,
+                net_info,
+                allow_existing_ticket_dev,
+            );
             return HelloOutcome {
                 reply,
                 close_after: false,
@@ -1578,9 +2162,8 @@ impl SharedServer {
             };
         }
 
-        // 4. In approval mode over UDP or USB AOA, require trusted authToken or 1-tap PC approval.
-        let allow_pin_auth = !(self.pair_mode == "approval"
-            && matches!(transport, Transport::Udp | Transport::UsbAoa));
+        // 4. In approval mode, require trusted authToken or 1-tap PC approval (no 4-digit PIN bypass).
+        let allow_pin_auth = self.pair_mode != "approval";
         let provided_pin = msg.get("pin").and_then(Value::as_str);
         let pin_ok = self.pair_mode == "open"
             || (allow_pin_auth
@@ -1597,18 +2180,24 @@ impl SharedServer {
                     .as_deref()
                     .is_some_and(|aid| st.registry.is_revoked(aid))
             {
-                lock_unpoisoned(ctx_arc).authenticated = false;
+                clear_auth_on_fail(ctx_arc);
                 return HelloOutcome {
                     reply: json!({ "t": "pair_rejected", "reason": "revoked" }),
                     close_after: true,
                     displaced_sinks,
                 };
             }
-            st.pin_failures.remove(&remote_ip);
+            st.pin_failures.remove(&rate_key);
             if let Some(old_sink) = take_displaced_pending(&mut st, &dev_id, session_key) {
                 displaced_sinks.push((old_sink, "replaced"));
             }
-            let reply = self.finalize_authentication(&mut st, ctx_arc, msg, None);
+            let cand = if has_pending_session {
+                lock_unpoisoned(ctx_arc).pending_session.take()
+            } else {
+                None
+            };
+            let reply =
+                self.finalize_authentication(&mut st, ctx_arc, msg, None, cand, net_info, false);
             return HelloOutcome {
                 reply,
                 close_after: false,
@@ -1616,23 +2205,38 @@ impl SharedServer {
             };
         }
 
-        // 5. Queue 1-tap approval request for UDP, USB AOA, and WebSocket clients without a PIN in approval mode.
-        let ws_approval_eligible =
-            transport == Transport::Ws && provided_pin.is_none_or(|p| p.trim().is_empty());
+        // 5. Queue 1-tap approval request for UDP, USB AOA, and WebSocket/TCP clients without a PIN in approval mode.
+        let stream_approval_eligible = matches!(transport, Transport::Ws | Transport::TcpAdb)
+            && provided_pin.is_none_or(|p| p.trim().is_empty());
         if self.pair_mode == "approval"
-            && (matches!(transport, Transport::Udp | Transport::UsbAoa) || ws_approval_eligible)
+            && (matches!(transport, Transport::Udp | Transport::UsbAoa) || stream_approval_eligible)
         {
             for s in prune_pending_pairs(&mut st) {
                 displaced_sinks.push((s, "timeout"));
             }
             let dev_id = if let Some(explicit_id) = raw_dev_id {
+                let already_active = st
+                    .registry
+                    .list_devices()
+                    .iter()
+                    .any(|d| d.device_id == explicit_id && !d.revoked && !d.blocked);
+                if already_active {
+                    clear_auth_on_fail(ctx_arc);
+                    return HelloOutcome {
+                        reply: json!({
+                            "t": "error",
+                            "code": "DEVICE_ID_CONFLICT",
+                            "msg": "deviceId is already paired to another trusted device",
+                        }),
+                        close_after: false,
+                        displaced_sinks,
+                    };
+                }
                 explicit_id.to_string()
             } else {
-                // Stable fallback key per IP + client name so clients without deviceId
-                // don't spam duplicate pending approval popups on every ephemeral WebSocket reconnect.
                 let aid = anon_id.unwrap_or_else(|| format!("anon-{remote_ip}-client"));
                 if st.registry.is_blocked(&aid) {
-                    lock_unpoisoned(ctx_arc).authenticated = false;
+                    clear_auth_on_fail(ctx_arc);
                     return HelloOutcome {
                         reply: json!({ "t": "pair_rejected", "reason": "blocked" }),
                         close_after: true,
@@ -1640,7 +2244,7 @@ impl SharedServer {
                     };
                 }
                 if st.registry.is_revoked(&aid) {
-                    lock_unpoisoned(ctx_arc).authenticated = false;
+                    clear_auth_on_fail(ctx_arc);
                     return HelloOutcome {
                         reply: json!({ "t": "pair_rejected", "reason": "revoked" }),
                         close_after: true,
@@ -1655,7 +2259,7 @@ impl SharedServer {
                 .is_some_and(|e| e.info.ip == remote_ip);
             let other_holds_id = st.pending_pairs.contains_key(&dev_id) && !replacing_own;
             if other_holds_id {
-                lock_unpoisoned(ctx_arc).authenticated = false;
+                clear_auth_on_fail(ctx_arc);
                 return HelloOutcome {
                     reply: json!({
                         "t": "error",
@@ -1675,7 +2279,7 @@ impl SharedServer {
                 if same_ip_count >= MAX_PENDING_PAIRS_PER_IP
                     || st.pending_pairs.len() >= MAX_PENDING_PAIRS
                 {
-                    lock_unpoisoned(ctx_arc).authenticated = false;
+                    clear_auth_on_fail(ctx_arc);
                     return HelloOutcome {
                         reply: json!({
                             "t": "error",
@@ -1687,28 +2291,23 @@ impl SharedServer {
                     };
                 }
             }
+            // Only drop prior pending entry on same stream connection; preserve multi-device UDP NAT caps.
+            if matches!(
+                transport,
+                Transport::TcpAdb | Transport::Ws | Transport::UsbAoa
+            ) {
+                st.pending_pairs
+                    .retain(|k, entry| entry.session_key != session_key || k == &dev_id);
+            }
             let safe_name = sanitize_device_name(msg.get("name").and_then(Value::as_str), &remote);
-            let explicit_fp = msg
-                .get("fp")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            let pub_fp = msg
-                .get("pubKey")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|pub_b64| {
-                    decode_base64_strict(pub_b64)
-                        .ok()
-                        .filter(|der| der.len() >= 32)
-                        .map(|der| format_fingerprint(&der))
-                });
-            let encrypted = pub_fp.is_some();
-            // Do NOT store fake dev_id/IP:port as a fingerprint for plaintext clients.
-            let real_fp = pub_fp.or_else(|| explicit_fp.map(str::to_string));
-            let verify_seed = real_fp.as_deref().unwrap_or(&dev_id);
+            let pub_fp = raw_pub_key.and_then(|pub_b64| {
+                let der = decode_base64_strict(pub_b64).ok()?;
+                use p256::pkcs8::DecodePublicKey as _;
+                let _pk = p256::PublicKey::from_public_key_der(&der).ok()?;
+                Some(format_fingerprint(&der))
+            });
+            let encrypted = encrypted_reply || has_pending_session || pub_fp.is_some();
+            let verify_seed = pub_fp.as_deref().unwrap_or(&dev_id);
 
             let verify_code = compute_verify_code(&self.identity.fingerprint, verify_seed);
             let created_at = now_ms();
@@ -1717,7 +2316,11 @@ impl SharedServer {
             if let Some(obj) = normalized_msg.as_object_mut() {
                 obj.insert(String::from("deviceId"), Value::String(dev_id.clone()));
                 obj.insert(String::from("name"), Value::String(safe_name.clone()));
-                if let Some(fp) = real_fp {
+                if let Some(pp) = pending_peer_for_verify.as_deref() {
+                    obj.entry(String::from("clientPubKey"))
+                        .or_insert_with(|| Value::String(pp.to_string()));
+                }
+                if let Some(fp) = pub_fp {
                     obj.insert(String::from("fp"), Value::String(fp));
                 } else {
                     obj.remove("fp");
@@ -1725,6 +2328,8 @@ impl SharedServer {
             }
             let seq = st.next_pending_seq;
             st.next_pending_seq = st.next_pending_seq.wrapping_add(1);
+            // Keep `ctx.pending_session` alive until `send_reply_with_pending` encrypts `pair_pending`;
+            // `approve_pair_verified` promotes it via `pending_session.take()`.
             if let Some(old_entry) = st.pending_pairs.insert(
                 dev_id.clone(),
                 PendingPairEntry {
@@ -1741,6 +2346,7 @@ impl SharedServer {
                     insert_seq: seq,
                     session_key,
                     msg: normalized_msg,
+                    encrypted_reply,
                     ctx: Arc::clone(ctx_arc),
                     sink: sink.clone(),
                 },
@@ -1767,8 +2373,8 @@ impl SharedServer {
         }
 
         // 6. Record failed PIN attempt with exponential backoff lockout after 5 failures.
-        let next_count = record_pin_failure(&mut st.pin_failures, remote_ip, prev_count, now);
-        lock_unpoisoned(ctx_arc).authenticated = false;
+        let next_count = record_pin_failure(&mut st.pin_failures, rate_key, prev_count, now);
+        clear_auth_on_fail(ctx_arc);
         self.log(&format!(
             "[pair] Rejected PIN/token from {remote} via {} (attempt {next_count})",
             transport.as_str()
@@ -1780,7 +2386,7 @@ impl SharedServer {
                 "hostName": self.host_name,
                 "os": "windows",
                 "version": SERVER_VERSION,
-                "tailscaleIp": self.current_net_info().tailscale_ip,
+                "tailscaleIp": net_info.tailscale_ip,
                 "vigem": self.input.is_vigem_connected(),
                 "fp": self.identity.fingerprint,
                 "pinOk": false,
@@ -1825,12 +2431,15 @@ impl SharedServer {
         ));
         lines.push(format!("  Host      : {} (Windows)", self.host_name));
         lines.push(format!("  TOFU FP   : {}", self.identity.fingerprint));
+        if let Some(ca_fp) = self.ca_fingerprint() {
+            lines.push(format!("  CA SHA256 : {ca_fp}"));
+        }
         lines.push(format!(
             "  UDP Wi-Fi : :{} (P-256 AES-GCM + LAN Beacon)",
             self.ports.udp
         ));
         lines.push(format!(
-            "  TCP ADB   : :{} (auto-trusted loopback)",
+            "  TCP ADB   : :{} (ECDH + paired auth)",
             self.ports.tcp
         ));
         lines.push(String::from(
@@ -1868,6 +2477,10 @@ impl SharedServer {
                 lines.push(format!("  HTTPS UI  : https://127.0.0.1:{https_port}"));
             }
         }
+        lines.push(format!(
+            "  Control   : http://127.0.0.1:{}/desktop",
+            self.ports.web
+        ));
         if let Some(ts_ip) = &net_info.tailscale_ip {
             lines.push(format!("  Tailscale : {ts_ip}"));
             lines.push(format!("  TS Web UI : http://{ts_ip}:{}", self.ports.web));
@@ -1875,11 +2488,14 @@ impl SharedServer {
                 lines.push(format!("  TS HTTPS  : https://{ts_ip}:{https_port}"));
             }
         }
-        let pin_label = self
-            .required_pin
-            .as_deref()
-            .unwrap_or("DISABLED (--no-pin)");
-        lines.push(format!("  Pair PIN  : {pin_label}"));
+        lines.push(format!("  Pair Mode : {}", self.pair_mode));
+        if self.pair_mode != "approval" {
+            let pin_label = self
+                .required_pin
+                .as_deref()
+                .unwrap_or("DISABLED (--no-pin)");
+            lines.push(format!("  Pair PIN  : {pin_label}"));
+        }
         lines.push(format!(
             "  ADB Cmd   : adb reverse tcp:{} tcp:{}",
             self.ports.tcp, self.ports.tcp
@@ -1921,7 +2537,23 @@ impl FlipPadServer {
             } else {
                 config.pair_mode.clone()
             };
-        let required_pin = resolve_pin_config(config.pin.as_deref(), config.no_pin);
+        if !matches!(pair_mode.as_str(), "approval" | "pin" | "open") {
+            return Err(ServerError(format!(
+                "Invalid pair mode '{pair_mode}' (expected approval | pin | open)"
+            )));
+        }
+        if !matches!(config.gamepad_mode.as_str(), "kb" | "off") {
+            return Err(ServerError(format!(
+                "Invalid gamepad mode '{}' (expected kb | off)",
+                config.gamepad_mode
+            )));
+        }
+        let required_pin = if pair_mode == "open" {
+            None
+        } else {
+            resolve_pin_config(config.pin.as_deref(), config.no_pin)
+        };
+        let admin_token = generate_admin_token();
         let static_net_info = config.net_info.is_some();
         let net_info = config
             .net_info
@@ -1973,6 +2605,7 @@ impl FlipPadServer {
             .map_err(|e| ServerError(format!("HTTP local_addr failed: {e}")))?
             .port();
 
+        let mut init_https_error: Option<String> = None;
         let (https_listener, tls_manager, https_port) = if let Some(requested_https_port) =
             config.https_port
         {
@@ -1992,29 +2625,33 @@ impl FlipPadServer {
                                     (Some(listener), Some(Arc::new(mgr)), Some(addr.port()))
                                 }
                                 Err(err) => {
+                                    let msg = format!(
+                                        "HTTPS local_addr failed ({err}); running HTTP-only"
+                                    );
+                                    init_https_error = Some(msg.clone());
                                     if !config.quiet {
-                                        eprintln!(
-                                            "[tls] HTTPS local_addr failed ({err}); continuing HTTP-only"
-                                        );
+                                        eprintln!("[tls] {msg}");
                                     }
                                     (None, None, None)
                                 }
                             },
                             Err(err) => {
+                                let msg = format!(
+                                    "Could not bind HTTPS port {requested_https_port} ({err}); running HTTP-only"
+                                );
+                                init_https_error = Some(msg.clone());
                                 if !config.quiet {
-                                    eprintln!(
-                                        "[tls] Could not bind HTTPS port {requested_https_port} ({err}); continuing HTTP-only"
-                                    );
+                                    eprintln!("[tls] {msg}");
                                 }
                                 (None, None, None)
                             }
                         }
                     }
                     Err(err) => {
+                        let msg = format!("TLS initialization failed ({err}); running HTTP-only");
+                        init_https_error = Some(msg.clone());
                         if !config.quiet {
-                            eprintln!(
-                                "[tls] TLS initialization failed ({err}); continuing HTTP-only"
-                            );
+                            eprintln!("[tls] {msg}");
                         }
                         (None, None, None)
                     }
@@ -2023,6 +2660,7 @@ impl FlipPadServer {
             #[cfg(not(windows))]
             {
                 let _ = requested_https_port;
+                init_https_error = Some(String::from("Local HTTPS requires Windows SChannel"));
                 (
                     None::<TcpListener>,
                     None::<Arc<crate::tls::TlsManager>>,
@@ -2080,6 +2718,7 @@ impl FlipPadServer {
                 host_name,
                 host_id: host_id.clone(),
                 identity,
+                admin_token: admin_token.clone(),
                 required_pin: required_pin.clone(),
                 pair_mode: pair_mode.clone(),
                 gamepad_mode: config.gamepad_mode,
@@ -2090,6 +2729,7 @@ impl FlipPadServer {
                 net_info_cache: Mutex::new((Instant::now(), net_info)),
                 network_profile: Mutex::new(None),
                 lan_firewall_warning: AtomicBool::new(false),
+                https_error: Mutex::new(init_https_error.clone()),
                 tls: tls_manager,
                 dsu: dsu_server,
                 updater,
@@ -2109,6 +2749,11 @@ impl FlipPadServer {
                     usb_aoa_clients: HashMap::new(),
                     ws_clients: HashMap::new(),
                 }),
+                http_limiter: Arc::new(Mutex::new(HttpConnLimiter {
+                    non_loopback_total: 0,
+                    per_ip: HashMap::new(),
+                })),
+                slow_udp_sem: Arc::new(Semaphore::new(MAX_SLOW_UDP_OPS)),
                 messages_received: AtomicU64::new(0),
                 usb_adb_devices: AtomicU64::new(0),
                 usb_aoa_devices: AtomicU64::new(0),
@@ -2200,8 +2845,16 @@ impl FlipPadServer {
         &self.pair_mode
     }
 
+    pub fn admin_token(&self) -> &str {
+        &self.shared.admin_token
+    }
+
     pub fn connect_uri(&self) -> &str {
         &self.connect_uri
+    }
+
+    pub fn current_connect_uri(&self) -> String {
+        self.shared.connect_uri()
     }
 
     pub fn input(&self) -> Arc<WinInputController> {
@@ -2307,8 +2960,27 @@ where
                 opts.no_pin = true;
                 opts.pair_mode = String::from("open");
             }
-            "--pair-mode" => opts.pair_mode = next_val("--pair-mode")?,
-            "--gamepad-mode" => opts.gamepad_mode = next_val("--gamepad-mode")?,
+            "--pair-mode" => {
+                let mode = next_val("--pair-mode")?.trim().to_ascii_lowercase();
+                if !matches!(mode.as_str(), "approval" | "pin" | "open") {
+                    return Err(ServerError(format!(
+                        "Invalid value for --pair-mode: {mode} (expected approval | pin | open)"
+                    )));
+                }
+                if mode == "open" {
+                    opts.no_pin = true;
+                }
+                opts.pair_mode = mode;
+            }
+            "--gamepad-mode" => {
+                let mode = next_val("--gamepad-mode")?.trim().to_ascii_lowercase();
+                if !matches!(mode.as_str(), "kb" | "off") {
+                    return Err(ServerError(format!(
+                        "Invalid value for --gamepad-mode: {mode} (expected kb | off)"
+                    )));
+                }
+                opts.gamepad_mode = mode;
+            }
             "--dry-run" => opts.dry_run = true,
             "--no-beacon" => opts.beacon = false,
             "--quiet" => opts.quiet = true,
@@ -2373,16 +3045,53 @@ fn detect_hostname() -> String {
         .unwrap_or_else(|| String::from("FlipPad-PC"))
 }
 
+fn generate_admin_token() -> String {
+    use rand::RngCore as _;
+    use rand::rngs::OsRng;
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    hex::encode(raw)
+}
+
+fn is_valid_device_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_DEVICE_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+fn is_phase1_ecdh_hello(msg: &Value) -> bool {
+    let has_pub = msg
+        .get("pubKey")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_secret_fields = msg.get("pin").is_some_and(|v| !v.is_null())
+        || msg.get("authToken").is_some_and(|v| !v.is_null())
+        || msg.get("pairTicket").is_some_and(|v| !v.is_null())
+        || msg.get("rotateToken").is_some_and(|v| !v.is_null())
+        || msg.get("deviceId").is_some_and(|v| !v.is_null());
+    has_pub && !has_secret_fields
+}
+
 fn sanitize_device_name(raw: Option<&str>, fallback: &str) -> String {
-    let replaced: String = raw
-        .unwrap_or("")
-        .chars()
-        .map(|c| match c {
-            '"' | '\'' | ',' | ';' | ':' | '.' | '!' | '?' | '(' | ')' | '[' | ']' | '<' | '>'
-            | '\r' | '\n' | '\t' => ' ',
-            other => other,
-        })
-        .collect();
+    let replaced: String =
+        raw.unwrap_or("")
+            .chars()
+            .map(|c| match c {
+                c if c.is_control()
+                    || matches!(
+                        c,
+                        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                    ) =>
+                {
+                    ' '
+                }
+                '"' | '\'' | ',' | ';' | ':' | '.' | '!' | '?' | '(' | ')' | '[' | ']' | '<'
+                | '>' => ' ',
+                other => other,
+            })
+            .collect();
     let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
     let truncated: String = collapsed.chars().take(32).collect();
     let trimmed = truncated.trim();
@@ -2410,9 +3119,9 @@ fn strict_finite_f32(msg: &Value, key: &str) -> Option<f32> {
 }
 
 fn parse_motion_sample(msg: &Value) -> Option<DsuMotionSample> {
-    let ax = strict_finite_f32(msg, "ax")?.clamp(-16.0, 16.0);
-    let ay = strict_finite_f32(msg, "ay")?.clamp(-16.0, 16.0);
-    let az = strict_finite_f32(msg, "az")?.clamp(-16.0, 16.0);
+    let ax = strict_finite_f32(msg, "ax")?.clamp(-MOTION_ACCEL_CLAMP, MOTION_ACCEL_CLAMP);
+    let ay = strict_finite_f32(msg, "ay")?.clamp(-MOTION_ACCEL_CLAMP, MOTION_ACCEL_CLAMP);
+    let az = strict_finite_f32(msg, "az")?.clamp(-MOTION_ACCEL_CLAMP, MOTION_ACCEL_CLAMP);
     let gx = strict_finite_f32(msg, "gx")?.clamp(-4000.0, 4000.0);
     let gy = strict_finite_f32(msg, "gy")?.clamp(-4000.0, 4000.0);
     let gz = strict_finite_f32(msg, "gz")?.clamp(-4000.0, 4000.0);
@@ -2594,13 +3303,28 @@ async fn send_reply(
     encrypted: bool,
     obj: Value,
 ) {
+    send_reply_with_pending(sink, ctx_arc, encrypted, false, obj).await;
+}
+
+async fn send_reply_with_pending(
+    sink: &ReplySink,
+    ctx_arc: &Arc<Mutex<ClientCtx>>,
+    encrypted: bool,
+    use_pending: bool,
+    obj: Value,
+) {
     if !encrypted {
         sink.send_json(obj).await;
         return;
     }
     let enc_val = {
         let mut ctx = lock_unpoisoned(ctx_arc);
-        match ctx.session.as_mut() {
+        let target_session = if use_pending && ctx.pending_session.is_some() {
+            ctx.pending_session.as_mut()
+        } else {
+            ctx.session.as_mut()
+        };
+        match target_session {
             Some(session) if session.is_established() => session
                 .encrypt_json(&obj)
                 .ok()
@@ -2669,12 +3393,14 @@ async fn run_udp_loop(shared: Arc<SharedServer>, socket: Arc<UdpSocket>) {
                     input_session_id,
                     transport: Transport::Udp,
                     remote: peer.to_string(),
-                    is_loopback: is_loopback_address(&ip),
                     remote_ip: ip,
-                    authenticated: shared.required_pin.is_none() || shared.pair_mode == "open",
+                    authenticated: shared.pair_mode == "open",
                     name: None,
                     session: None,
+                    pending_session: None,
+                    pending_peer_pub: None,
                     device_id: None,
+                    connected_at: now,
                     last_seen: now,
                     last_auth_at: 0,
                 }));
@@ -2794,6 +3520,11 @@ async fn run_udp_watchdog(shared: Arc<SharedServer>) {
                     shared.input.release_session(sid);
                 }
                 if !shared.input.has_held_inputs() {
+                    if let Some(dsu) = &shared.dsu
+                        && shared.active_clients_count() == 0
+                    {
+                        dsu.reset_all();
+                    }
                     continue;
                 }
                 let stale_udp_sessions: Vec<u64> = {
@@ -2814,8 +3545,10 @@ async fn run_udp_watchdog(shared: Arc<SharedServer>) {
                         })
                         .collect()
                 };
+                let mut released_any = false;
                 for sid in stale_udp_sessions {
                     shared.input.release_session(sid);
+                    released_any = true;
                 }
                 let stale_stream_sessions: Vec<u64> = {
                     let st = lock_unpoisoned(&shared.state);
@@ -2839,6 +3572,10 @@ async fn run_udp_watchdog(shared: Arc<SharedServer>) {
                 };
                 for sid in stale_stream_sessions {
                     shared.input.release_session(sid);
+                    released_any = true;
+                }
+                if released_any && let Some(dsu) = &shared.dsu {
+                    dsu.reset_all();
                 }
             }
         }
@@ -2900,12 +3637,16 @@ fn run_command_with_timeout(cmd: &mut std::process::Command, timeout: Duration) 
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn().ok()?;
-    let reader_handle = child.stdout.take().map(|mut stdout| {
+    let reader_handle = child.stdout.take().map(|stdout| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        })
+            let _ = stdout
+                .take(MAX_CMD_STDOUT_BYTES as u64)
+                .read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
     });
     let deadline = Instant::now() + timeout;
     let succeeded = loop {
@@ -2922,12 +3663,12 @@ fn run_command_with_timeout(cmd: &mut std::process::Command, timeout: Duration) 
             Err(_) => break false,
         }
     };
-    let bytes = reader_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
     if !succeeded {
         return None;
     }
+    let bytes = reader_handle
+        .and_then(|rx| rx.recv_timeout(Duration::from_millis(500)).ok())
+        .unwrap_or_default();
     String::from_utf8(bytes).ok()
 }
 
@@ -3121,7 +3862,19 @@ async fn run_tcp_accept_loop(shared: Arc<SharedServer>, listener: TcpListener) {
                 continue;
             }
         };
-        let at_cap = lock_unpoisoned(&shared.state).tcp_clients.len() >= MAX_TCP_CLIENTS;
+        let ip = peer.ip().to_string();
+        let loopback = is_loopback_address(&ip);
+        let at_cap = {
+            let st = lock_unpoisoned(&shared.state);
+            st.tcp_clients.len() >= MAX_TCP_CLIENTS
+                || (!loopback
+                    && st
+                        .tcp_clients
+                        .values()
+                        .filter(|c| lock_unpoisoned(&c.ctx).remote_ip == ip)
+                        .count()
+                        >= MAX_TCP_CLIENTS_PER_IP)
+        };
         if at_cap {
             drop(stream);
             continue;
@@ -3138,17 +3891,21 @@ async fn handle_tcp_client(shared: Arc<SharedServer>, mut stream: TcpStream, pee
     let ip = peer.ip().to_string();
     let loopback = is_loopback_address(&ip);
     let client_id = shared.next_client_id.fetch_add(1, Ordering::Relaxed);
+    let now = now_ms();
     let ctx_arc = Arc::new(Mutex::new(ClientCtx {
         input_session_id: client_id,
         transport: Transport::TcpAdb,
         remote: peer.to_string(),
-        remote_ip: ip,
-        is_loopback: loopback,
-        authenticated: loopback || shared.required_pin.is_none(),
+        remote_ip: ip.clone(),
+        // Contract #3: remove blind tcp-adb loopback auto-trust; require 2-step ECDH + auth.
+        authenticated: shared.pair_mode == "open",
         name: None,
         session: None,
+        pending_session: None,
+        pending_peer_pub: None,
         device_id: None,
-        last_seen: now_ms(),
+        connected_at: now,
+        last_seen: now,
         last_auth_at: 0,
     }));
     let (tx, mut rx) = mpsc::channel::<OutboundMsg>(MAX_OUTBOUND_QUEUE);
@@ -3158,7 +3915,18 @@ async fn handle_tcp_client(shared: Arc<SharedServer>, mut stream: TcpStream, pee
 
     {
         let mut st = lock_unpoisoned(&shared.state);
-        if shared.closed.load(Ordering::Acquire) || st.tcp_clients.len() >= MAX_TCP_CLIENTS {
+        let ip_count = if loopback {
+            0
+        } else {
+            st.tcp_clients
+                .values()
+                .filter(|c| lock_unpoisoned(&c.ctx).remote_ip == ip)
+                .count()
+        };
+        if shared.closed.load(Ordering::Acquire)
+            || st.tcp_clients.len() >= MAX_TCP_CLIENTS
+            || (!loopback && ip_count >= MAX_TCP_CLIENTS_PER_IP)
+        {
             return;
         }
         st.tcp_clients.insert(
@@ -3197,11 +3965,18 @@ async fn handle_tcp_client(shared: Arc<SharedServer>, mut stream: TcpStream, pee
                     Some(OutboundMsg::Close) | None => break,
                 }
             }
-            read_res = stream.read(&mut read_buf) => {
+            read_res = tokio::time::timeout(TCP_AUTH_IDLE_TIMEOUT, stream.read(&mut read_buf)) => {
                 let n = match read_res {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(_) => break,
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => n,
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        let is_auth = lock_unpoisoned(&ctx_arc).authenticated;
+                        if !is_auth {
+                            break;
+                        }
+                        continue;
+                    }
                 };
                 lock_unpoisoned(&ctx_arc).last_seen = now_ms();
                 let frames = match decoder.push(&read_buf[..n]) {
@@ -3225,6 +4000,9 @@ async fn handle_tcp_client(shared: Arc<SharedServer>, mut stream: TcpStream, pee
         .tcp_clients
         .remove(&client_id);
     shared.input.release_session(client_id);
+    if let Some(dsu) = &shared.dsu {
+        dsu.reset_all();
+    }
     shared.release_if_no_stream_clients();
 }
 
@@ -3314,18 +4092,21 @@ async fn handle_usb_aoa_device(
     };
 
     let client_id = shared.next_client_id.fetch_add(1, Ordering::Relaxed);
+    let now = now_ms();
     let ctx_arc = Arc::new(Mutex::new(ClientCtx {
         input_session_id: client_id,
         transport: Transport::UsbAoa,
         remote: format!("usb-aoa://{}", endpoints.label),
         remote_ip: String::from("usb-aoa"),
-        is_loopback: true,
-        authenticated: false,
+        authenticated: shared.pair_mode == "open",
         name: Some(endpoints.label.clone()),
         session: None,
+        pending_session: None,
+        pending_peer_pub: None,
         device_id: Some(dev_key.clone()),
-        last_seen: now_ms(),
-        last_auth_at: now_ms(),
+        connected_at: now,
+        last_seen: now,
+        last_auth_at: now,
     }));
     let (tx, mut rx) = mpsc::channel::<OutboundMsg>(MAX_OUTBOUND_QUEUE);
     let sink = ReplySink::Channel { tx };
@@ -3334,7 +4115,8 @@ async fn handle_usb_aoa_device(
 
     {
         let mut st = lock_unpoisoned(&shared.state);
-        if shared.closed.load(Ordering::Acquire) {
+        if shared.closed.load(Ordering::Acquire) || st.usb_aoa_clients.len() >= MAX_USB_AOA_CLIENTS
+        {
             return;
         }
         st.usb_aoa_clients.insert(
@@ -3454,11 +4236,33 @@ async fn handle_usb_aoa_device(
         .usb_aoa_clients
         .remove(&client_id);
     shared.input.release_session(client_id);
+    if let Some(dsu) = &shared.dsu {
+        dsu.reset_all();
+    }
     shared.release_if_no_stream_clients();
     shared.log(&format!(
         "[usb-aoa] Disconnected {} ({dev_key})",
         endpoints.label
     ));
+}
+
+fn try_acquire_http_slot(shared: &SharedServer, peer: SocketAddr) -> Option<HttpConnGuard> {
+    let ip = peer.ip().to_string();
+    let is_loopback = is_loopback_address(&ip);
+    if !is_loopback {
+        let mut lim = lock_unpoisoned(&shared.http_limiter);
+        let cur = lim.per_ip.get(&ip).copied().unwrap_or(0);
+        if lim.non_loopback_total >= MAX_HTTP_NON_LOOPBACK || cur >= MAX_HTTP_PER_IP {
+            return None;
+        }
+        lim.non_loopback_total += 1;
+        lim.per_ip.insert(ip.clone(), cur + 1);
+    }
+    Some(HttpConnGuard {
+        limiter: Arc::clone(&shared.http_limiter),
+        ip,
+        is_loopback,
+    })
 }
 
 async fn run_http_accept_loop(shared: Arc<SharedServer>, listener: TcpListener) {
@@ -3478,6 +4282,10 @@ async fn run_http_accept_loop(shared: Arc<SharedServer>, listener: TcpListener) 
                 continue;
             }
         };
+        let Some(ip_guard) = try_acquire_http_slot(&shared, peer) else {
+            drop(stream);
+            continue;
+        };
         let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
             drop(stream);
             continue;
@@ -3485,6 +4293,7 @@ async fn run_http_accept_loop(shared: Arc<SharedServer>, listener: TcpListener) 
         let _ = stream.set_nodelay(true);
         let shared_c = Arc::clone(&shared);
         tokio::spawn(async move {
+            let _ip_guard = ip_guard;
             handle_http_connection(shared_c, stream, peer, permit).await;
         });
     }
@@ -3507,6 +4316,10 @@ async fn run_https_accept_loop(shared: Arc<SharedServer>, listener: TcpListener)
                 continue;
             }
         };
+        let Some(ip_guard) = try_acquire_http_slot(&shared, peer) else {
+            drop(stream);
+            continue;
+        };
         let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
             drop(stream);
             continue;
@@ -3518,6 +4331,7 @@ async fn run_https_accept_loop(shared: Arc<SharedServer>, listener: TcpListener)
         let _ = stream.set_nodelay(true);
         let shared_c = Arc::clone(&shared);
         tokio::spawn(async move {
+            let _ip_guard = ip_guard;
             let tls_stream =
                 match tokio::time::timeout(HTTP_IO_TIMEOUT, acceptor.accept(stream)).await {
                     Ok(Ok(s)) => s,
@@ -3577,8 +4391,10 @@ where
     tokio::time::timeout(overall_timeout, async {
         let mut buf = Vec::with_capacity(2048);
         let mut tmp = [0u8; 2048];
+        let mut scan_from = 0usize;
         let header_end = loop {
-            if let Some(pos) = find_header_end(&buf) {
+            if let Some(rel) = find_header_end(&buf[scan_from..]) {
+                let pos = scan_from + rel;
                 if pos > MAX_HTTP_HEADER_BYTES {
                     return Err(HttpReadError::HeaderTooLarge);
                 }
@@ -3587,6 +4403,7 @@ where
             if buf.len() >= MAX_HTTP_HEADER_BYTES {
                 return Err(HttpReadError::HeaderTooLarge);
             }
+            scan_from = buf.len().saturating_sub(3);
             let read_res = tokio::time::timeout(HTTP_IO_TIMEOUT, stream.read(&mut tmp)).await;
             let n = match read_res {
                 Ok(Ok(0)) => return Err(HttpReadError::Io),
@@ -3602,11 +4419,14 @@ where
             std::str::from_utf8(header_bytes).map_err(|_| HttpReadError::BadRequest)?;
         let mut lines = header_str.split("\r\n");
         let request_line = lines.next().ok_or(HttpReadError::BadRequest)?;
-        let mut parts = request_line.split_whitespace();
+        let mut parts = request_line.split(' ');
         let method = parts.next().ok_or(HttpReadError::BadRequest)?;
         let target = parts.next().ok_or(HttpReadError::BadRequest)?;
         let version = parts.next().ok_or(HttpReadError::BadRequest)?;
-        if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+        if parts.next().is_some()
+            || method.is_empty()
+            || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        {
             return Err(HttpReadError::BadRequest);
         }
 
@@ -3615,7 +4435,10 @@ where
             let Some((name, val)) = line.split_once(':') else {
                 return Err(HttpReadError::BadRequest);
             };
-            let key = name.trim().to_ascii_lowercase();
+            if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
+                return Err(HttpReadError::BadRequest);
+            }
+            let key = name.to_ascii_lowercase();
             let value = val.trim().to_string();
             if is_single_value_header(&key) && headers.contains_key(&key) {
                 return Err(HttpReadError::BadRequest);
@@ -3664,9 +4487,10 @@ where
         if has_te && has_cl {
             return Err(());
         }
-        let is_chunked = headers
-            .get("transfer-encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let is_chunked = headers.get("transfer-encoding").is_some_and(|v| {
+            v.split(',')
+                .all(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+        });
         if has_te && !is_chunked {
             return Err(());
         }
@@ -3921,6 +4745,19 @@ async fn handle_http_connection<S>(
     // Check RFC 6455 WebSocket upgrade.
     let has_upgrade = req.headers.get("upgrade").is_some_and(|v| !v.is_empty());
     if has_upgrade || pathname == "/ws" {
+        let host_ok = req.headers.get("host").is_some_and(|h| {
+            is_loopback_host_header(h)
+                || is_allowed_lan_host_header(h, &net_info, shared.ports.web, shared.ports.https)
+        });
+        if !host_ok {
+            let _ = tokio::time::timeout(
+                STREAM_WRITE_TIMEOUT,
+                stream.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n"),
+            )
+            .await;
+            let _ = stream.shutdown().await;
+            return;
+        }
         let upgrade_ok = req
             .headers
             .get("upgrade")
@@ -4038,13 +4875,20 @@ async fn handle_http_connection<S>(
                 }
             }
         }
-        // Public LAN info endpoint: never exposes PIN or connectUri.
-        ("/api/info", _) => {
-            let body = shared.info_payload().to_string();
+        // Public LAN info endpoint: never exposes PIN or connectUri; private fields loopback-only.
+        ("/api/info", "GET") | ("/api/info", "HEAD") => {
+            let is_local = is_loopback_address(&remote_ip)
+                && req
+                    .headers
+                    .get("host")
+                    .is_some_and(|h| is_loopback_host_header(h));
+            let body = shared.info_payload(is_local).to_string();
             write_json_response(&mut stream, 200, "OK", &body, head_only).await;
         }
-        ("/api/qr", _) => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, false).await {
+        ("/api/qr", "GET") | ("/api/qr", "HEAD") => {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, false, false)
+                .await
+            {
                 return;
             }
             let mode = extract_query_param(&req.target, "mode").unwrap_or_default();
@@ -4105,7 +4949,8 @@ async fn handle_http_connection<S>(
             }
         }
         ("/api/devices", "GET") | ("/api/devices", "HEAD") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, false).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, false, true).await
+            {
                 return;
             }
             let devices = lock_unpoisoned(&shared.state).registry.list_devices();
@@ -4113,7 +4958,8 @@ async fn handle_http_connection<S>(
             write_json_response(&mut stream, 200, "OK", &body, head_only).await;
         }
         ("/api/devices/revoke", "POST") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true, true).await
+            {
                 return;
             }
             let Some(body) = parse_json_request_body(&mut stream, &req.headers, req.trailing).await
@@ -4121,7 +4967,7 @@ async fn handle_http_connection<S>(
                 return;
             };
             let device_id = body.get("deviceId").and_then(Value::as_str).unwrap_or("");
-            let (ok, kicked_sessions, devices) = {
+            let (ok, kicked_sessions, devices, snap) = {
                 let mut st = lock_unpoisoned(&shared.state);
                 let ok = st.registry.revoke_device(device_id);
                 let kicked_sessions = if ok {
@@ -4129,16 +4975,28 @@ async fn handle_http_connection<S>(
                 } else {
                     Vec::new()
                 };
-                (ok, kicked_sessions, st.registry.list_devices())
+                let snap = if ok {
+                    st.registry.snapshot_for_save()
+                } else {
+                    None
+                };
+                (ok, kicked_sessions, st.registry.list_devices(), snap)
             };
+            if let Some(s) = snap {
+                let _ = tokio::task::spawn_blocking(move || s.write()).await;
+            }
             for sid in kicked_sessions {
                 shared.input.release_session(sid);
+            }
+            if let Some(dsu) = &shared.dsu {
+                dsu.reset_all();
             }
             let resp = json!({ "ok": ok, "devices": devices }).to_string();
             write_json_response(&mut stream, 200, "OK", &resp, false).await;
         }
         ("/api/devices/remove", "POST") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true, true).await
+            {
                 return;
             }
             let Some(body) = parse_json_request_body(&mut stream, &req.headers, req.trailing).await
@@ -4146,7 +5004,7 @@ async fn handle_http_connection<S>(
                 return;
             };
             let device_id = body.get("deviceId").and_then(Value::as_str).unwrap_or("");
-            let (ok, kicked_sessions, devices) = {
+            let (ok, kicked_sessions, devices, snap) = {
                 let mut st = lock_unpoisoned(&shared.state);
                 let ok = st.registry.remove_device(device_id);
                 let kicked_sessions = if ok {
@@ -4154,16 +5012,28 @@ async fn handle_http_connection<S>(
                 } else {
                     Vec::new()
                 };
-                (ok, kicked_sessions, st.registry.list_devices())
+                let snap = if ok {
+                    st.registry.snapshot_for_save()
+                } else {
+                    None
+                };
+                (ok, kicked_sessions, st.registry.list_devices(), snap)
             };
+            if let Some(s) = snap {
+                let _ = tokio::task::spawn_blocking(move || s.write()).await;
+            }
             for sid in kicked_sessions {
                 shared.input.release_session(sid);
+            }
+            if let Some(dsu) = &shared.dsu {
+                dsu.reset_all();
             }
             let resp = json!({ "ok": ok, "devices": devices }).to_string();
             write_json_response(&mut stream, 200, "OK", &resp, false).await;
         }
         ("/api/devices/rename", "POST") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true, true).await
+            {
                 return;
             }
             let Some(body) = parse_json_request_body(&mut stream, &req.headers, req.trailing).await
@@ -4179,7 +5049,8 @@ async fn handle_http_connection<S>(
             write_json_response(&mut stream, 200, "OK", &resp, false).await;
         }
         ("/api/pair/pending", "GET") | ("/api/pair/pending", "HEAD") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, false).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, false, true).await
+            {
                 return;
             }
             let pending = shared.list_pending_pairs();
@@ -4187,7 +5058,8 @@ async fn handle_http_connection<S>(
             write_json_response(&mut stream, 200, "OK", &resp, head_only).await;
         }
         ("/api/pair/approve", "POST") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true, true).await
+            {
                 return;
             }
             let Some(body) = parse_json_request_body(&mut stream, &req.headers, req.trailing).await
@@ -4195,14 +5067,30 @@ async fn handle_http_connection<S>(
                 return;
             };
             let device_id = body.get("deviceId").and_then(Value::as_str).unwrap_or("");
-            let verify_code = body.get("verifyCode").and_then(Value::as_str);
+            let verify_code = body
+                .get("verifyCode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if verify_code.is_none() {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    r#"{"ok":false,"error":"verifyCode is required"}"#,
+                    false,
+                )
+                .await;
+                return;
+            }
             let ok = shared.approve_pair_verified(device_id, verify_code).await;
             let pending = shared.list_pending_pairs();
             let resp = json!({ "ok": ok, "pending": pending }).to_string();
             write_json_response(&mut stream, 200, "OK", &resp, false).await;
         }
         ("/api/pair/reject", "POST") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true, true).await
+            {
                 return;
             }
             let Some(body) = parse_json_request_body(&mut stream, &req.headers, req.trailing).await
@@ -4217,7 +5105,8 @@ async fn handle_http_connection<S>(
             write_json_response(&mut stream, 200, "OK", &resp, false).await;
         }
         ("/api/pair/ticket", "POST") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true, true).await
+            {
                 return;
             }
             let Some(body) = parse_json_request_body(&mut stream, &req.headers, req.trailing).await
@@ -4229,18 +5118,26 @@ async fn handle_http_connection<S>(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let name = body.get("name").and_then(Value::as_str).map(str::to_string);
-            let (ticket, expires_in_sec) = shared.mint_pair_ticket(device_id, name);
-            let resp = json!({
-                "ok": true,
-                "ticket": ticket,
-                "expiresInSec": expires_in_sec,
-                "httpsPort": shared.ports.https,
-            })
-            .to_string();
-            write_json_response(&mut stream, 200, "OK", &resp, false).await;
+            match shared.mint_pair_ticket(device_id, name, None) {
+                Ok((ticket, expires_in_sec)) => {
+                    let resp = json!({
+                        "ok": true,
+                        "ticket": ticket,
+                        "expiresInSec": expires_in_sec,
+                        "httpsPort": shared.ports.https,
+                    })
+                    .to_string();
+                    write_json_response(&mut stream, 200, "OK", &resp, false).await;
+                }
+                Err(err_msg) => {
+                    let resp = json!({ "ok": false, "error": err_msg }).to_string();
+                    write_json_response(&mut stream, 400, "Bad Request", &resp, false).await;
+                }
+            }
         }
-        ("/api/telemetry", _) => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, false).await {
+        ("/api/telemetry", "GET") | ("/api/telemetry", "HEAD") => {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, false, true).await
+            {
                 return;
             }
             let input = Arc::clone(&shared.input);
@@ -4273,14 +5170,19 @@ async fn handle_http_connection<S>(
             }
         }
         ("/api/input/release", "POST") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true, true).await
+            {
                 return;
             }
             shared.input.release_all();
+            if let Some(dsu) = &shared.dsu {
+                dsu.reset_all();
+            }
             write_json_response(&mut stream, 200, "OK", r#"{"ok":true}"#, false).await;
         }
         ("/api/system/open-network-settings", "POST") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true, true).await
+            {
                 return;
             }
             if !shared.dry_run {
@@ -4289,7 +5191,8 @@ async fn handle_http_connection<S>(
             write_json_response(&mut stream, 200, "OK", r#"{"ok":true}"#, false).await;
         }
         ("/api/update/status", "GET") | ("/api/update/status", "HEAD") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, false).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, false, true).await
+            {
                 return;
             }
             let status = shared.updater.status_snapshot();
@@ -4310,7 +5213,8 @@ async fn handle_http_connection<S>(
             }
         }
         ("/api/update/config", "POST") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true, true).await
+            {
                 return;
             }
             let Some(body) = parse_json_request_body(&mut stream, &req.headers, req.trailing).await
@@ -4356,7 +5260,8 @@ async fn handle_http_connection<S>(
             }
         }
         ("/api/update/check", "POST") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true, true).await
+            {
                 return;
             }
             if parse_json_request_body(&mut stream, &req.headers, req.trailing)
@@ -4388,7 +5293,8 @@ async fn handle_http_connection<S>(
             }
         }
         ("/api/update/open", "POST") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true, true).await
+            {
                 return;
             }
             if parse_json_request_body(&mut stream, &req.headers, req.trailing)
@@ -4420,7 +5326,8 @@ async fn handle_http_connection<S>(
             }
         }
         ("/api/update/cancel", "POST") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true, true).await
+            {
                 return;
             }
             if parse_json_request_body(&mut stream, &req.headers, req.trailing)
@@ -4447,7 +5354,8 @@ async fn handle_http_connection<S>(
             }
         }
         ("/api/update/install", "POST") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true, true).await
+            {
                 return;
             }
             if parse_json_request_body(&mut stream, &req.headers, req.trailing)
@@ -4480,7 +5388,8 @@ async fn handle_http_connection<S>(
             }
         }
         ("/api/shutdown", "POST") => {
-            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true).await {
+            if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, true, true).await
+            {
                 return;
             }
             shared.request_shutdown();
@@ -4500,11 +5409,39 @@ async fn handle_http_connection<S>(
                 .await;
                 return;
             }
+            if matches!(pathname.as_str(), "/desktop" | "/desktop.html") {
+                if !guard_local_admin(&shared, &mut stream, &req.headers, &remote_ip, false, false)
+                    .await
+                {
+                    return;
+                }
+                let html = String::from_utf8_lossy(ASSET_DESKTOP_HTML)
+                    .replace(ADMIN_TOKEN_PLACEHOLDER, &shared.admin_token);
+                let set_cookie = format!(
+                    "{ADMIN_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
+                    shared.admin_token
+                );
+                let extra_headers = [
+                    ("Content-Security-Policy", CSP_DESKTOP_HEADER),
+                    ("Set-Cookie", set_cookie.as_str()),
+                ];
+                write_http_response_with_headers(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "text/html; charset=utf-8",
+                    "no-store",
+                    &extra_headers,
+                    html.as_bytes(),
+                    head_only,
+                )
+                .await;
+                return;
+            }
             let asset = match pathname.as_str() {
                 "/" | "/index.html" => Some((ASSET_INDEX_HTML, "text/html; charset=utf-8")),
-                "/desktop" | "/desktop.html" => {
-                    Some((ASSET_DESKTOP_HTML, "text/html; charset=utf-8"))
-                }
+                "/desktop.css" => Some((ASSET_DESKTOP_CSS, "text/css; charset=utf-8")),
+                "/desktop.js" => Some((ASSET_DESKTOP_JS, "application/javascript; charset=utf-8")),
                 "/app.js" => Some((ASSET_APP_JS, "application/javascript; charset=utf-8")),
                 "/style.css" => Some((ASSET_STYLE_CSS, "text/css; charset=utf-8")),
                 "/manifest.json" => Some((
@@ -4534,25 +5471,19 @@ async fn handle_http_connection<S>(
                         "public, max-age=31536000, immutable"
                     } else if matches!(
                         pathname.as_str(),
-                        "/" | "/index.html" | "/desktop" | "/desktop.html" | "/sw.js" | "/cert"
+                        "/" | "/index.html" | "/desktop.css" | "/desktop.js" | "/sw.js" | "/cert"
                     ) {
                         "no-store"
                     } else {
                         "no-cache"
                     };
-                    let extra_headers: &[(&str, &str)] =
-                        if matches!(pathname.as_str(), "/desktop" | "/desktop.html") {
-                            &[("Content-Security-Policy", CSP_DESKTOP_HEADER)]
-                        } else {
-                            &[]
-                        };
                     write_http_response_with_headers(
                         &mut stream,
                         200,
                         "OK",
                         content_type,
                         cache_control,
-                        extra_headers,
+                        &[],
                         bytes,
                         head_only,
                     )
@@ -4615,6 +5546,7 @@ async fn guard_local_admin<S>(
     headers: &HashMap<String, String>,
     remote_ip: &str,
     require_json_post: bool,
+    require_admin_token: bool,
 ) -> bool
 where
     S: tokio::io::AsyncWrite + Unpin,
@@ -4635,12 +5567,24 @@ where
         write_json_response(stream, code, reason, body, false).await;
         return false;
     }
+    if require_admin_token && !shared.verify_admin_token(headers) {
+        write_json_response(
+            stream,
+            403,
+            "Forbidden",
+            r#"{"ok":false,"error":"Invalid or missing admin token"}"#,
+            false,
+        )
+        .await;
+        return false;
+    }
     if require_json_post {
         let ct = headers
             .get("content-type")
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if !ct.starts_with("application/json") {
+        let media_type = ct.split(';').next().unwrap_or("").trim();
+        if media_type != "application/json" {
             write_json_response(
                 stream,
                 415,
@@ -4653,6 +5597,55 @@ where
         }
     }
     true
+}
+
+fn is_allowed_lan_host_header(
+    raw: &str,
+    net_info: &NetworkInfo,
+    web_port: u16,
+    https_port: Option<u16>,
+) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('@') || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let (host, port_opt) = if let Some(after_open) = trimmed.strip_prefix('[') {
+        let Some((addr, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        let p = if let Some(ps) = tail.strip_prefix(':') {
+            if ps.is_empty() || !ps.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            ps.parse::<u16>().ok()
+        } else if !tail.is_empty() {
+            return false;
+        } else {
+            None
+        };
+        (format!("[{}]", addr.to_ascii_lowercase()), p)
+    } else if let Some((h, ps)) = trimmed.split_once(':') {
+        if h.is_empty() || ps.is_empty() || !ps.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        (h.to_ascii_lowercase(), ps.parse::<u16>().ok())
+    } else {
+        (trimmed.to_ascii_lowercase(), None)
+    };
+    if let Some(p) = port_opt
+        && p != web_port
+        && https_port != Some(p)
+    {
+        return false;
+    }
+    net_info
+        .lan_ips
+        .iter()
+        .any(|ip| ip.eq_ignore_ascii_case(&host))
+        || net_info
+            .tailscale_ips
+            .iter()
+            .any(|ip| ip.eq_ignore_ascii_case(&host))
 }
 
 fn is_loopback_host_header(raw: &str) -> bool {
@@ -4952,7 +5945,7 @@ code{{font:500 12px/1.3 var(--mono);background:var(--ceramic-lo);border-radius:4
         {dl_button}
         <a class="btn" href="{https_url}">{open_label}</a>
       </div>
-      <p class="note">Restricted to local/private networks only (<code>localhost</code>, <code>.local</code>, RFC1918 LAN, and Tailscale). Private CA key stays only on your PC.</p>
+      <p class="note">Before tapping Install/Trust, confirm this SHA-256 fingerprint matches the <strong>HTTPS CA Fingerprint</strong> shown in the FlipPad Control Window on your PC. Restricted to local/private networks only (<code>localhost</code>, <code>.local</code>, RFC1918 LAN, and Tailscale). Private CA key stays only on your PC.</p>
     </div>
     <div class="card">
       <h2>Android (Chrome)</h2>
@@ -5002,17 +5995,21 @@ async fn handle_ws_connection<S>(
 {
     let client_id = shared.next_client_id.fetch_add(1, Ordering::Relaxed);
     let ip = peer.ip().to_string();
+    let loopback = is_loopback_address(&ip);
+    let now = now_ms();
     let ctx_arc = Arc::new(Mutex::new(ClientCtx {
         input_session_id: client_id,
         transport: Transport::Ws,
         remote: peer.to_string(),
-        is_loopback: is_loopback_address(&ip),
-        remote_ip: ip,
-        authenticated: shared.required_pin.is_none(),
+        remote_ip: ip.clone(),
+        authenticated: shared.pair_mode == "open",
         name: None,
         session: None,
+        pending_session: None,
+        pending_peer_pub: None,
         device_id: None,
-        last_seen: now_ms(),
+        connected_at: now,
+        last_seen: now,
         last_auth_at: 0,
     }));
     let (tx, mut rx) = mpsc::channel::<OutboundMsg>(MAX_OUTBOUND_QUEUE);
@@ -5022,7 +6019,18 @@ async fn handle_ws_connection<S>(
 
     let registered = {
         let mut st = lock_unpoisoned(&shared.state);
-        if shared.closed.load(Ordering::Acquire) || st.ws_clients.len() >= MAX_WS_CLIENTS {
+        let ip_count = if loopback {
+            0
+        } else {
+            st.ws_clients
+                .values()
+                .filter(|c| lock_unpoisoned(&c.ctx).remote_ip == ip)
+                .count()
+        };
+        if shared.closed.load(Ordering::Acquire)
+            || st.ws_clients.len() >= MAX_WS_CLIENTS
+            || (!loopback && ip_count >= MAX_WS_CLIENTS_PER_IP)
+        {
             false
         } else {
             st.ws_clients.insert(
@@ -5092,8 +6100,16 @@ async fn handle_ws_connection<S>(
                 _ = wait_flag_notify(&shared.closed, &shared.close_notify) => break,
                 _ = wait_flag_notify(&kicked, &kick_notify) => break,
                 _ = heartbeat.tick() => {
-                    let idle_ms = now_ms().saturating_sub(lock_unpoisoned(&ctx_arc).last_seen);
-                    if idle_ms > WS_IDLE_TIMEOUT_MS {
+                    let (idle_ms, is_auth, age_ms) = {
+                        let ctx = lock_unpoisoned(&ctx_arc);
+                        let now = now_ms();
+                        (
+                            now.saturating_sub(ctx.last_seen),
+                            ctx.authenticated,
+                            now.saturating_sub(ctx.connected_at),
+                        )
+                    };
+                    if idle_ms > WS_IDLE_TIMEOUT_MS || (!is_auth && age_ms > WS_AUTH_TIMEOUT_MS) {
                         shared.input.release_session(client_id);
                         break;
                     }
@@ -5150,6 +6166,9 @@ async fn handle_ws_connection<S>(
     let _ = stream.shutdown().await;
     lock_unpoisoned(&shared.state).ws_clients.remove(&client_id);
     shared.input.release_session(client_id);
+    if let Some(dsu) = &shared.dsu {
+        dsu.reset_all();
+    }
     shared.release_if_no_stream_clients();
 }
 
@@ -5358,11 +6377,13 @@ mod tests {
                 transport: Transport::Udp,
                 remote: format!("{ip}:{port}"),
                 remote_ip: ip.to_string(),
-                is_loopback: false,
                 authenticated: false,
                 name: None,
                 session: None,
+                pending_session: None,
+                pending_peer_pub: None,
                 device_id: None,
+                connected_at: now_ms(),
                 last_seen: now_ms(),
                 last_auth_at: 0,
             }))
@@ -5371,6 +6392,7 @@ mod tests {
             socket: Arc::clone(&udp),
             addr: "127.0.0.1:9".parse()?,
         };
+        let net_info = srv.shared.current_net_info();
 
         // Legitimate peer queues first.
         let legit_ctx = make_ctx("192.168.1.50", 40000);
@@ -5381,6 +6403,9 @@ mod tests {
                 &legit_ctx,
                 SessionKey::Udp("192.168.1.50:40000".parse()?),
                 &sink,
+                false,
+                false,
+                &net_info,
             )
             .reply;
         assert_eq!(legit_reply["t"], "pair_pending");
@@ -5400,6 +6425,9 @@ mod tests {
                     &ctx,
                     SessionKey::Udp(format!("{ip}:41000").parse()?),
                     &sink,
+                    false,
+                    false,
+                    &net_info,
                 )
                 .reply;
             assert_eq!(resp["t"], "pair_pending");
@@ -5414,6 +6442,9 @@ mod tests {
                 &extra_ctx,
                 SessionKey::Udp("10.0.1.1:42000".parse()?),
                 &sink,
+                false,
+                false,
+                &net_info,
             )
             .reply;
         assert_eq!(overflow_resp["t"], "error");
@@ -5428,6 +6459,9 @@ mod tests {
                 &spoof_ctx,
                 SessionKey::Udp("10.0.1.2:42001".parse()?),
                 &sink,
+                false,
+                false,
+                &net_info,
             )
             .reply;
         assert_eq!(spoof_resp["t"], "error");
@@ -5484,11 +6518,22 @@ mod tests {
         })
         .await?;
         let web_port = srv.ports().web;
+        let tok = srv.admin_token().to_string();
 
-        // Default status on loopback.
-        let (code, body) = raw_http_call(
+        // Missing admin token rejected with 403.
+        let (code, _) = raw_http_call(
             web_port,
             &format!("GET /api/update/status HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\n\r\n"),
+        )
+        .await?;
+        assert_eq!(code, 403);
+
+        // Default status on loopback with admin token.
+        let (code, body) = raw_http_call(
+            web_port,
+            &format!(
+                "GET /api/update/status HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nX-FlipPad-Admin-Token: {tok}\r\n\r\n"
+            ),
         )
         .await?;
         assert_eq!(code, 200);
@@ -5503,7 +6548,7 @@ mod tests {
         let (code, _) = raw_http_call(
             web_port,
             &format!(
-                "GET /api/update/status HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+                "GET /api/update/status HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nX-FlipPad-Admin-Token: {tok}\r\nSec-Fetch-Site: cross-site\r\n\r\n"
             ),
         )
         .await?;
@@ -5514,7 +6559,7 @@ mod tests {
         let (code, _) = raw_http_call(
             web_port,
             &format!(
-                "POST /api/update/config HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                "POST /api/update/config HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nX-FlipPad-Admin-Token: {tok}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
                 payload.len()
             ),
         )
@@ -5525,7 +6570,7 @@ mod tests {
         let (code, _) = raw_http_call(
             web_port,
             &format!(
-                "POST /api/update/config HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{payload}",
+                "POST /api/update/config HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nX-FlipPad-Admin-Token: {tok}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{payload}",
                 payload.len()
             ),
         )
@@ -5537,7 +6582,7 @@ mod tests {
         let (code, _) = raw_http_call(
             web_port,
             &format!(
-                "POST /api/update/config HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad}",
+                "POST /api/update/config HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nX-FlipPad-Admin-Token: {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad}",
                 bad.len()
             ),
         )
@@ -5548,7 +6593,7 @@ mod tests {
         let (code, body) = raw_http_call(
             web_port,
             &format!(
-                "POST /api/update/config HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                "POST /api/update/config HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nX-FlipPad-Admin-Token: {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
                 payload.len()
             ),
         )
@@ -5561,7 +6606,7 @@ mod tests {
         let (code, body) = raw_http_call(
             web_port,
             &format!(
-                "POST /api/update/open HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+                "POST /api/update/open HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nX-FlipPad-Admin-Token: {tok}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
             ),
         )
         .await?;
@@ -5573,7 +6618,7 @@ mod tests {
         let (code, _) = raw_http_call(
             web_port,
             &format!(
-                "POST /api/update/cancel HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+                "POST /api/update/cancel HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nX-FlipPad-Admin-Token: {tok}\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
             ),
         )
         .await?;
@@ -5583,7 +6628,7 @@ mod tests {
         let (code, body) = raw_http_call(
             web_port,
             &format!(
-                "POST /api/update/cancel HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+                "POST /api/update/cancel HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nX-FlipPad-Admin-Token: {tok}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
             ),
         )
         .await?;
@@ -5595,7 +6640,7 @@ mod tests {
         let (code, body) = raw_http_call(
             web_port,
             &format!(
-                "POST /api/update/install HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+                "POST /api/update/install HTTP/1.1\r\nHost: 127.0.0.1:{web_port}\r\nX-FlipPad-Admin-Token: {tok}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
             ),
         )
         .await?;
@@ -5622,8 +6667,8 @@ mod tests {
         }))
         .ok_or("expected valid clamped motion sample")?;
         assert_eq!(clamped.ts_us, 55_000);
-        assert_eq!(clamped.ax, 16.0);
-        assert_eq!(clamped.ay, -16.0);
+        assert_eq!(clamped.ax, 32.0);
+        assert_eq!(clamped.ay, -32.0);
         assert_eq!(clamped.az, 1.0);
         assert_eq!(clamped.gx, 4000.0);
         assert_eq!(clamped.gy, -4000.0);
@@ -5850,15 +6895,18 @@ mod tests {
                 transport: Transport::Udp,
                 remote: format!("{ip}:40000"),
                 remote_ip: ip.to_string(),
-                is_loopback: false,
                 authenticated: false,
                 name: None,
                 session: None,
+                pending_session: None,
+                pending_peer_pub: None,
                 device_id: None,
+                connected_at: now_ms(),
                 last_seen: now_ms(),
                 last_auth_at: 0,
             }))
         };
+        let net_info = srv.shared.current_net_info();
 
         let ctx_a = make_ctx("192.168.1.99", 1);
         for _ in 0..PIN_LOCKOUT_THRESHOLD {
@@ -5867,6 +6915,9 @@ mod tests {
                 &ctx_a,
                 SessionKey::Udp("192.168.1.99:40000".parse()?),
                 &sink,
+                false,
+                false,
+                &net_info,
             );
         }
         // Flood from 129 distinct spoofed IPs (5 attempts each would also lock).
@@ -5878,6 +6929,9 @@ mod tests {
                 &ctx,
                 SessionKey::Udp(format!("{ip}:40000").parse()?),
                 &sink,
+                false,
+                false,
+                &net_info,
             );
         }
         let locked = srv
@@ -5887,6 +6941,9 @@ mod tests {
                 &ctx_a,
                 SessionKey::Udp("192.168.1.99:40000".parse()?),
                 &sink,
+                false,
+                false,
+                &net_info,
             )
             .reply;
         assert_eq!(locked["t"], "error");
@@ -5925,11 +6982,13 @@ mod tests {
                 transport: Transport::Ws,
                 remote: String::from("127.0.0.1:50000"),
                 remote_ip: String::from("127.0.0.1"),
-                is_loopback: true,
                 authenticated: true,
                 name: Some(String::from("Silent")),
                 session: None,
+                pending_session: None,
+                pending_peer_pub: None,
                 device_id: None,
+                connected_at: now_ms().saturating_sub(STREAM_IDLE_RELEASE_MS + 1000),
                 last_seen: now_ms().saturating_sub(STREAM_IDLE_RELEASE_MS + 1000),
                 last_auth_at: now_ms().saturating_sub(STREAM_IDLE_RELEASE_MS + 1000),
             }));

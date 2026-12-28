@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -40,7 +39,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +51,12 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -87,7 +91,11 @@ import dev.flippad.updater.isSafeReleaseUrl
 import dev.flippad.updater.shouldShowAvailablePopup
 import dev.flippad.updater.shouldShowUpdatingPopup
 import java.util.Locale
-import kotlin.math.abs
+
+private sealed interface RootDestination {
+    data object Settings : RootDestination
+    data class Tab(val tab: FlipPadTab) : RootDestination
+}
 
 @Composable
 fun FlipPadRoot(
@@ -126,6 +134,7 @@ fun FlipPadRoot(
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
     val pendingQrConnect by viewModel.pendingQrConnect.collectAsStateWithLifecycle()
     val pendingSharedText by viewModel.pendingSharedText.collectAsStateWithLifecycle()
+    val pcClipboardText by viewModel.pcClipboardText.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val dismissedUpdateVersion by viewModel.updateBannerDismissedVersion.collectAsStateWithLifecycle()
     val dismissedPopupVersion by viewModel.updatePopupDismissedVersion.collectAsStateWithLifecycle()
@@ -142,8 +151,8 @@ fun FlipPadRoot(
     }
 
     // Keep system status/nav bar icons dark on silver chassis, light on OLED dim scrim
-    SideEffect {
-        val window = (view.context as? Activity)?.window ?: return@SideEffect
+    LaunchedEffect(settings.oledDimMode, view) {
+        val window = (view.context as? Activity)?.window ?: return@LaunchedEffect
         val lightBars = !settings.oledDimMode
         WindowCompat.getInsetsController(window, view).apply {
             isAppearanceLightStatusBars = lightBars
@@ -151,7 +160,11 @@ fun FlipPadRoot(
         }
     }
 
-    BackHandler(enabled = settingsOpen) {
+    BackHandler(enabled = settings.oledDimMode) {
+        viewModel.setOledDim(false)
+    }
+
+    BackHandler(enabled = !settings.oledDimMode && settingsOpen) {
         settingsOpen = false
     }
 
@@ -199,7 +212,8 @@ fun FlipPadRoot(
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .displayCutoutPadding()
-                .imePadding(),
+                .imePadding()
+                .then(if (settings.oledDimMode) Modifier.clearAndSetSemantics {} else Modifier),
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 if (!hideChrome) {
@@ -251,7 +265,8 @@ fun FlipPadRoot(
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(FlipPadColors.AmberWashCeramic)
                                 .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
-                                .clickable {
+                                .semantics { role = Role.Button }
+                                .clickable(role = Role.Button) {
                                     if (isReady) {
                                         viewModel.installReadyUpdate()
                                     } else {
@@ -288,7 +303,7 @@ fun FlipPadRoot(
                             )
                             IconButton(
                                 onClick = { viewModel.dismissUpdateBanner(bannerRelease.version) },
-                                modifier = Modifier.size(38.dp),
+                                modifier = Modifier.size(48.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
@@ -303,9 +318,13 @@ fun FlipPadRoot(
                 }
 
                 Box(modifier = Modifier.weight(1f)) {
-                    val destinationKey = if (settingsOpen) "SETTINGS" else selectedTab.name
+                    val destination: RootDestination = if (settingsOpen) {
+                        RootDestination.Settings
+                    } else {
+                        RootDestination.Tab(selectedTab)
+                    }
                     AnimatedContent(
-                        targetState = destinationKey,
+                        targetState = destination,
                         transitionSpec = {
                             if (reducedMotion) {
                                 fadeIn(tween(90)) togetherWith fadeOut(tween(70))
@@ -316,8 +335,8 @@ fun FlipPadRoot(
                             }
                         },
                         label = "screenSwap",
-                    ) { key ->
-                        if (key == "SETTINGS") {
+                    ) { dest ->
+                        if (dest is RootDestination.Settings) {
                             SettingsScreen(
                                 settings = settings,
                                 sensorKind = viewModel.motionEngine.sensorKind,
@@ -341,7 +360,7 @@ fun FlipPadRoot(
                                 onShowMessage = viewModel::showMessage,
                             )
                         } else {
-                            when (FlipPadTab.valueOf(key)) {
+                            when ((dest as RootDestination.Tab).tab) {
                                 FlipPadTab.PAD -> TouchpadScreen(
                                     pointerSensitivity = settings.pointerSensitivity,
                                     scrollSensitivity = settings.scrollSensitivity,
@@ -464,10 +483,14 @@ fun FlipPadRoot(
                                     customMacros = customMacros,
                                     activeAppProfile = activeAppProfile,
                                     foregroundAppName = foregroundAppName,
+                                    pcClipboardText = pcClipboardText,
                                     hapticsEnabled = settings.hapticsEnabled,
                                     onSystemCommand = viewModel::sendSystemCommand,
                                     onQuickChip = viewModel::sendQuickChip,
                                     onTypeClipboard = viewModel::typeClipboardText,
+                                    onRequestPcClipboard = viewModel::requestPcClipboard,
+                                    onPushPcClipboard = viewModel::pushPcClipboard,
+                                    onClearPcClipboard = viewModel::clearPcClipboard,
                                     onRunMacro = viewModel::runMacro,
                                     onSaveCustomMacro = viewModel::saveCustomMacro,
                                     onDeleteCustomMacro = viewModel::deleteCustomMacro,
@@ -511,6 +534,20 @@ fun FlipPadRoot(
                                     onTriggerOledDim = { viewModel.setOledDim(true) },
                                     onClearLog = viewModel::clearLog,
                                     onShowMessage = viewModel::showMessage,
+                                    sensorKind = viewModel.motionEngine.sensorKind,
+                                    sensorHealth = sensorHealth,
+                                    airMouseAvailable = viewModel.motionEngine.airMouseAvailable,
+                                    tiltSteeringAvailable = viewModel.motionEngine.tiltSteeringAvailable,
+                                    onCalibrateGyro = viewModel::calibrateGyro,
+                                    onResetGyroBias = viewModel::resetGyroBias,
+                                    onChangeGamepadGyroMode = viewModel::changeGamepadGyroMode,
+                                    updateState = updateState,
+                                    onSetUpdateMode = viewModel::setUpdateMode,
+                                    onCheckForUpdates = viewModel::checkForUpdates,
+                                    onDownloadAndInstallUpdate = viewModel::downloadAndInstallUpdate,
+                                    onCancelUpdate = viewModel::cancelUpdate,
+                                    onInstallReadyUpdate = viewModel::installReadyUpdate,
+                                    onOpenInstallPermission = viewModel::openInstallPermissionSettings,
                                     onOpenSettings = { settingsOpen = true },
                                 )
                             }
@@ -531,6 +568,7 @@ fun FlipPadRoot(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier
+                                    .semantics { liveRegion = LiveRegionMode.Polite }
                                     .background(FlipPadColors.OledBg, RoundedCornerShape(999.dp))
                                     .border(1.dp, FlipPadColors.OledStroke, RoundedCornerShape(999.dp))
                                     .padding(horizontal = 14.dp, vertical = 7.dp),
@@ -577,8 +615,8 @@ fun FlipPadRoot(
             )
         }
 
-        // Dialog 1: QR Deep-Link Pairing Confirmation
-        pendingQrConnect?.let { qr ->
+        // Dialog 1: QR Deep-Link Pairing Confirmation (suppressed while OLED dimmed)
+        if (!settings.oledDimMode) pendingQrConnect?.let { qr ->
             val endpoint = buildString {
                 append(qr.lanIp.ifBlank { qr.tailscaleIp })
                 append(":").append(qr.port)
@@ -586,6 +624,19 @@ fun FlipPadRoot(
                     append(" (TS: ").append(qr.tailscaleIp).append(")")
                 }
             }
+            val qrIp = qr.lanIp.ifBlank { qr.tailscaleIp }
+            val normQrFp = qr.fingerprint.replace(":", "").lowercase()
+            val matchingSaved = hostProfiles.firstOrNull {
+                (qrIp.isNotBlank() && (it.lanIp == qrIp || it.tailscaleIp == qrIp)) ||
+                    it.name.equals(qr.hostName, ignoreCase = true)
+            }
+            val savedFp = matchingSaved?.tofuFingerprint.orEmpty()
+            val fpMismatch = matchingSaved != null &&
+                savedFp.isNotBlank() &&
+                normQrFp.isNotBlank() &&
+                savedFp.replace(":", "").lowercase() != normQrFp
+            var overrideConfirmed by remember(qr, fpMismatch) { mutableStateOf(!fpMismatch) }
+            val endpointValid = qrIp.isNotBlank() && qr.port in 1..65535
             AlertDialog(
                 onDismissRequest = viewModel::dismissQrConnect,
                 containerColor = FlipPadColors.Ceramic,
@@ -593,37 +644,85 @@ fun FlipPadRoot(
                 textContentColor = FlipPadColors.InkSecondary,
                 title = {
                     Text(
-                        text = "Pair with ${qr.hostName}?",
+                        text = if (fpMismatch) "Fingerprint changed for ${qr.hostName}!" else "Pair with ${qr.hostName}?",
                         fontFamily = HankenGroteskFamily,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 16.sp,
+                        color = if (fpMismatch) FlipPadColors.StatusErrCeramic else FlipPadColors.InkPrimary,
                     )
                 },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                    ) {
                         Text(
                             text = "Address: $endpoint",
                             fontFamily = RedHatMonoFamily,
                             fontSize = 11.sp,
                             color = FlipPadColors.InkPrimary,
                         )
+                        if (!endpointValid) {
+                            Text(
+                                text = "Invalid host address or port in QR link.",
+                                fontFamily = HankenGroteskFamily,
+                                fontSize = 12.sp,
+                                color = FlipPadColors.StatusErrCeramic,
+                            )
+                        }
                         Text(
-                            text = "Fingerprint: ${qr.fingerprint.ifBlank { "(none provided)" }}",
+                            text = "New fingerprint: ${qr.fingerprint.ifBlank { "(none provided)" }}",
                             fontFamily = RedHatMonoFamily,
                             fontSize = 11.sp,
-                            color = FlipPadColors.AmberInkCeramic,
+                            color = if (fpMismatch) FlipPadColors.StatusErrCeramic else FlipPadColors.AmberInkCeramic,
                         )
-                        Text(
-                            text = "Only connect if you recognize this PC and its fingerprint matches the FlipPad companion window.",
-                            fontFamily = HankenGroteskFamily,
-                            fontSize = 12.sp,
-                            color = FlipPadColors.InkSecondary,
-                        )
+                        if (fpMismatch) {
+                            Text(
+                                text = "Saved fingerprint: $savedFp",
+                                fontFamily = RedHatMonoFamily,
+                                fontSize = 11.sp,
+                                color = FlipPadColors.InkPrimary,
+                            )
+                            Text(
+                                text = "WARNING: This PC's identity key changed. Only proceed if you reinstalled or rotated keys on your own PC.",
+                                fontFamily = HankenGroteskFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp,
+                                color = FlipPadColors.StatusErrCeramic,
+                            )
+                            TextButton(onClick = { overrideConfirmed = !overrideConfirmed }) {
+                                Text(
+                                    text = if (overrideConfirmed) "[x] I trust this new fingerprint" else "[ ] I trust this new fingerprint",
+                                    fontFamily = RedHatMonoFamily,
+                                    fontSize = 11.sp,
+                                    color = FlipPadColors.StatusErrCeramic,
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "Only connect if you recognize this PC and its fingerprint matches the FlipPad companion window.",
+                                fontFamily = HankenGroteskFamily,
+                                fontSize = 12.sp,
+                                color = FlipPadColors.InkSecondary,
+                            )
+                        }
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = viewModel::confirmQrConnect) {
-                        Text("CONNECT", color = FlipPadColors.AmberInkCeramic, fontFamily = HankenGroteskFamily, fontWeight = FontWeight.Bold)
+                    TextButton(
+                        enabled = endpointValid && overrideConfirmed,
+                        onClick = { viewModel.confirmQrConnect(allowFingerprintOverride = fpMismatch && overrideConfirmed) },
+                    ) {
+                        Text(
+                            text = if (fpMismatch) "REPLACE & CONNECT" else "CONNECT",
+                            color = when {
+                                !endpointValid || !overrideConfirmed -> FlipPadColors.InkMuted
+                                fpMismatch -> FlipPadColors.StatusErrCeramic
+                                else -> FlipPadColors.AmberInkCeramic
+                            },
+                            fontFamily = HankenGroteskFamily,
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
                 },
                 dismissButton = {
@@ -634,8 +733,9 @@ fun FlipPadRoot(
             )
         }
 
-        // Dialog 1b: Confirm Shared Text (ACTION_SEND) before typing on PC
-        pendingSharedText?.let { shared ->
+        // Dialog 1b: Confirm Shared Text (ACTION_SEND) — full scrollable preview, no hidden tail
+        if (!settings.oledDimMode) pendingSharedText?.let { shared ->
+            val hasNewlines = shared.contains('\n') || shared.contains('\r')
             AlertDialog(
                 onDismissRequest = viewModel::dismissSharedText,
                 containerColor = FlipPadColors.Ceramic,
@@ -650,14 +750,48 @@ fun FlipPadRoot(
                     )
                 },
                 text = {
-                    Text(
-                        text = shared.take(240),
-                        fontFamily = RedHatMonoFamily,
-                        fontSize = 11.sp,
-                        color = FlipPadColors.InkPrimary,
-                        maxLines = 6,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                    ) {
+                        Text(
+                            text = "${shared.length} chars (will be typed verbatim on the focused PC window)",
+                            fontFamily = HankenGroteskFamily,
+                            fontSize = 11.5.sp,
+                            color = FlipPadColors.InkSecondary,
+                        )
+                        if (hasNewlines) {
+                            Text(
+                                text = "Contains line breaks — pressing Enter may run commands in a terminal.",
+                                fontFamily = HankenGroteskFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.5.sp,
+                                color = FlipPadColors.StatusWarnCeramic,
+                            )
+                        }
+                        if (shared.length >= 2_000) {
+                            Text(
+                                text = "Truncated to 2,000 characters max.",
+                                fontFamily = HankenGroteskFamily,
+                                fontSize = 11.5.sp,
+                                color = FlipPadColors.StatusErrCeramic,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FlipPadColors.CeramicWell, RoundedCornerShape(6.dp))
+                                .border(1.dp, FlipPadColors.HairlineRule, RoundedCornerShape(6.dp))
+                                .padding(8.dp),
+                        ) {
+                            Text(
+                                text = shared,
+                                fontFamily = RedHatMonoFamily,
+                                fontSize = 11.sp,
+                                color = FlipPadColors.InkPrimary,
+                            )
+                        }
+                    }
                 },
                 confirmButton = {
                     TextButton(onClick = viewModel::confirmSharedText) {
@@ -673,11 +807,16 @@ fun FlipPadRoot(
         }
 
         // Dialog 2: Update Available
-        if (pendingQrConnect == null &&
+        val avail = if (!settings.oledDimMode &&
+            pendingQrConnect == null &&
             pendingSharedText == null &&
             shouldShowAvailablePopup(updateState, dismissedPopupVersion)
         ) {
-            val avail = updateState as UpdateState.Available
+            updateState as? UpdateState.Available
+        } else {
+            null
+        }
+        if (avail != null) {
             val release = avail.release
             AlertDialog(
                 onDismissRequest = { viewModel.dismissUpdatePopup(release.version) },
@@ -729,16 +868,23 @@ fun FlipPadRoot(
                             }
                         }
                         if (isSafeReleaseUrl(release.releaseUrl)) {
-                            Text(
-                                text = "View release on GitHub",
-                                color = FlipPadColors.StatusCyanCeramic,
-                                fontFamily = RedHatMonoFamily,
-                                fontSize = 11.sp,
-                                modifier = Modifier.clickable {
-                                    runCatching { uriHandler.openUri(release.releaseUrl) }
-                                        .onFailure { viewModel.showMessage("Could not open browser") }
-                                },
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 220.dp, height = 48.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(role = Role.Button) {
+                                        runCatching { uriHandler.openUri(release.releaseUrl) }
+                                            .onFailure { viewModel.showMessage("Could not open browser") }
+                                    },
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                Text(
+                                    text = "View release on GitHub",
+                                    color = FlipPadColors.StatusCyanCeramic,
+                                    fontFamily = RedHatMonoFamily,
+                                    fontSize = 11.sp,
+                                )
+                            }
                         }
                         Text(
                             text = "SHA-256 verified before install. Android shows a 1-tap system confirm dialog.",
@@ -771,7 +917,8 @@ fun FlipPadRoot(
         }
 
         // Dialog 3: Active Update Progress / Verifying / Countdown / Permission
-        if (pendingQrConnect == null &&
+        if (!settings.oledDimMode &&
+            pendingQrConnect == null &&
             pendingSharedText == null &&
             shouldShowUpdatingPopup(updateState, updateCancelledForSession)
         ) {
@@ -785,7 +932,11 @@ fun FlipPadRoot(
             }
             if (release != null) {
                 AlertDialog(
-                    onDismissRequest = { /* Require explicit Cancel button to avoid accidental abort */ },
+                    onDismissRequest = {
+                        if (activeState is UpdateState.NeedsPermission) {
+                            viewModel.dismissUpdatePopup(release.version)
+                        }
+                    },
                     containerColor = FlipPadColors.Ceramic,
                     titleContentColor = FlipPadColors.InkPrimary,
                     textContentColor = FlipPadColors.InkSecondary,

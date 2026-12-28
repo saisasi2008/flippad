@@ -6,7 +6,7 @@
 
 **Turn your phone into a low-latency wireless Touchpad, Gamepad, Mechanical Keyboard & Action Deck for Windows PC.**
 
-Pure-Rust Windows Companion (~1.1 MB) • Native Kotlin/Compose Android App • Zero-Install Browser PWA • P-256 E2E Encrypted
+Pure-Rust Windows Companion (~2.53 MB) • Native Kotlin/Compose Android App • Zero-Install Browser PWA • P-256 E2E Encrypted
 
 <br />
 
@@ -44,10 +44,13 @@ Pure-Rust Windows Companion (~1.1 MB) • Native Kotlin/Compose Android App • 
 4. Tap **INSTALL** in the top bar (or *Add to Home Screen*) to save it as a fullscreen app.
    *(If your phone says "site can't be reached" on home Wi-Fi, switch your PC's Wi-Fi network profile from **Public** to **Private** in Windows Settings — FlipPad keeps its default firewall rule on Private networks for safety.)*
 
-#### C. Plug-and-Play USB Cable (Zero Wi-Fi Latency)
-1. Enable **USB Debugging** on your Android phone and plug it into your PC.
-2. FlipPad Companion automatically detects your phone via `adb` and bridges `tcp:37284` in the background.
-3. In the FlipPad Android app, switch to **USB** and tap **Connect** (auto-trusted on loopback, no popup needed).
+#### C. Plug-and-Play USB Cable (Direct USB AOA or ADB)
+1. **Direct USB (AOA, Zero USB Debugging):** Connect your Android phone via USB and accept the Android Open Accessory prompt when FlipPad Companion detects it.
+2. **USB ADB:** Enable **USB Debugging** on your Android phone and plug it into your PC — FlipPad Companion bridges `tcp:37284` automatically. Both USB transports authenticate with the same **2-step P-256 ECDH + pairing/token** flow (no blind loopback auto-trust).
+
+#### E. Browser HTTPS/WSS (`:37286`) & Cemuhook DSU (`:26760`)
+- Browser UI serves plaintext HTTP/WS on `:37285` and encrypted HTTPS/WSS on `:37286` (using a local private Root CA stored at `%APPDATA%\FlipPad\tls-ca.json`).
+- Cemuhook DSU v1001 runs loopback-only on `127.0.0.1:26760/udp` for local emulators.
 
 #### D. Driverless Bluetooth HID (No PC Software Needed)
 1. Works on Windows, Linux, and macOS without installing anything on the computer.
@@ -63,9 +66,10 @@ Pure-Rust Windows Companion (~1.1 MB) • Native Kotlin/Compose Android App • 
   - **GAME:** Portrait & landscape dual-stick controller with **Steam Pad** freeform layout editor, Xbox / PlayStation / Switch glyphs, Standard / Steam / Racing / FPS / Minimal presets, 8-way D-pad with hysteresis, rear grip paddles (`L4`/`L5`/`R4`/`R5`), **60 Hz active keepalive**, and **gimbal-lock-free Quaternion Swing-Twist tilt steering + Player-Space gyro aim**.
   - **KEY:** Compact 65% mechanical board (sticky modifiers, F1–F12, symbols), live IME text streaming with customizable quick-shortcut chips, full Numpad, and zero-asset procedural switch sounds (`Clicky Blue`, `Tactile Brown`, `Linear Red`, `Thock Cream`).
   - **DECK:** Instant PC controls (Volume, Mute, Media, Brightness, Lock, Desktop, Task Manager, Alt+Tab, Snip, Sleep), **2-way PC Clipboard Sync**, automatic **Per-App Macro Profiles**, and Macro Studio with bracket DSL (`{Win+D}`, `{Ctrl+Shift+Esc}`, `{500ms}`) + JSON backup/restore.
-  - **LINK:** 1-tap switching across **Wi-Fi / Tailscale UDP**, **USB ADB**, and **Bluetooth HID**, automatic LAN + mDNS discovery, Wake-on-LAN, OLED ultra-dim overlay, and live diagnostics log.
+  - **LINK:** 1-tap switching across **Wi-Fi / Tailscale UDP**, **Direct USB AOA**, **USB ADB**, and **Bluetooth HID**, automatic LAN UDP broadcast discovery (plus Android mDNS listener), Wake-on-LAN, OLED ultra-dim overlay, and live diagnostics log.
 - **Security & Reliability Built In**
-  - **P-256 ECDH + ECDSA-Signed Handshake + AES-256-GCM** encryption with 64-bit sliding anti-replay window and TOFU/QR fingerprint pinning.
+  - **2-Step P-256 ECDH-First + ECDSA-Signed Handshake + AES-256-GCM** encryption with **128-bit sliding anti-replay window**, TOFU/QR fingerprint pinning, and loopback-only admin-token protection for `/api/*`.
+  - **Signed Releases (`SHA256SUMS.txt` + detached ECDSA P-256 `SHA256SUMS.txt.sig`)** verified against the pinned release signing public key (`E7:9C:5D:E7:D3:DF:0C:0B`).
   - **1-Tap Allow / Deny / Block** desktop pairing dialogs + instant device revocation & live session termination.
   - **Zero-Stuck Input Engine**: Source-isolated held-key tracking (keyboard vs. gamepad), 350ms dead-man watchdog, clean disconnect release-all flushes, and a 1-click **Reset Inputs** button in both the Control Window and Windows System Tray.
 
@@ -89,8 +93,8 @@ Pure-Rust Windows Companion (~1.1 MB) • Native Kotlin/Compose Android App • 
 cargo test --manifest-path windows-companion-rs/Cargo.toml
 cargo clippy --manifest-path windows-companion-rs/Cargo.toml --all-targets -- -D warnings
 
-# Build single-file FlipPad.exe (~1.1 MB) + dist\FlipPad-Rust-Setup-x64.exe (Inno Setup 6)
-powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-windows-rust.ps1 -Version 1.0.0 -OutputBaseFilename FlipPad-Rust-Setup-x64
+# Build single-file FlipPad.exe (~2.53 MB) + dist\FlipPad-Rust-Setup-x64.exe (Inno Setup 6)
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\build-windows-rust.ps1 -Version 1.0.13 -OutputBaseFilename FlipPad-Rust-Setup-x64 -Locked
 ```
 
 ### Android App
@@ -100,4 +104,4 @@ cd android
 # Or install directly onto a USB-connected phone:
 .\gradlew.bat installDebug
 ```
-> Note: `android/gradle.properties` pins `org.gradle.java.home` to JDK 17 so system `JAVA_HOME` remains untouched. For signed release APKs in GitHub Actions, set `FLIPPAD_KEYSTORE_BASE64`, `FLIPPAD_KEYSTORE_PASSWORD`, `FLIPPAD_KEY_ALIAS`, and `FLIPPAD_KEY_PASSWORD` in repository secrets.
+> Note: `android/gradle.properties` is portable (no hardcoded local JDK path). If your system `JAVA_HOME` is newer than JDK 17, pass `-Dorg.gradle.java.home="<path-to-jdk-17>"` to Gradle. For signed release APKs in GitHub Actions, set `FLIPPAD_KEYSTORE_BASE64`, `FLIPPAD_KEYSTORE_PASSWORD`, `FLIPPAD_KEY_ALIAS`, `FLIPPAD_KEY_PASSWORD`, and optionally `FLIPPAD_ANDROID_CERT_SHA256`.

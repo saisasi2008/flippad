@@ -1,12 +1,12 @@
 //! P-256 ECDH, ECDSA-SHA256 transcript signing, HKDF-SHA256, AES-256-GCM
-//! session encryption, 64-bit sliding anti-replay window, and persistent host
+//! session encryption, 128-bit sliding anti-replay window, and persistent host
 //! identity management (`host-identity.json`).
 
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
@@ -88,6 +88,12 @@ pub struct HostIdentity {
     pub created_at: String,
 }
 
+impl Drop for HostIdentity {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.private_key_pem);
+    }
+}
+
 impl fmt::Debug for HostIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HostIdentity")
@@ -123,6 +129,12 @@ struct RawHostIdentity {
     created_at: String,
 }
 
+impl Drop for RawHostIdentity {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.private_key_pem);
+    }
+}
+
 /// Wire JSON envelope `{ "t": "enc", "seq": 1, "iv": "...", "ct": "...", "tag": "..." }`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EncryptedEnvelope {
@@ -139,6 +151,7 @@ pub struct EncryptedSession {
     secret: SecretKey,
     pub_key_spki_b64: String,
     cipher: Option<Aes256Gcm>,
+    established_at: Option<Instant>,
     tx_seq: u32,
     rx_high_water: u32,
     rx_window_mask: u128,
@@ -174,6 +187,7 @@ impl EncryptedSession {
             secret,
             pub_key_spki_b64,
             cipher: None,
+            established_at: None,
             tx_seq: 0,
             rx_high_water: 0,
             rx_window_mask: 0,
@@ -186,6 +200,15 @@ impl EncryptedSession {
 
     pub fn is_established(&self) -> bool {
         self.cipher.is_some()
+    }
+
+    /// Returns `true` when the established session exceeds `max_age` or `max_msgs`
+    /// and should be re-keyed via a fresh ECDH handshake.
+    pub fn needs_rekey(&self, max_age: std::time::Duration, max_msgs: u32) -> bool {
+        let Some(at) = self.established_at else {
+            return false;
+        };
+        at.elapsed() >= max_age || self.tx_seq >= max_msgs
     }
 
     pub fn establish_from_peer_spki_b64(&mut self, peer_spki_b64: &str) -> Result<(), CryptoError> {
@@ -207,9 +230,11 @@ impl EncryptedSession {
         let cipher = cipher_res
             .map_err(|_| CryptoError::InvalidKey("AES-256-GCM key init failed".into()))?;
 
-        // Reset sliding anti-replay window on session (re-)establishment.
+        // Reset TX counter and sliding anti-replay window on session (re-)establishment.
+        self.tx_seq = 0;
         self.rx_high_water = 0;
         self.rx_window_mask = 0;
+        self.established_at = Some(Instant::now());
         self.cipher = Some(cipher);
         Ok(())
     }
@@ -253,8 +278,6 @@ impl EncryptedSession {
 
         let iv = decode_base64_strict(&env.iv)
             .map_err(|_| CryptoError::InvalidEnvelope("invalid IV base64".into()))?;
-        let mut ct = decode_base64_strict(&env.ct)
-            .map_err(|_| CryptoError::InvalidEnvelope("invalid ciphertext base64".into()))?;
         let tag = decode_base64_strict(&env.tag)
             .map_err(|_| CryptoError::InvalidEnvelope("invalid tag base64".into()))?;
         let iv: [u8; IV_LEN] = iv.try_into().map_err(|_| {
@@ -263,6 +286,8 @@ impl EncryptedSession {
         let tag: [u8; TAG_LEN] = tag.try_into().map_err(|_| {
             CryptoError::InvalidEnvelope("malformed IV or authentication tag length".into())
         })?;
+        let mut ct = decode_base64_strict(&env.ct)
+            .map_err(|_| CryptoError::InvalidEnvelope("invalid ciphertext base64".into()))?;
 
         let aad = env.seq.to_be_bytes();
         let cipher = self.cipher.as_ref().ok_or(CryptoError::NotEstablished)?;
@@ -296,13 +321,23 @@ impl EncryptedSession {
 
         let seq = match obj.get("seq") {
             Some(Value::Number(n)) => {
-                let raw = n.as_u64().ok_or(CryptoError::Replay)?;
+                let raw = n.as_u64().ok_or_else(|| {
+                    CryptoError::InvalidEnvelope(
+                        "field 'seq' must be a positive u32 integer".into(),
+                    )
+                })?;
                 if raw == 0 || raw > u64::from(u32::MAX) {
-                    return Err(CryptoError::Replay);
+                    return Err(CryptoError::InvalidEnvelope(
+                        "field 'seq' out of range (1..=u32::MAX)".into(),
+                    ));
                 }
                 raw as u32
             }
-            _ => return Err(CryptoError::Replay),
+            _ => {
+                return Err(CryptoError::InvalidEnvelope(
+                    "missing integer field 'seq'".into(),
+                ));
+            }
         };
         self.check_replay_window(seq)?;
 
@@ -387,8 +422,11 @@ pub fn format_fingerprint(spki_der: &[u8]) -> String {
 }
 
 /// Computes the 8-hex-char pairing verify code `XXXX-XXXX` for two fingerprints.
+/// Inputs are trimmed and uppercased for case-insensitive stability.
 pub fn compute_verify_code(host_fp: &str, peer_fp: &str) -> String {
-    let mut parts = [host_fp.trim(), peer_fp.trim()];
+    let a = host_fp.trim().to_ascii_uppercase();
+    let b = peer_fp.trim().to_ascii_uppercase();
+    let mut parts = [a.as_str(), b.as_str()];
     parts.sort_unstable();
     let joined = format!("{}|{}", parts[0], parts[1]);
     let digest = Sha256::digest(joined.as_bytes());
@@ -559,32 +597,66 @@ pub(crate) fn unprotect_secret_from_disk(stored: &str) -> Result<(String, bool),
 fn persist_identity_to_disk(path: &Path, identity: &HostIdentity) -> Result<(), CryptoError> {
     let mut on_disk = identity.clone();
     on_disk.private_key_pem = protect_secret_for_disk(&identity.private_key_pem)?;
-    let bytes = serde_json::to_vec_pretty(&on_disk)
+    let mut bytes = serde_json::to_vec_pretty(&on_disk)
         .map_err(|e| CryptoError::Io(format!("identity serialize failed: {e}")))?;
-    atomic_write_json(path, &bytes)
-        .map_err(|e| CryptoError::Io(format!("identity write failed: {e}")))?;
-    Ok(())
+    let res = atomic_write_json(path, &bytes)
+        .map_err(|e| CryptoError::Io(format!("identity write failed: {e}")));
+    zeroize_bytes(&mut bytes);
+    res
+}
+
+enum IdentityLoadResult {
+    Loaded(HostIdentity, bool),
+    Corrupt(String),
+    TransientError(String),
+}
+
+fn backup_corrupt_identity(path: &Path) {
+    let Some(file_name) = path.file_name() else {
+        return;
+    };
+    let mut backup_name = file_name.to_os_string();
+    backup_name.push(format!(".corrupt.{}", current_epoch_ms().max(0)));
+    let backup_path = path.with_file_name(backup_name);
+    let _ = fs::rename(path, &backup_path);
 }
 
 /// Loads and validates `host-identity.json` from `data_dir`, regenerating on
-/// missing/corrupt/mismatched data. Existing plaintext keys on Windows are migrated
-/// transparently to DPAPI (`dpapi:<base64>`) on load. When `data_dir` is `None`,
-/// returns an ephemeral in-memory identity without touching disk.
+/// missing or corrupt data (after backing up corrupt files). Fails closed on
+/// transient I/O or DPAPI errors so an existing TOFU identity is never wiped.
+/// Existing plaintext keys on Windows are migrated transparently to DPAPI
+/// (`dpapi:<base64>`) on load. When `data_dir` is `None`, returns an ephemeral
+/// in-memory identity without touching disk.
 pub fn load_or_create_host_identity(data_dir: Option<&Path>) -> Result<HostIdentity, CryptoError> {
     let Some(dir) = data_dir else {
         return generate_host_identity();
     };
     let path = dir.join(IDENTITY_FILE);
-    if path.exists()
-        && let Some((identity, needs_migration)) = try_load_valid_identity(&path)
-    {
-        if needs_migration && let Err(err) = persist_identity_to_disk(&path, &identity) {
-            eprintln!(
-                "[crypto] Failed to migrate {} to DPAPI: {err}",
-                path.display()
-            );
+    if path.exists() {
+        match try_load_valid_identity(&path) {
+            IdentityLoadResult::Loaded(identity, needs_migration) => {
+                if needs_migration && let Err(err) = persist_identity_to_disk(&path, &identity) {
+                    eprintln!(
+                        "[crypto] Failed to migrate {} to DPAPI: {err}",
+                        path.display()
+                    );
+                }
+                return Ok(identity);
+            }
+            IdentityLoadResult::TransientError(msg) => {
+                return Err(CryptoError::Io(format!(
+                    "refusing to overwrite existing host identity at {}: {msg}",
+                    path.display()
+                )));
+            }
+            IdentityLoadResult::Corrupt(reason) => {
+                eprintln!(
+                    "[crypto] Corrupt host identity at {} ({reason}); backing up before regenerating.",
+                    path.display()
+                );
+                backup_corrupt_identity(&path);
+            }
         }
-        return Ok(identity);
     }
 
     let identity = generate_host_identity()?;
@@ -592,45 +664,74 @@ pub fn load_or_create_host_identity(data_dir: Option<&Path>) -> Result<HostIdent
     Ok(identity)
 }
 
-fn try_load_valid_identity(path: &Path) -> Option<(HostIdentity, bool)> {
-    let raw = fs::read_to_string(path).ok()?;
-    let parsed: RawHostIdentity = serde_json::from_str(&raw).ok()?;
+fn try_load_valid_identity(path: &Path) -> IdentityLoadResult {
+    let mut raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            return IdentityLoadResult::TransientError(format!("read failed: {err}"));
+        }
+    };
+    let parsed: RawHostIdentity = match serde_json::from_str(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            zeroize_string(&mut raw);
+            return IdentityLoadResult::Corrupt(format!("invalid JSON: {err}"));
+        }
+    };
+    zeroize_string(&mut raw);
     if parsed.private_key_pem.trim().is_empty()
         || parsed.public_key_pem.trim().is_empty()
         || parsed.fingerprint.trim().is_empty()
     {
-        return None;
+        return IdentityLoadResult::Corrupt(String::from("missing required key fields"));
     }
 
-    let (private_key_pem, needs_migration) =
-        unprotect_secret_from_disk(&parsed.private_key_pem).ok()?;
-    let secret = SecretKey::from_pkcs8_pem(&private_key_pem).ok()?;
-    let public = PublicKey::from_public_key_pem(&parsed.public_key_pem).ok()?;
+    let (mut private_key_pem, needs_migration) =
+        match unprotect_secret_from_disk(&parsed.private_key_pem) {
+            Ok(pair) => pair,
+            Err(err) => {
+                // Do not silently destroy a DPAPI-protected identity on transient DPAPI/user errors.
+                return IdentityLoadResult::TransientError(err.to_string());
+            }
+        };
+    let Ok(secret) = SecretKey::from_pkcs8_pem(&private_key_pem) else {
+        zeroize_string(&mut private_key_pem);
+        return IdentityLoadResult::Corrupt(String::from("invalid PKCS#8 private key PEM"));
+    };
+    let Ok(public) = PublicKey::from_public_key_pem(&parsed.public_key_pem) else {
+        zeroize_string(&mut private_key_pem);
+        return IdentityLoadResult::Corrupt(String::from("invalid SPKI public key PEM"));
+    };
     if secret.public_key() != public {
-        return None;
+        zeroize_string(&mut private_key_pem);
+        return IdentityLoadResult::Corrupt(String::from("private/public key mismatch"));
     }
-    let spki_der = public.to_public_key_der().ok()?;
+    let Ok(spki_der) = public.to_public_key_der() else {
+        zeroize_string(&mut private_key_pem);
+        return IdentityLoadResult::Corrupt(String::from("SPKI DER export failed"));
+    };
     let derived_fp = format_fingerprint(spki_der.as_bytes());
     if !derived_fp.eq_ignore_ascii_case(parsed.fingerprint.trim()) {
-        return None;
+        zeroize_string(&mut private_key_pem);
+        return IdentityLoadResult::Corrupt(String::from("fingerprint mismatch"));
     }
 
     let curve = if parsed.curve.trim().is_empty() {
         String::from(CURVE_NAME)
     } else {
-        parsed.curve
+        parsed.curve.clone()
     };
-    Some((
+    IdentityLoadResult::Loaded(
         HostIdentity {
             curve,
-            public_key_pem: parsed.public_key_pem,
+            public_key_pem: parsed.public_key_pem.clone(),
             private_key_pem,
             public_key_spki_b64: STANDARD.encode(spki_der.as_bytes()),
             fingerprint: derived_fp,
-            created_at: parsed.created_at,
+            created_at: parsed.created_at.clone(),
         },
         needs_migration,
-    ))
+    )
 }
 
 /// Builds the exact UTF-8 transcript signed during the ECDH handshake.
@@ -644,6 +745,7 @@ pub fn build_ecdh_transcript(
 }
 
 /// Signs the ECDH transcript with the host identity key (ASN.1 DER, base64).
+/// Trims all transcript fields identically to [`verify_ecdh_transcript`].
 pub fn sign_ecdh_transcript(
     identity: &HostIdentity,
     host_id: &str,
@@ -654,15 +756,25 @@ pub fn sign_ecdh_transcript(
     if identity.private_key_pem.trim().is_empty() {
         return Err(CryptoError::SignFailed);
     }
+    let host_id = host_id.trim();
+    let client_pub = client_pub_key.trim();
+    let server_pub = server_pub_key.trim();
+    let fp = match host_fp {
+        Some(value) if !value.trim().is_empty() => value.trim(),
+        _ => identity.fingerprint.trim(),
+    };
+    if host_id.contains('|')
+        || fp.contains('|')
+        || client_pub.contains('|')
+        || server_pub.contains('|')
+    {
+        return Err(CryptoError::SignFailed);
+    }
     let secret = SecretKey::from_pkcs8_pem(&identity.private_key_pem)
         .map_err(|_| CryptoError::SignFailed)?;
     let signing_key = SigningKey::from(&secret);
-    let fp = match host_fp {
-        Some(value) if !value.is_empty() => value,
-        _ => identity.fingerprint.as_str(),
-    };
     let transcript =
-        build_ecdh_transcript(host_id, &fp.to_uppercase(), client_pub_key, server_pub_key);
+        build_ecdh_transcript(host_id, &fp.to_ascii_uppercase(), client_pub, server_pub);
     let sig: DerSignature = signing_key.sign(transcript.as_bytes());
     Ok(STANDARD.encode(sig.as_bytes()))
 }
@@ -678,14 +790,20 @@ pub fn verify_ecdh_transcript(
 ) -> bool {
     let id_b64 = identity_pub_key_spki_b64.trim();
     let exp_fp = expected_fingerprint.trim();
+    let host_id = host_id.trim();
     let client_pub = client_pub_key.trim();
     let server_pub = server_pub_key.trim();
     let sig_trimmed = sig_b64.trim();
     if id_b64.is_empty()
         || exp_fp.is_empty()
+        || host_id.is_empty()
         || client_pub.is_empty()
         || server_pub.is_empty()
         || sig_trimmed.is_empty()
+        || host_id.contains('|')
+        || exp_fp.contains('|')
+        || client_pub.contains('|')
+        || server_pub.contains('|')
     {
         return false;
     }
@@ -695,6 +813,10 @@ pub fn verify_ecdh_transcript(
     };
     let derived_fp = format_fingerprint(&id_pub_der);
     if !derived_fp.eq_ignore_ascii_case(exp_fp) {
+        return false;
+    }
+    let derived_host_id = derived_fp.replace(':', "").to_ascii_lowercase();
+    if !host_id.eq_ignore_ascii_case(&derived_host_id) {
         return false;
     }
     let Ok(id_pub_key) = PublicKey::from_public_key_der(&id_pub_der) else {
@@ -707,8 +829,12 @@ pub fn verify_ecdh_transcript(
     let Ok(sig) = DerSignature::from_bytes(&sig_bytes) else {
         return false;
     };
-    let transcript =
-        build_ecdh_transcript(host_id, &derived_fp.to_uppercase(), client_pub, server_pub);
+    let transcript = build_ecdh_transcript(
+        host_id,
+        &derived_fp.to_ascii_uppercase(),
+        client_pub,
+        server_pub,
+    );
     verifying_key.verify(transcript.as_bytes(), &sig).is_ok()
 }
 
@@ -727,6 +853,14 @@ fn zeroize_bytes(buf: &mut [u8]) {
         }
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn zeroize_string(s: &mut String) {
+    // SAFETY: writing all zero bytes leaves the UTF-8 buffer valid (ASCII NULs) before clearing.
+    unsafe {
+        zeroize_bytes(s.as_bytes_mut());
+    }
+    s.clear();
 }
 
 /// Formats the current UTC timestamp as RFC 3339 / ISO-8601 (`YYYY-MM-DDTHH:MM:SS.sssZ`).

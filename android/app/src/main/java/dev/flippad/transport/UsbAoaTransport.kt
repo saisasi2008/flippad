@@ -38,6 +38,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -53,9 +54,12 @@ class AoaFrameAccumulator(
     private var buf = ByteArray(16_384)
     private var len = 0
 
-    fun push(chunk: ByteArray, offset: Int = 0, count: Int = chunk.size): List<WireMessage> {
-        if (count <= 0) return emptyList()
-        ensureCapacity(len + count)
+    fun push(chunk: ByteArray, offset: Int = 0, count: Int = chunk.size - offset): List<WireMessage> {
+        require(offset in 0..chunk.size && count in 0..(chunk.size - offset)) {
+            "Invalid AOA chunk bounds: offset=$offset count=$count size=${chunk.size}"
+        }
+        if (count == 0) return emptyList()
+        ensureCapacity(count)
         System.arraycopy(chunk, offset, buf, len, count)
         len += count
 
@@ -92,16 +96,17 @@ class AoaFrameAccumulator(
         len = 0
     }
 
-    private fun ensureCapacity(required: Int) {
-        if (required <= buf.size) return
+    private fun ensureCapacity(additional: Int) {
         val maxBuf = maxFrameBytes + WireCodec.HEADER_BYTES + 16_384
-        if (required > maxBuf) {
+        if (additional > maxBuf - len) {
             reset()
-            throw IllegalArgumentException("AOA frame buffer overflow: $required > $maxBuf")
+            throw IllegalArgumentException("AOA frame buffer overflow: $len + $additional > $maxBuf")
         }
+        val required = len + additional
+        if (required <= buf.size) return
         var nextCap = buf.size
         while (nextCap < required) {
-            nextCap = (nextCap * 2).coerceAtMost(maxBuf)
+            nextCap = minOf(nextCap * 2, maxBuf)
         }
         buf = buf.copyOf(nextCap)
     }
@@ -189,6 +194,10 @@ class UsbAoaTransport(
             val accessory = extractAccessory(intent)
             val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
             if (granted && accessory != null && isFlipPadAccessory(accessory)) {
+                if (!wantConnected) {
+                    log("USB AOA permission granted after disconnect — ignoring stale grant")
+                    return
+                }
                 log("USB AOA permission granted")
                 openAndRun(accessory)
             } else {
@@ -211,6 +220,7 @@ class UsbAoaTransport(
             val detached = extractAccessory(intent)
             if (detached == null || activeAccessory == null || detached == activeAccessory) {
                 log("USB AOA cable detached")
+                stopWaitLoop()
                 stopSessionOnly()
                 wantConnected = false
                 connectedHostName = null
@@ -424,6 +434,8 @@ class UsbAoaTransport(
     fun release() {
         disconnect()
         unregisterReceiverSafe()
+        sendExecutor.shutdown()
+        runCatching { sendExecutor.awaitTermination(200, TimeUnit.MILLISECONDS) }
         sendExecutor.shutdownNow()
         scope.cancel()
     }
@@ -474,87 +486,91 @@ class UsbAoaTransport(
         waitJob = null
     }
 
+    private val openLock = Any()
+
     private fun openAndRun(accessory: UsbAccessory) {
-        stopWaitLoop()
-        stopSessionOnly()
-        val mgr = usbManager ?: return
-        val pfd = runCatching { mgr.openAccessory(accessory) }.getOrNull()
-        if (pfd == null) {
+        synchronized(openLock) {
+            stopWaitLoop()
+            stopSessionOnly()
+            val mgr = usbManager ?: return
+            val pfd = runCatching { mgr.openAccessory(accessory) }.getOrNull()
+            if (pfd == null) {
+                _status.value = TransportStatus(
+                    mode = mode,
+                    state = LinkState.ERROR,
+                    label = "USB open failed",
+                    detail = "Unplug and replug the USB cable, then tap Connect",
+                )
+                log("USB AOA openAccessory() returned null")
+                return
+            }
+
+            val myGen = sessionGen.incrementAndGet()
+            val fd = pfd.fileDescriptor
+            val input = FileInputStream(fd)
+            val out = FileOutputStream(fd)
+
+            activePfd = pfd
+            activeAccessory = accessory
+            output = out
+            lastRxMs.set(nowMs())
+
             _status.value = TransportStatus(
                 mode = mode,
-                state = LinkState.ERROR,
-                label = "USB open failed",
-                detail = "Unplug and replug the USB cable, then tap Connect",
+                state = LinkState.CONNECTING,
+                label = "Handshaking USB AOA",
+                detail = "${accessory.manufacturer ?: "FlipPad"} ${accessory.model ?: "USB"}",
             )
-            log("USB AOA openAccessory() returned null")
-            return
-        }
+            log("USB AOA opened (${accessory.manufacturer}/${accessory.model} v${accessory.version})")
 
-        val myGen = sessionGen.incrementAndGet()
-        val fd = pfd.fileDescriptor
-        val input = FileInputStream(fd)
-        val out = FileOutputStream(fd)
+            val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "FlipPad-Android"
+            sendMessageAsync(WireMessage.Hello(name = deviceName, proto = WireMessage.PROTOCOL_VERSION))
+            startHandshakeTimeout(pfd, myGen)
 
-        activePfd = pfd
-        activeAccessory = accessory
-        output = out
-        lastRxMs.set(nowMs())
-
-        _status.value = TransportStatus(
-            mode = mode,
-            state = LinkState.CONNECTING,
-            label = "Handshaking USB AOA",
-            detail = "${accessory.manufacturer ?: "FlipPad"} ${accessory.model ?: "USB"}",
-        )
-        log("USB AOA opened (${accessory.manufacturer}/${accessory.model} v${accessory.version})")
-
-        val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "FlipPad-Android"
-        sendMessageAsync(WireMessage.Hello(name = deviceName, proto = WireMessage.PROTOCOL_VERSION))
-        startHandshakeTimeout(pfd, myGen)
-
-        // Dedicated daemon thread: AOSP f_accessory acc_read() can stay blocked past pfd.close() until unplug.
-        Thread({
-            val acc = AoaFrameAccumulator()
-            val buf = ByteArray(AOA_BUFFER_BYTES)
-            try {
-                while (wantConnected && sessionGen.get() == myGen && activePfd === pfd) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    if (n == 0) continue
-                    if (sessionGen.get() != myGen) break
-                    lastRxMs.set(nowMs())
-                    val frames = acc.push(buf, 0, n)
-                    for (msg in frames) {
-                        if (sessionGen.get() == myGen) {
-                            handleIncoming(msg, pfd, myGen)
+            // Dedicated daemon thread: AOSP f_accessory acc_read() can stay blocked past pfd.close() until unplug.
+            Thread({
+                val acc = AoaFrameAccumulator()
+                val buf = ByteArray(AOA_BUFFER_BYTES)
+                try {
+                    while (wantConnected && sessionGen.get() == myGen && activePfd === pfd) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        if (sessionGen.get() != myGen) break
+                        lastRxMs.set(nowMs())
+                        val frames = acc.push(buf, 0, n)
+                        for (msg in frames) {
+                            if (sessionGen.get() == myGen) {
+                                handleIncoming(msg, pfd, myGen)
+                            }
                         }
                     }
-                }
-            } catch (t: Throwable) {
-                if (wantConnected && sessionGen.get() == myGen && activePfd === pfd) {
-                    log("USB AOA read ended: ${t.message ?: t.javaClass.simpleName}")
-                    _status.value = TransportStatus(
-                        mode = mode,
-                        state = LinkState.ERROR,
-                        label = "USB AOA disconnected",
-                        detail = t.message ?: "USB link closed",
-                    )
-                }
-            } finally {
-                if (sessionGen.get() == myGen && activePfd === pfd) {
-                    stopHeartbeat()
-                    stopGamepadPump()
-                    synchronized(writeLock) {
-                        output = null
+                } catch (t: Throwable) {
+                    if (wantConnected && sessionGen.get() == myGen && activePfd === pfd) {
+                        log("USB AOA read ended: ${t.message ?: t.javaClass.simpleName}")
+                        _status.value = TransportStatus(
+                            mode = mode,
+                            state = LinkState.ERROR,
+                            label = "USB AOA disconnected",
+                            detail = t.message ?: "USB link closed",
+                        )
                     }
-                    activePfd = null
-                    activeAccessory = null
+                } finally {
+                    if (sessionGen.get() == myGen && activePfd === pfd) {
+                        stopHeartbeat()
+                        stopGamepadPump()
+                        synchronized(writeLock) {
+                            output = null
+                        }
+                        activePfd = null
+                        activeAccessory = null
+                    }
+                    runCatching { pfd.close() }
                 }
-                runCatching { pfd.close() }
+            }, "FlipPad-UsbAoaRx-$myGen").apply {
+                isDaemon = true
+                start()
             }
-        }, "FlipPad-UsbAoaRx-$myGen").apply {
-            isDaemon = true
-            start()
         }
     }
 
@@ -721,7 +737,10 @@ class UsbAoaTransport(
 
     private fun writeFrameDirect(out: FileOutputStream, msg: WireMessage) {
         val payload = WireCodec.encodeJson(msg).toString().toByteArray(StandardCharsets.UTF_8)
-        if (payload.isEmpty() || payload.size > WireCodec.MAX_FRAME_BYTES) return
+        if (payload.isEmpty() || payload.size > WireCodec.MAX_FRAME_BYTES) {
+            log("USB AOA dropped oversized/empty frame (${msg.type}, ${payload.size}B)")
+            return
+        }
         val packet = ByteArray(WireCodec.HEADER_BYTES + payload.size)
         ByteBuffer.wrap(packet, 0, WireCodec.HEADER_BYTES)
             .order(ByteOrder.BIG_ENDIAN)
@@ -793,6 +812,7 @@ class UsbAoaTransport(
         }
     }
 
+    @Suppress("UnspecifiedRegisterReceiverFlag")
     private fun registerReceiverSafe() {
         if (!permReceiverRegistered) {
             val permFilter = IntentFilter(ACTION_USB_PERMISSION)
@@ -800,23 +820,21 @@ class UsbAoaTransport(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     appContext.registerReceiver(permissionReceiver, permFilter, Context.RECEIVER_NOT_EXPORTED)
                 } else {
-                    @Suppress("DEPRECATION")
                     appContext.registerReceiver(permissionReceiver, permFilter)
                 }
                 permReceiverRegistered = true
-            }
+            }.onFailure { log("USB AOA perm receiver registration failed: ${it.message}") }
         }
         if (!detachReceiverRegistered) {
             val detachFilter = IntentFilter(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    appContext.registerReceiver(detachReceiver, detachFilter, Context.RECEIVER_EXPORTED)
+                    appContext.registerReceiver(detachReceiver, detachFilter, Context.RECEIVER_NOT_EXPORTED)
                 } else {
-                    @Suppress("DEPRECATION")
                     appContext.registerReceiver(detachReceiver, detachFilter)
                 }
                 detachReceiverRegistered = true
-            }
+            }.onFailure { log("USB AOA detach receiver registration failed: ${it.message}") }
         }
     }
 

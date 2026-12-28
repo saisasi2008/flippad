@@ -3,10 +3,5 @@
     <color name="studio_bg">#FFE8EAE8</color>
     <color name="chassis_top">#FFCACCC7</color>
     <color name="chassis_bot">#FFBFC1BC</color>
-    <color name="ceramic_surface">#FFF4F4F1</color>
-    <color name="oled_void">#FF0C0D10</color>
-    <color name="oled_bg">#FF101114</color>
-    <color name="ink_primary">#FF161719</color>
-    <color name="amber_led">#FFFF5A1A</color>
     <color name="amber_ink_ceramic">#FFB83800</color>
 </resources>

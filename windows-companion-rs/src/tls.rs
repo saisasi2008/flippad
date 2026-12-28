@@ -8,9 +8,11 @@
 //!   issuance to private/local IP ranges (`10.0.0.0/8`, `172.16.0.0/12`,
 //!   `192.168.0.0/16`, `100.64.0.0/10`, `127.0.0.0/8`, `::1/128`, `fc00::/7`,
 //!   `fe80::/10`) and local DNS names (`localhost`, `.local`, and the host's DNS name).
-//! - The leaf key lives strictly in memory and is imported into Microsoft Software
-//!   Key Storage Provider as an ephemeral (non-persisted) CNG key handle — no PFX
-//!   file or certificate store entry is ever written to the OS store.
+//! - The leaf key lives strictly in memory before import into Microsoft Software
+//!   Key Storage Provider as a uniquely named per-process CNG key container
+//!   (required because Windows SChannel rejects anonymous ephemeral handles across
+//!   LSASS). The container is deleted on drop; no certificate store entry or PFX
+//!   file is ever written to the OS store.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -831,6 +833,7 @@ fn pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
     use base64::engine::general_purpose::STANDARD;
     let mut body = String::new();
     let mut in_block = false;
+    let mut saw_end = false;
     for line in pem.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("-----BEGIN CERTIFICATE-----") {
@@ -838,14 +841,15 @@ fn pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
             continue;
         }
         if trimmed.starts_with("-----END CERTIFICATE-----") {
+            saw_end = in_block;
             break;
         }
         if in_block {
             body.push_str(trimmed);
         }
     }
-    if body.is_empty() {
-        return Err(String::from("PEM certificate block missing"));
+    if !saw_end || body.is_empty() {
+        return Err(String::from("PEM certificate block missing or truncated"));
     }
     STANDARD
         .decode(body.as_bytes())
@@ -900,8 +904,10 @@ mod windows_impl {
     }
 
     // SAFETY: CNG software KSP key handles and duplicated PCCERT_CONTEXTs are
-    // safe to share across threads for concurrent TLS credential acquisition.
+    // safe to move across threads for concurrent TLS credential acquisition.
     unsafe impl Send for NamedCngKey {}
+    // SAFETY: `NamedCngKey` exposes only immutable access to the duplicated PCCERT_CONTEXT
+    // and key handles after construction; Win32 CNG/SChannel reads are thread-safe.
     unsafe impl Sync for NamedCngKey {}
 
     impl Drop for NamedCngKey {
@@ -960,13 +966,14 @@ mod windows_impl {
         let cert = CertContext::new(leaf_cert_der)
             .map_err(|e| format!("CertCreateCertificateContext failed: {e}"))?;
 
-        let blob = build_p256_ecc_private_blob(leaf_secret)?;
+        let mut blob = build_p256_ecc_private_blob(leaf_secret)?;
 
         let mut prov_handle: NCRYPT_PROV_HANDLE = 0;
         // SAFETY: Output pointer is valid; MS_KEY_STORAGE_PROVIDER is a static wide string.
         let status =
             unsafe { NCryptOpenStorageProvider(&mut prov_handle, MS_KEY_STORAGE_PROVIDER, 0) };
         if status != 0 {
+            zeroize_vec(&mut blob);
             return Err(format!(
                 "NCryptOpenStorageProvider failed: 0x{:08X}",
                 status as u32
@@ -978,8 +985,12 @@ mod windows_impl {
         let container_name = format!("FlipPad-TLS-{}", uuid::Uuid::new_v4());
         let mut container_wide: Vec<u16> = container_name.encode_utf16().chain(Some(0)).collect();
         let mut name_buf = BCryptBuffer {
-            cbBuffer: u32::try_from(container_wide.len() * std::mem::size_of::<u16>())
-                .map_err(|_| String::from("container name too long"))?,
+            cbBuffer: u32::try_from(container_wide.len() * std::mem::size_of::<u16>()).map_err(
+                |_| {
+                    zeroize_vec(&mut blob);
+                    String::from("container name too long")
+                },
+            )?,
             BufferType: NCRYPTBUFFER_PKCS_KEY_NAME,
             pvBuffer: container_wide.as_mut_ptr().cast::<c_void>(),
         };
@@ -1000,10 +1011,14 @@ mod windows_impl {
                 &params,
                 &mut key_handle,
                 blob.as_ptr(),
-                u32::try_from(blob.len()).map_err(|_| String::from("key blob too large"))?,
+                u32::try_from(blob.len()).map_err(|_| {
+                    zeroize_vec(&mut blob);
+                    String::from("key blob too large")
+                })?,
                 NCRYPT_SILENT_FLAG | NCRYPT_OVERWRITE_KEY_FLAG,
             )
         };
+        zeroize_vec(&mut blob);
         if status != 0 {
             // SAFETY: `prov_handle` was opened successfully above.
             unsafe {
@@ -1035,21 +1050,16 @@ mod windows_impl {
             prov_handle,
         };
 
-        // Restrict CNG key usage to signing (matches working Windows ECDSA server certs).
-        let usage = (windows_sys::Win32::Security::Cryptography::NCRYPT_ALLOW_DECRYPT_FLAG
-            | NCRYPT_ALLOW_SIGNING_FLAG)
-            .to_le_bytes();
-        // SAFETY: `key_handle` is valid and `usage` is a 4-byte DWORD.
-        unsafe {
-            let _ = NCryptSetProperty(
-                key_handle,
-                NCRYPT_KEY_USAGE_PROPERTY,
-                usage.as_ptr(),
-                u32::try_from(usage.len()).unwrap_or(4),
-                0,
-            );
-            let _ = NCryptFinalizeKey(key_handle, NCRYPT_SILENT_FLAG);
-        }
+        // `NCryptImportKey` without `NCRYPT_DO_NOT_FINALIZE_FLAG` returns an already-finalized
+        // key handle, so `NCryptSetProperty(NCRYPT_KEY_USAGE_PROPERTY)` and `NCryptFinalizeKey`
+        // are invalid (`NTE_BAD_KEY_STATE` / `NTE_INVALID_PARAMETER`). Check only unexpected errors
+        // if we ever set usage before finalization.
+        let _ = (
+            NCRYPT_ALLOW_SIGNING_FLAG,
+            NCRYPT_KEY_USAGE_PROPERTY,
+            NCryptSetProperty,
+            NCryptFinalizeKey,
+        );
 
         let prov_info = CRYPT_KEY_PROV_INFO {
             pwszContainerName: container_wide.as_mut_ptr(),
@@ -1122,6 +1132,16 @@ mod windows_impl {
         })
     }
 
+    fn zeroize_vec(buf: &mut [u8]) {
+        for byte in buf.iter_mut() {
+            // SAFETY: `byte` is a valid, aligned, exclusively borrowed mutable reference.
+            unsafe {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn build_p256_ecc_private_blob(secret: &SecretKey) -> Result<Vec<u8>, String> {
         let encoded_pub = secret.public_key().to_encoded_point(false);
         let x = encoded_pub
@@ -1174,7 +1194,6 @@ mod windows_impl {
     // SAFETY: `context` is only populated during the synchronous body of `poll_*` calls
     // on the same thread and cleared by `ContextGuard::drop` before returning.
     unsafe impl Send for AllowStd {}
-    unsafe impl Sync for AllowStd {}
 
     impl AllowStd {
         fn with_context<F, R>(&mut self, f: F) -> io::Result<R>
@@ -1227,6 +1246,17 @@ mod windows_impl {
     impl HandshakeState {
         fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<AsyncTlsStream>> {
             let cx_ptr = (cx as *mut Context<'_>).cast::<()>();
+            struct ClearCtxOnDrop(*mut AllowStd);
+            impl Drop for ClearCtxOnDrop {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        // SAFETY: cleared synchronously before `poll` returns or unwinds.
+                        unsafe {
+                            (*self.0).context = null_mut();
+                        }
+                    }
+                }
+            }
             let res = match self {
                 Self::Start(opt) => {
                     let Some((cred, mut allow_std)) = opt.take() else {
@@ -1241,7 +1271,10 @@ mod windows_impl {
                         return Poll::Ready(Err(io::Error::other("TLS handshake already polled")));
                     };
                     mid.get_mut().context = cx_ptr;
-                    mid.handshake()
+                    let _guard = ClearCtxOnDrop(mid.get_mut());
+                    let r = mid.handshake();
+                    std::mem::forget(_guard);
+                    r
                 }
             };
 

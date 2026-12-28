@@ -4,31 +4,37 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Outer hardware bezel -->
-    <path
-        android:fillColor="#FF141418"
-        android:strokeColor="#FFFF8C00"
-        android:strokeWidth="3.5"
-        android:pathData="M24,33 h60 a6,6 0 0 1 6,6 v30 a6,6 0 0 1 -6,6 h-60 a6,6 0 0 1 -6,-6 v-30 a6,6 0 0 1 6,-6 z" />
-    <!-- Orange LCD pad strip on left -->
-    <path
-        android:fillColor="#FFFF8C00"
-        android:pathData="M26,41 h30 v26 h-30 z" />
-    <!-- Crosshair inside pad -->
-    <path
-        android:strokeColor="#FF0B0B0D"
-        android:strokeWidth="2.5"
-        android:pathData="M35,54 h12 M41,48 v12" />
-    <!-- Hardware pixel corner indicator -->
-    <path
-        android:fillColor="#FF0B0B0D"
-        android:pathData="M29,44 h4 v4 h-4 z" />
-    <!-- D-pad + action pixels on right -->
-    <path
-        android:fillColor="#FFFFB347"
-        android:pathData="M67,44 h7 v7 h-7 z M67,57 h7 v7 h-7 z M60,50.5 h7 v7 h-7 z M74,50.5 h7 v7 h-7 z" />
-    <!-- Status LED pixel -->
-    <path
-        android:fillColor="#FF38E57D"
-        android:pathData="M78,39 h5 v3 h-5 z" />
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.78"
+        android:scaleY="0.78">
+        <!-- Outer hardware bezel (scaled inside 33dp adaptive icon safe zone) -->
+        <path
+            android:fillColor="#FF141418"
+            android:strokeColor="#FFFF5A1A"
+            android:strokeWidth="3.5"
+            android:pathData="M24,33 h60 a6,6 0 0 1 6,6 v30 a6,6 0 0 1 -6,6 h-60 a6,6 0 0 1 -6,-6 v-30 a6,6 0 0 1 6,-6 z" />
+        <!-- Amber LED pad strip on left -->
+        <path
+            android:fillColor="#FFFF5A1A"
+            android:pathData="M26,41 h30 v26 h-30 z" />
+        <!-- Crosshair inside pad -->
+        <path
+            android:strokeColor="#FF0B0B0D"
+            android:strokeWidth="2.5"
+            android:pathData="M35,54 h12 M41,48 v12" />
+        <!-- Hardware pixel corner indicator -->
+        <path
+            android:fillColor="#FF0B0B0D"
+            android:pathData="M29,44 h4 v4 h-4 z" />
+        <!-- D-pad + action pixels on right -->
+        <path
+            android:fillColor="#FFFFB347"
+            android:pathData="M67,44 h7 v7 h-7 z M67,57 h7 v7 h-7 z M60,50.5 h7 v7 h-7 z M74,50.5 h7 v7 h-7 z" />
+        <!-- Status LED pixel -->
+        <path
+            android:fillColor="#FF38E57D"
+            android:pathData="M78,39 h5 v3 h-5 z" />
+    </group>
 </vector>

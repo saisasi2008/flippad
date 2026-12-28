@@ -11,6 +11,8 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 
+import java.util.concurrent.atomic.AtomicBoolean
+
 /**
  * Foreground keep-alive service for active Bluetooth HID sessions.
  * Safe across Android 9–15 (API 28–35).
@@ -19,7 +21,13 @@ class BluetoothHidService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning.set(true)
         ensureChannel()
+    }
+
+    override fun onDestroy() {
+        isRunning.set(false)
+        super.onDestroy()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -33,7 +41,7 @@ class BluetoothHidService : Service() {
                 val statusText = intent?.getStringExtra(EXTRA_STATUS) ?: DEFAULT_STATUS
                 val notification = buildNotification(statusText)
                 startForegroundSafely(notification)
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
     }
@@ -52,57 +60,45 @@ class BluetoothHidService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (_: SecurityException) {
+            // Avoid ForegroundServiceDidNotStartInTimeException when startForeground fails after startForegroundService().
+            isRunning.set(false)
+            runCatching { stopForegroundCompat() }
             stopSelf()
         } catch (_: IllegalStateException) {
+            isRunning.set(false)
+            runCatching { stopForegroundCompat() }
             stopSelf()
         }
     }
 
     private fun stopForegroundCompat() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
-        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = getSystemService(NotificationManager::class.java) ?: return
-            val existing = manager.getNotificationChannel(CHANNEL_ID)
-            if (existing == null) {
-                val channel = NotificationChannel(
-                    CHANNEL_ID,
-                    "FlipPad Bluetooth HID",
-                    NotificationManager.IMPORTANCE_LOW,
-                ).apply {
-                    description = "Keeps the wireless controller connection active"
-                    setShowBadge(false)
-                }
-                manager.createNotificationChannel(channel)
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val existing = manager.getNotificationChannel(CHANNEL_ID)
+        if (existing == null) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "FlipPad Bluetooth HID",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "Keeps the wireless controller connection active"
+                setShowBadge(false)
             }
+            manager.createNotificationChannel(channel)
         }
     }
 
     private fun buildNotification(statusText: String): Notification {
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
-        val pendingIntentFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        } else {
-            PendingIntent.FLAG_UPDATE_CURRENT
-        }
+        val pendingIntentFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val contentIntent = launchIntent?.let {
             PendingIntent.getActivity(this, 0, it, pendingIntentFlags)
         }
 
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-        return builder
+        return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("FlipPad HID Active")
             .setContentText(statusText)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
@@ -123,18 +119,17 @@ class BluetoothHidService : Service() {
         const val ACTION_STOP = "dev.flippad.bluetooth.ACTION_STOP"
         const val EXTRA_STATUS = "extra_status"
         private const val DEFAULT_STATUS = "Bluetooth HID ready"
+        private val isRunning = AtomicBoolean(false)
 
         fun start(context: Context, statusText: String = DEFAULT_STATUS) {
+            // Check Bluetooth connect permission before calling startForegroundService() so Android 14+ doesn't crash.
+            if (!BluetoothPermissions.hasConnectPermission(context)) return
             val intent = Intent(context, BluetoothHidService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_STATUS, statusText)
             }
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
-                }
+                context.startForegroundService(intent)
             } catch (_: SecurityException) {
                 // Ignore if runtime permissions are not yet granted.
             } catch (_: IllegalStateException) {
@@ -143,17 +138,28 @@ class BluetoothHidService : Service() {
         }
 
         fun updateStatus(context: Context, statusText: String) {
-            val manager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                context.getSystemService(NotificationManager::class.java)
-            } else {
-                context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            } ?: return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                manager.getNotificationChannel(CHANNEL_ID) == null
-            ) {
-                return
+            // Never resurrect a stopped foreground service from background callbacks.
+            if (!isRunning.get()) return
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            if (manager.getNotificationChannel(CHANNEL_ID) == null) return
+            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
+            val contentIntent = launchIntent?.let {
+                PendingIntent.getActivity(
+                    context,
+                    0,
+                    it,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
             }
-            start(context, statusText)
+            val notification = Notification.Builder(context, CHANNEL_ID)
+                .setContentTitle("FlipPad HID Active")
+                .setContentText(statusText)
+                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .apply { if (contentIntent != null) setContentIntent(contentIntent) }
+                .build()
+            runCatching { manager.notify(NOTIFICATION_ID, notification) }
         }
 
         fun stop(context: Context) {

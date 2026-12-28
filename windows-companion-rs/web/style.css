@@ -519,7 +519,7 @@ textarea:focus-visible,
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 500;
-  z-index: 80;
+  z-index: 115;
   max-width: 92vw;
   text-align: center;
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42);
@@ -1235,16 +1235,25 @@ textarea:focus-visible,
   display: grid;
   place-items: center;
 }
+.trigger-btn .ctrl-txt,
+.trigger-btn .remap-tag {
+  position: relative;
+  z-index: 1;
+}
+.trigger-btn.pressed {
+  color: #ffffff;
+}
 .trig-bar {
   position: absolute;
-  inset: auto 0 0 0;
+  inset: auto 0 0 auto;
+  width: 6px;
   height: 0;
   background: repeating-linear-gradient(
     to top,
     var(--amber-led) 0 4px,
     transparent 4px 6px
   );
-  opacity: 0.72;
+  opacity: 0.9;
   pointer-events: none;
 }
 .trigger-btn.pressed .trig-bar { height: 100%; }
@@ -1460,7 +1469,7 @@ textarea:focus-visible,
 .edit-sel { font-family: var(--font-mono); font-size: 11px; font-weight: 500; color: var(--amber-ink-ceramic); }
 .edit-btns { display: flex; gap: 4px; flex-wrap: wrap; }
 .edit-scale { display: flex; align-items: center; gap: 6px; flex: 1; font-size: 11px; color: var(--ink-secondary); }
-.edit-scale input { flex: 1; accent-color: var(--amber-ink-ceramic); }
+.edit-scale input { flex: 1; min-height: 36px; accent-color: var(--amber-ink-ceramic); }
 .edit-bar select {
   padding: 6px 8px;
   border-radius: 5px;
@@ -1739,7 +1748,17 @@ textarea:focus-visible,
 }
 .macro-tile:active { background: #dcddd8; }
 .macro-tile:active .macro-edit { color: #8a2800; }
-.macro-meta { min-width: 0; flex: 1; }
+.macro-meta {
+  min-width: 0;
+  flex: 1;
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
 .macro-name { font-size: 12px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .macro-seq { font-family: var(--font-mono); font-size: 11px; color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .macro-edit {
@@ -2098,11 +2117,16 @@ textarea:focus-visible,
   .topbar { padding: 4px 6px; gap: 4px; }
   .tb-left, .tb-right { gap: 4px; }
   .brand-badge { padding: 0 5px; }
-  .transport-pill { padding: 0 6px; gap: 4px; max-width: 108px; }
+  .transport-pill { padding: 0 6px; gap: 4px; max-width: 96px; flex: 0 1 auto; min-width: 0; }
   #hostBadge { overflow: hidden; text-overflow: ellipsis; }
   .rtt-val { display: none; }
   .tb-icon-btn { width: 32px; height: 32px; }
   .batt-pill { padding: 0 5px; gap: 3px; }
+}
+@media (max-width: 360px) {
+  .top-vu, .brand-badge, .batt-ico { display: none; }
+  .transport-pill { max-width: 78px; }
+  .tb-icon-btn { width: 30px; height: 30px; }
 }
 @media (orientation: portrait) and (max-height: 700px) {
   .key-pad-module { min-height: 120px; }
@@ -2143,13 +2167,21 @@ textarea:focus-visible,
   #panel-key #kview-ime .hw-card { flex: 0 0 auto; }
   #panel-key .numpad-grid { flex: 1; height: 100%; }
   #panel-key .kbtn.num { height: 100%; }
-
-  /* When fullscreen toggled on KEY, hide shell bars completely for edge-to-edge typing */
-  html.kb-fullscreen .app { max-width: none; padding: 4px; border-radius: 0; gap: 0; }
-  html.kb-fullscreen .topbar,
-  html.kb-fullscreen .tabbar,
-  html.kb-fullscreen .chassis-engraved { display: none; }
 }
+/* Fullscreen edge-to-edge typing (works across landscape heights & tablets while preserving safe areas) */
+html.kb-fullscreen .app {
+  max-width: none;
+  padding:
+    max(4px, env(safe-area-inset-top))
+    max(4px, env(safe-area-inset-right))
+    max(4px, env(safe-area-inset-bottom))
+    max(4px, env(safe-area-inset-left));
+  border-radius: 0;
+  gap: 0;
+}
+html.kb-fullscreen .topbar,
+html.kb-fullscreen .tabbar,
+html.kb-fullscreen .chassis-engraved { display: none; }
 @media (orientation: landscape) and (max-height: 360px) {
   #panel-game { overflow-y: auto; }
   .steam-canvas { min-height: 240px; }

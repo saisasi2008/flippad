@@ -184,6 +184,8 @@ class BluetoothHidManager(
 
     fun hasRequiredPermissions(): Boolean = BluetoothPermissions.hasConnectPermission(appContext)
 
+    fun hasAdvertisePermission(): Boolean = BluetoothPermissions.hasAdvertisePermission(appContext)
+
     fun requiredRuntimePermissions(): Array<String> = BluetoothPermissions.requiredRuntimePermissions()
 
     fun getLastConnectedAddress(): String? = lastConnectedAddress
@@ -350,6 +352,9 @@ class BluetoothHidManager(
         cancelRetry()
         userInitiatedDisconnect = true
         pendingAutoConnect = false
+        unregisterFallbackJob?.cancel()
+        unregisterFallbackJob = null
+        clearPendingQueues()
         val device = connectedDevice
         val proxy = hidDevice
         if (device != null && proxy != null && hasRequiredPermissions()) {
@@ -378,11 +383,34 @@ class BluetoothHidManager(
         if (connectedDevice == null) return
         val buttonEdge = synchronized(mouseLock) {
             val edge = hasPendingMouse && state.buttons != pendingButtons
-            pendingDx += state.dx
-            pendingDy += state.dy
-            pendingWheel += state.wheel
-            pendingPan += state.pan
-            pendingButtons = state.buttons
+            if (edge) {
+                val prev = MouseState(
+                    dx = pendingDx,
+                    dy = pendingDy,
+                    wheel = pendingWheel,
+                    pan = pendingPan,
+                    buttons = pendingButtons,
+                )
+        senderHandler.post {
+            val isBoot = activeProtocol.get() == BluetoothHidDevice.PROTOCOL_BOOT_MODE.toInt()
+            val prevChunks = PointerMath.chunkMouseState(prev)
+            for (c in prevChunks) {
+                val rpt = if (isBoot) FlipPadHidDescriptor.buildBootMouseReport(c) else FlipPadHidDescriptor.buildMouseReport(c)
+                sendReportDirect(FlipPadHidDescriptor.REPORT_ID_MOUSE, rpt)
+            }
+        }
+                pendingDx = state.dx
+                pendingDy = state.dy
+                pendingWheel = state.wheel
+                pendingPan = state.pan
+                pendingButtons = state.buttons
+            } else {
+                pendingDx += state.dx
+                pendingDy += state.dy
+                pendingWheel += state.wheel
+                pendingPan += state.pan
+                pendingButtons = state.buttons
+            }
             hasPendingMouse = true
             edge
         }
@@ -542,6 +570,9 @@ class BluetoothHidManager(
     fun shutdown() {
         if (!isShutDown.compareAndSet(false, true)) return
         cancelRetry()
+        unregisterFallbackJob?.cancel()
+        unregisterFallbackJob = null
+        clearPendingQueues()
         val device = connectedDevice
         val adapter = bluetoothAdapter
         val proxy = hidDevice
@@ -1075,14 +1106,25 @@ class BluetoothHidManager(
             val reportId = id.toInt() and 0xFF
             val proxy = hidDevice ?: return
             val payload = if (type == BluetoothHidDevice.REPORT_TYPE_INPUT) {
-                FlipPadHidDescriptor.zeroReportFor(reportId)
+                if (reportId == FlipPadHidDescriptor.REPORT_ID_MOUSE &&
+                    activeProtocol.get() == BluetoothHidDevice.PROTOCOL_BOOT_MODE.toInt()
+                ) {
+                    FlipPadHidDescriptor.buildBootMouseReport(MouseState.IDLE)
+                } else {
+                    FlipPadHidDescriptor.zeroReportFor(reportId)
+                }
             } else {
                 null
             }
+            val safePayload = if (payload != null && bufferSize > 0 && payload.size > bufferSize) {
+                payload.copyOf(bufferSize)
+            } else {
+                payload
+            }
             if (!hasRequiredPermissions()) return
             try {
-                if (payload != null && FlipPadHidDescriptor.supportsReportId(_descriptorProfile.value, reportId)) {
-                    proxy.replyReport(device, type, id, payload)
+                if (safePayload != null && FlipPadHidDescriptor.supportsReportId(_descriptorProfile.value, reportId)) {
+                    proxy.replyReport(device, type, id, safePayload)
                 } else {
                     proxy.reportError(device, BluetoothHidDevice.ERROR_RSP_UNSUPPORTED_REQ)
                 }

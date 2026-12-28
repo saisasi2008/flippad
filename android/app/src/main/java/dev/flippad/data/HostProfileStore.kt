@@ -59,13 +59,16 @@ data class HostProfile(
             return arr.toString(2)
         }
 
-        fun decodeList(raw: String): List<HostProfile> = runCatching {
-            val arr = JSONArray(raw)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    arr.optJSONObject(i)?.let { add(fromJson(it)) }
-                }
+    fun decodeList(raw: String): List<HostProfile> = runCatching {
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length().coerceAtMost(MAX_HOST_PROFILES)) {
+                val item = arr.optJSONObject(i) ?: continue
+                runCatching { fromJson(item) }.getOrNull()?.let(::add)
             }
-        }.getOrDefault(emptyList())
+        }
+    }.getOrDefault(emptyList())
+
+    private const val MAX_HOST_PROFILES = 64
     }
 }

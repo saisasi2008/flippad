@@ -733,7 +733,6 @@ class Vqf6DFusion(
             // Fast startup convergence on initial samples; freeze/slow LP during violent linear shocks
             val effectiveTau = when {
                 !accFastInitDone && elapsedSec < 0.5f -> 0.25f
-                disturbed && accLpValid -> (tauAccSec * 4.0f).coerceAtLeast(10f)
                 else -> tauAccSec
             }
             if (elapsedSec >= 0.5f) accFastInitDone = true
@@ -1992,6 +1991,12 @@ object MotionMath {
         out: FloatArray,
     ) {
         if (out.size < 3) return
+        if (!pw.isFinite() || !px.isFinite() || !py.isFinite() || !pz.isFinite() ||
+            !cw.isFinite() || !cx.isFinite() || !cy.isFinite() || !cz.isFinite()
+        ) {
+            out[0] = 0f; out[1] = 0f; out[2] = 0f
+            return
+        }
         val dot = pw * cw + px * cx + py * cy + pz * cz
         val signFlip = if (dot < 0f) -1f else 1f
         val scw = cw * signFlip
@@ -2198,8 +2203,9 @@ object MotionMath {
         sCurveMix: Float = 0.30f,
     ): Float {
         if (!angleDeg.isFinite()) return 0f
-        val maxA = maxAngleDeg.coerceAtLeast(5f)
-        val dz = (deadzoneDeg / maxA).coerceIn(0f, 0.5f)
+        val maxA = maxAngleDeg.takeIf { it.isFinite() }?.coerceAtLeast(5f) ?: 42f
+        val dzRaw = deadzoneDeg.takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0.6f
+        val dz = (dzRaw / maxA).coerceIn(0f, 0.5f)
         val v = (angleDeg / maxA).coerceIn(-1f, 1f)
         val mag = abs(v)
         if (mag <= dz) return 0f
@@ -2251,12 +2257,12 @@ object MotionMath {
         val mag = hypot(yawDegPerSec, pitchDegPerSec)
         val dz = deadzoneDegPerSec.takeIf { it.isFinite() }?.coerceIn(0f, 15f) ?: 1.5f
         if (mag <= dz || mag <= 1e-4f) return 0f to 0f
-        val maxRate = maxTurnRateDegPerSec.coerceAtLeast(dz + 15f)
+        val maxRate = maxTurnRateDegPerSec.takeIf { it.isFinite() }?.coerceAtLeast(dz + 15f) ?: (dz + 90f)
         val u = ((mag - dz) / (maxRate - dz)).coerceIn(0f, 1f)
         val gamma = curveGamma.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.0f
         val curved = if (abs(gamma - 1f) < 1e-3f) u else u.toDouble().pow(1.0 / gamma.toDouble()).toFloat()
         val anti = antiDeadzone.takeIf { it.isFinite() }?.coerceIn(0f, 0.45f) ?: 0f
-        val cap = maxOutput.coerceIn(0.5f, 1f)
+        val cap = maxOutput.takeIf { it.isFinite() }?.coerceIn(0.5f, 1f) ?: 0.98f
         val outMag = (anti + curved * (cap - anti)).coerceIn(0f, cap)
         return ((yawDegPerSec / mag) * outMag) to ((pitchDegPerSec / mag) * outMag)
     }
@@ -2328,6 +2334,10 @@ object MotionMath {
     /** Zero-allocation device-to-screen remap writing `(sx, sy, sz)` into [out] (size >= 3). */
     fun remapToScreenInto(dx: Float, dy: Float, dz: Float, displayRotation: Int, out: FloatArray) {
         if (out.size < 3) return
+        if (!dx.isFinite() || !dy.isFinite() || !dz.isFinite()) {
+            out[0] = 0f; out[1] = 0f; out[2] = 0f
+            return
+        }
         when (displayRotation) {
             Surface.ROTATION_90 -> {
                 out[0] = -dy; out[1] = dx; out[2] = dz
@@ -2361,6 +2371,11 @@ object MotionMath {
         val cx = qCurr[1]
         val cy = qCurr[2]
         val cz = qCurr[3]
+        if (!rw.isFinite() || !rx.isFinite() || !ry.isFinite() || !rz.isFinite() ||
+            !cw.isFinite() || !cx.isFinite() || !cy.isFinite() || !cz.isFinite()
+        ) {
+            return 0f
+        }
 
         // Hamilton product qRel = qRef* * qCurr
         var w = rw * cw - rx * cx - ry * cy - rz * cz
@@ -2379,6 +2394,7 @@ object MotionMath {
 }
 
 class MotionFilter(
+    @Volatile
     var config: MotionFilterConfig = MotionFilterConfig(),
 ) {
     @Volatile

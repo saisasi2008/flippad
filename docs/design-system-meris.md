@@ -14,7 +14,7 @@ FlipPad replaces its previous dark Flipper-style obsidian/orange UI (`#09090C` /
 | Physical Layer | Reference Detail (`meris lvx`) | FlipPad Translation |
 |---|---|---|
 | **Studio Backdrop** | Neutral gallery light grey | `#E8EAE8` (with optional subtle radial top-left studio light falloff to `#DDE0DD`). |
-| **Outer Housing / Bezel** | Stippled brushed-silver anodized aluminum, chamfered corners | Linear base `#CACCC7 -> #BFC1BC` + fine monochrome SVG `<feTurbulence>` stipple/anodized grain (`opacity: 0.055`, never muddy), outer radius `16px` / `16.dp` (desktop console), `14px` / `14.dp` (mobile edge bezel), top specular highlight `1px rgba(255,255,255,0.55)`, soft offset contact shadow `0 18px 42px -12px rgba(20,24,22,0.22), 0 4px 10px -2px rgba(20,24,22,0.12)`. Bottom-right engraved badge: `flippad [v1.0.7]` in `#434642` (`5.27:1` AA on `#BFC1BC`, recessed `0 1px 0 rgba(255,255,255,0.35)`). |
+| **Outer Housing / Bezel** | Stippled brushed-silver anodized aluminum, chamfered corners | Linear base `#CACCC7 -> #BFC1BC` + fine monochrome SVG `<feTurbulence>` stipple/anodized grain (`opacity: 0.055`, never muddy), outer radius `16px` / `16.dp` (desktop console), `14px` / `14.dp` (mobile edge bezel), top specular highlight `1px rgba(255,255,255,0.55)`, soft offset contact shadow `0 18px 42px -12px rgba(20,24,22,0.22), 0 4px 10px -2px rgba(20,24,22,0.12)`. Bottom-right engraved badge: `flippad [v1.0.13]` in `#434642` (`5.27:1` AA on `#BFC1BC`, recessed `0 1px 0 rgba(255,255,255,0.35)`). |
 | **Modular Ceramic Panels** | Matte off-white ceramic/aluminum plates separated by dark channels | Surface `#F4F4F1` (range `#F1F1EE` recessed -> `#F7F7F5` crown), `10–14px` / `dp` corner radius, ultra-thin `1px` crisp bevel edge (`rgba(255,255,255,0.8)` top, `rgba(17,18,20,0.09)` bottom). Separated by **recessed matte-black shadow channels** (`#16181A`, `6px` gap on desktop / `5px` gap on mobile) so modules read as bolted plates inside one chassis, NEVER floating web cards. |
 | **Recessed OLED Center Cavity** | Matte-black recessed glass screen with subtle top sheen, **zero neon border** | Screen cavity `#0C0D10 -> #101114` with subtle glass top sheen (`#17181C` top 22% gradient fade), recessed inset shadow `inset 0 2px 6px rgba(0,0,0,0.72), 0 1px 0 rgba(255,255,255,0.65)`. Flanked left/right by **vertical dot-matrix LED VU/telemetry columns**. Center holds thin/light lowercase geometric title (`air mouse`, `gt racing`, `keyboard`, `macro deck`, `link host`), thin-stroked rounded preset/status box (`[ 01 ]`, `[ GT ]`, `[ 2MS ]`), and bottom-flanking micro-readouts (`-14.2° steer`, `200 Hz gyro`). |
 | **Rotary Encoders (Style A — Ceramic)** | Large ceramic-white rimmed dials with dark chamfer & radial detent ring | Concentric outer recessed well (`#E2E3DF` inset), thick dark chamfer (`#232528`), matte ceramic face (`#F6F6F3 -> #E9EAE5`), bold `#161719` radial indicator tick mark, soft offset shadow (`2px 5px 10px rgba(0,0,0,0.18)`), surrounded by **11–13 pinpoint radial detent dots** (`#9A9D99` off, `#161719` active/passed, optional `#FF5A1A` peak dot inside OLED-coupled dials). |
@@ -99,7 +99,7 @@ Key principles distilled from studying real-world hardware instruments and top w
 
 ### Verified Offline Bundle Sizes & Official Download URLs
 
-> **Note:** Files are **NOT** copied into the repo by `design-scout`. Authors should download these verified URLs into the paths below and commit the `OFL.txt` license notices alongside them.
+> **Note:** Font files and OFL license notices are bundled in `windows-companion-rs/web/fonts/` and `android/app/src/main/res/font/`.
 
 #### Web / `FlipPad.exe` (`windows-companion-rs/web/fonts/` — **73.9 KB total**)
 | Target File | Bytes | Verified Official URL |
@@ -523,7 +523,7 @@ object FlipPadMotion {
 
 ### 6.7 **Windows Desktop Control Window (`desktop.html` + `src/tray.rs`) — THE FLAGSHIP `meris lvx` HORIZONTAL CONSOLE!**
 
-> **CRITICAL WINDOW UPDATE (`windows-companion-rs/src/tray.rs:538`):** Change Edge `--app` launch geometry from portrait `--window-size=470,660` to horizontal console **`--window-size=1020,640`** (aspect ratio **`~1.59:1`**, matching Riotters `meris lvx` guitar-pedal faceplate!). Add responsive `@media (max-width: 820px)` single-column stack fallback if resized narrow.
+> **WINDOW GEOMETRY (`windows-companion-rs/src/tray.rs:539`):** Edge `--app` launch geometry uses horizontal console **`--window-size=1020,640`** (aspect ratio **`~1.59:1`**, matching Riotters `meris lvx` guitar-pedal faceplate!). Add responsive `@media (max-width: 820px)` single-column stack fallback if resized narrow.
 
 ```
 ╔══════════════════════════════════════════════════════════════════════════════════╗
@@ -599,12 +599,8 @@ object FlipPadMotion {
 ### Verification Plan (After Implementation)
 1. **Desktop & Mobile Web Motion Capture** (normal + `--reduced-motion`):
    ```sh
-   # Capture desktop OLED + footswitch + spun-metal dial interaction
-   .agent/skills/impeccable/scripts/impeccable motion-capture 'http://127.0.0.1:<port>/desktop' --click '#releaseInputsBtn' --region '.console-chassis' --out-dir .impeccable/review/motion/desktop-normal
-   .agent/skills/impeccable/scripts/impeccable motion-capture 'http://127.0.0.1:<port>/desktop' --click '#releaseInputsBtn' --region '.console-chassis' --reduced-motion --out-dir .impeccable/review/motion/desktop-reduced
-   # Capture mobile tab switch (PAD -> GAME -> OLED crossfade + active LED jewel)
-   .agent/skills/impeccable/scripts/impeccable motion-capture 'http://127.0.0.1:<port>/' --click '[data-tab="game"]' --region '.app' --out-dir .impeccable/review/motion/mobile-normal
-   .agent/skills/impeccable/scripts/impeccable motion-capture 'http://127.0.0.1:<port>/' --click '[data-tab="game"]' --region '.app' --reduced-motion --out-dir .impeccable/review/motion/mobile-reduced
+# Optional local motion-capture verification (requires impeccable CLI script installed in workspace):
+# impeccable motion-capture 'http://127.0.0.1:<port>/desktop' --click '#releaseInputsBtn' --region '.console-chassis' --out-dir .impeccable/review/motion/desktop-normal
    ```
    - Visually inspect frame PNGs, `filmstrip.png`, and `report.json` at `1020×640` (desktop), `820px` (resize stack), `390×844` (mobile portrait), and `844×390` (racing landscape!).
    - Verify **zero external network requests** (fonts load from `/fonts/*.woff2`, `status 200`, `Content-Type: font/woff2`).

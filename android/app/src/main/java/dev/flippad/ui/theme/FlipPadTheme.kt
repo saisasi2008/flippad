@@ -74,7 +74,7 @@ object FlipPadColors {
     val OledSheen = Color(0xFF17181C)
     val OledDotOff = Color(0xFF22252A)
     val OledDotLit = Color(0xFFEFEFE9)
-    val OledStroke = Color(0x57F2F2EE)
+    val OledStroke = Color(0x6EF2F2EE)
 
     // Ink on Ceramic / Aluminum (WCAG AA/AAA)
     val InkPrimary = Color(0xFF161719)      // 16.28:1 on #F4F4F1
@@ -112,7 +112,7 @@ object FlipPadColors {
     val StatusErrCeramic = Color(0xFFB22026)  //  6.09:1 on #F4F4F1
     val StatusErrOled = Color(0xFFFF6B6E)     //  6.81:1 on #101114
     val StatusErrWashCeramic = Color(0xFFF6E5E6)
-    val StatusCyanCeramic = Color(0xFF0B627E) //  6.51:1 on #F4F4F1
+    val StatusCyanCeramic = Color(0xFF0B627E) //  6.22:1 on #F4F4F1
     val StatusCyanOled = Color(0xFF67D4F5)    // 11.07:1 on #101114
 
     // Brushed Steel Footswitch & Spun Metal
@@ -128,7 +128,7 @@ object FlipPadColors {
 
     // Night OLED Dim Mode Scrim (preserved for bedside/dark-room play)
     val OledDimScrim = Color(0xF7050507)
-    val OledDimText = Color(0xFF99421B)
+    val OledDimText = Color(0xFFC26438) // >= 4.5:1 on #050507 while preserving warm night dim hue
 
     // Semantic aliases used inside gamepad widgets (tuned for anodized silver/ceramic canvas)
     val GameXboxA = Color(0xFF126A39)

@@ -44,7 +44,10 @@ import dev.flippad.sensors.MotionEngine
 import dev.flippad.sensors.MotionMath
 import dev.flippad.domain.LinkState
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlin.math.abs
 import dev.flippad.transport.ConnectionHub
 import dev.flippad.transport.DiscoveredHost
@@ -94,6 +97,7 @@ class FlipPadViewModel(
     val foregroundAppName: StateFlow<String?> = hub.foregroundAppName
     val diagnosticsLog: StateFlow<List<String>> = hub.diagnosticsLog
     val batteryLevel: StateFlow<Int> = hub.batteryLevel
+    val pcClipboardText: StateFlow<String?> = hub.pcClipboardText
     val bondedHosts: StateFlow<List<BondedHost>> = bluetooth.bondedHosts
     val btRegistered: StateFlow<Boolean> = bluetooth.isRegistered
     val btDiagnostics: StateFlow<HidDiagnostics> = bluetooth.diagnostics
@@ -156,8 +160,7 @@ class FlipPadViewModel(
     private var updaterCollectJob: Job? = null
     private var updaterCancelCollectJob: Job? = null
 
-    @Volatile
-    private var mouseButtons: Int = 0
+    private val mouseButtons = AtomicInteger(0)
 
     private val gamepadStateLock = Any()
     private var latestGamepadState: GamepadState = GamepadState.NEUTRAL
@@ -176,16 +179,18 @@ class FlipPadViewModel(
     private val accLock = Any()
     private val gyroXAcc = PointerMath.FractionalAccumulator()
     private val gyroYAcc = PointerMath.FractionalAccumulator()
-    private val lastDeltaNs = AtomicLong(0L)
     private val lastRightStickNs = AtomicLong(0L)
     private val rightStickActive = AtomicBoolean(false)
-    private var rightStickResetJob: Job? = null
+    private val rightStickResetJob = AtomicReference<Job?>(null)
+    private val inputEpoch = AtomicLong(0L)
     private val inputJobsLock = Any()
     private val activeInputJobs = ArrayList<Job>()
-    private var zoomCtrlRefCount = 0
+    private val activeZoomTokens = HashSet<Long>()
+    private val nextZoomToken = AtomicLong(1L)
     private var imeQueueJob: Job? = null
     private val imePendingQueue = ArrayDeque<Pair<Int, String>>()
     private val imeQueueLock = Any()
+    private var toastJob: Job? = null
 
     @Volatile
     private var l2HeldForGyro: Boolean = false
@@ -197,10 +202,11 @@ class FlipPadViewModel(
     private var dsuListenerAttached: Boolean = false
 
     private val motionSampleListener = MotionEngine.MotionSampleListener { tsUs, axG, ayG, azG, gxDps, gyDps, gzDps ->
-        if (!prefs.currentSettings().dsuStreamEnabled ||
+        val cur = prefs.currentSettings()
+        if (!cur.dsuStreamEnabled ||
             !appInForeground ||
             status.value.state != LinkState.CONNECTED ||
-            settings.value.oledDimMode
+            cur.oledDimMode
         ) {
             return@MotionSampleListener
         }
@@ -270,14 +276,22 @@ class FlipPadViewModel(
                     maxOutput = 0.98f,
                     deadzoneDegPerSec = cur.gyroDeadzone,
                 )
-                synchronized(gamepadStateLock) {
-                    val next = latestGamepadState.copy(
-                        rx = rx.coerceIn(-1f, 1f),
-                        ry = ry.coerceIn(-1f, 1f),
-                        buttons = faceButtonsMask or paddleButtonsMask,
-                    )
-                    latestGamepadState = next
-                    hub.sendGamepad(next)
+                val epoch = inputEpoch.get()
+                val toSend: GamepadState? = synchronized(gamepadStateLock) {
+                    if (inputEpoch.get() != epoch || !_airMouseActive.value || prefs.currentSettings().oledDimMode) {
+                        null
+                    } else {
+                        val next = latestGamepadState.copy(
+                            rx = rx.coerceIn(-1f, 1f),
+                            ry = ry.coerceIn(-1f, 1f),
+                            buttons = faceButtonsMask or paddleButtonsMask,
+                        )
+                        latestGamepadState = next
+                        next
+                    }
+                }
+                if (toSend != null) {
+                    hub.sendGamepad(toSend)
                 }
                 if (rx != 0f || ry != 0f) {
                     lastRightStickNs.set(nowNs)
@@ -305,13 +319,21 @@ class FlipPadViewModel(
             if (!isGamepadGyroGateOpen(cur.gyroActivationMode)) {
                 return@setSteeringListener
             }
-            synchronized(gamepadStateLock) {
-                val next = latestGamepadState.copy(
-                    lx = steer.coerceIn(-1f, 1f),
-                    buttons = faceButtonsMask or paddleButtonsMask,
-                )
-                latestGamepadState = next
-                hub.sendGamepad(next)
+            val epoch = inputEpoch.get()
+            val toSend: GamepadState? = synchronized(gamepadStateLock) {
+                if (inputEpoch.get() != epoch || !_tiltSteeringActive.value || prefs.currentSettings().oledDimMode) {
+                    null
+                } else {
+                    val next = latestGamepadState.copy(
+                        lx = steer.coerceIn(-1f, 1f),
+                        buttons = faceButtonsMask or paddleButtonsMask,
+                    )
+                    latestGamepadState = next
+                    next
+                }
+            }
+            if (toSend != null) {
+                hub.sendGamepad(toSend)
             }
         }
 
@@ -410,16 +432,19 @@ class FlipPadViewModel(
         motionEngine.setTriggerHeld(dampenHeld)
         if (!isGamepadGyroGateOpen(act)) {
             if (isTilt) {
-                synchronized(gamepadStateLock) {
+                val toSend = synchronized(gamepadStateLock) {
                     if (latestGamepadState.lx != 0f) {
                         val cleared = latestGamepadState.copy(
                             lx = 0f,
                             buttons = faceButtonsMask or paddleButtonsMask,
                         )
                         latestGamepadState = cleared
-                        hub.sendGamepad(cleared)
+                        cleared
+                    } else {
+                        null
                     }
                 }
+                if (toSend != null) hub.sendGamepad(toSend)
             } else {
                 zeroRightStickIfActive()
             }
@@ -428,7 +453,7 @@ class FlipPadViewModel(
 
     private fun zeroRightStickIfActive() {
         if (!rightStickActive.getAndSet(false)) return
-        synchronized(gamepadStateLock) {
+        val toSend = synchronized(gamepadStateLock) {
             if (latestGamepadState.rx != 0f || latestGamepadState.ry != 0f) {
                 val cleared = latestGamepadState.copy(
                     rx = 0f,
@@ -436,21 +461,32 @@ class FlipPadViewModel(
                     buttons = faceButtonsMask or paddleButtonsMask,
                 )
                 latestGamepadState = cleared
-                hub.sendGamepad(cleared)
+                cleared
+            } else {
+                null
             }
         }
+        if (toSend != null) hub.sendGamepad(toSend)
     }
 
     private fun ensureRightStickResetWatcher() {
-        if (rightStickResetJob?.isActive == true) return
-        rightStickResetJob = viewModelScope.launch {
-            while (rightStickActive.get()) {
-                delay(20L)
-                if (System.nanoTime() - lastRightStickNs.get() >= 28_000_000L) {
-                    zeroRightStickIfActive()
-                    break
+        val current = rightStickResetJob.get()
+        if (current?.isActive == true) return
+        val launched = viewModelScope.launch {
+            try {
+                while (rightStickActive.get()) {
+                    delay(20L)
+                    if (System.nanoTime() - lastRightStickNs.get() >= 28_000_000L) {
+                        zeroRightStickIfActive()
+                        break
+                    }
                 }
+            } finally {
+                rightStickResetJob.compareAndSet(coroutineContext[Job], null)
             }
+        }
+        if (!rightStickResetJob.compareAndSet(current, launched)) {
+            launched.cancel()
         }
     }
 
@@ -517,14 +553,15 @@ class FlipPadViewModel(
             zeroRightStickIfActive()
             if (prev == GamepadGyroMode.TILT_STEER) {
                 _tiltSteeringActive.value = false
-                synchronized(gamepadStateLock) {
-                    val cleared = latestGamepadState.copy(
+                val cleared = synchronized(gamepadStateLock) {
+                    val c = latestGamepadState.copy(
                         lx = 0f,
                         buttons = faceButtonsMask or paddleButtonsMask,
                     )
-                    latestGamepadState = cleared
-                    hub.sendGamepad(cleared)
+                    latestGamepadState = c
+                    c
                 }
+                hub.sendGamepad(cleared)
             }
             if (mode == GamepadGyroMode.OFF || mode == GamepadGyroMode.TILT_STEER) {
                 _airMouseActive.value = false
@@ -546,7 +583,40 @@ class FlipPadViewModel(
             gyroXAcc.reset()
             gyroYAcc.reset()
         }
-        lastDeltaNs.set(0L)
+    }
+
+    private fun releaseAllActiveInputs(cancelJobs: Boolean = true, sendNeutrals: Boolean = true) {
+        inputEpoch.incrementAndGet()
+        _clutchActive.value = false
+        l2HeldForGyro = false
+        r2HeldForGyro = false
+        motionEngine.setTriggerHeld(false)
+        rightStickActive.set(false)
+        resetGyroAccumulators()
+
+        val hadKeyboard = synchronized(remapKeyLock) {
+            val nonEmpty = heldRemapKeys.isNotEmpty() || activeZoomTokens.isNotEmpty()
+            heldRemapKeys.clear()
+            activeZoomTokens.clear()
+            nonEmpty
+        }
+        val prevMouse = mouseButtons.getAndSet(0)
+        synchronized(controlBtnLock) { heldControlButtons.clear() }
+        val hadGamepad = synchronized(gamepadStateLock) {
+            val nonNeutral = faceButtonsMask != 0 || paddleButtonsMask != 0 || latestGamepadState != GamepadState.NEUTRAL
+            faceButtonsMask = 0
+            paddleButtonsMask = 0
+            latestGamepadState = GamepadState.NEUTRAL
+            nonNeutral
+        }
+        if (cancelJobs) {
+            cancelActiveInputJobs()
+        }
+        if (sendNeutrals) {
+            if (hadKeyboard) hub.sendKeyboard(KeyEventPayload.EMPTY)
+            if (prevMouse != 0) hub.sendMouse(MouseState())
+            if (hadGamepad) hub.sendGamepad(GamepadState.NEUTRAL)
+        }
     }
 
     fun builtInMacrosForCurrentOs(): List<MacroPreset> = BuiltInMacros.forOs(settings.value.targetOs)
@@ -578,23 +648,16 @@ class FlipPadViewModel(
             }
         }
         if (prevTab == FlipPadTab.GAME && tab != FlipPadTab.GAME) {
-            releaseAllRemapKeys()
-            synchronized(controlBtnLock) { heldControlButtons.clear() }
-            synchronized(gamepadStateLock) {
-                if (faceButtonsMask != 0 || paddleButtonsMask != 0 || latestGamepadState != GamepadState.NEUTRAL) {
-                    faceButtonsMask = 0
-                    paddleButtonsMask = 0
-                    latestGamepadState = GamepadState.NEUTRAL
-                    hub.sendGamepad(GamepadState.NEUTRAL)
-                }
-            }
-        }
-        if ((prevTab == FlipPadTab.PAD || prevTab == FlipPadTab.GAME || prevTab == FlipPadTab.KEY) &&
-            tab != FlipPadTab.PAD && tab != FlipPadTab.GAME && tab != FlipPadTab.KEY &&
-            mouseButtons != 0
+            releaseAllActiveInputs(cancelJobs = true, sendNeutrals = true)
+        } else if (prevTab != tab &&
+            (prevTab == FlipPadTab.PAD || prevTab == FlipPadTab.KEY) &&
+            tab != FlipPadTab.PAD && tab != FlipPadTab.GAME && tab != FlipPadTab.KEY
         ) {
-            mouseButtons = 0
-            hub.sendMouse(MouseState())
+            cancelActiveInputJobs()
+            releaseAllRemapKeys()
+            if (mouseButtons.getAndSet(0) != 0) {
+                hub.sendMouse(MouseState())
+            }
         }
         if (tab != FlipPadTab.GAME && tab != FlipPadTab.KEY) {
             if (_landscapeLocked.value) _landscapeLocked.value = false
@@ -630,9 +693,7 @@ class FlipPadViewModel(
         }
         if (prev.oledDimMode != cur.oledDimMode) {
             if (cur.oledDimMode) {
-                _clutchActive.value = false
-                resetGyroAccumulators()
-                zeroRightStickIfActive()
+                releaseAllActiveInputs(cancelJobs = true, sendNeutrals = true)
             }
             syncMotionEngineState()
         } else if (prev.gamepadLayoutPreset != cur.gamepadLayoutPreset ||
@@ -662,8 +723,8 @@ class FlipPadViewModel(
         if (!next) {
             _selectedControlId.value = null
         } else {
-            // Release any held remap keys safely when entering layout editor.
-            releaseAllRemapKeys()
+            // Release all held keys, mouse buttons, triggers, and gamepad state when entering layout editor.
+            releaseAllActiveInputs(cancelJobs = true, sendNeutrals = true)
             showMessage("Edit Mode: drag or tap controls")
         }
         syncMotionEngineState()
@@ -793,6 +854,7 @@ class FlipPadViewModel(
                 }
             }
         } else {
+            persistGyroBiasIfChanged()
             syncMotionEngineState()
             showMessage("Gyro off")
         }
@@ -840,18 +902,18 @@ class FlipPadViewModel(
             imeQueueJob = null
         }
         synchronized(remapKeyLock) {
-            zoomCtrlRefCount = 0
+            activeZoomTokens.clear()
         }
     }
 
-    private fun rebuildAndSendKeyboardLocked() {
-        var mod = if (zoomCtrlRefCount > 0) KeyModifiers.LCTRL else 0
+    private fun snapshotKeyboardPayloadLocked(): KeyEventPayload {
+        var mod = if (activeZoomTokens.isNotEmpty()) KeyModifiers.LCTRL else 0
         val keys = LinkedHashSet<Int>()
         for ((m, uList) in heldRemapKeys.values) {
             mod = mod or m
             keys.addAll(uList)
         }
-        hub.sendKeyboard(KeyEventPayload(mod, keys.take(6)))
+        return KeyEventPayload(mod, keys.take(6))
     }
 
     private fun isOledDimBlocked(): Boolean = shouldBlockInputForOledDim(prefs.currentSettings().oledDimMode)
@@ -860,27 +922,7 @@ class FlipPadViewModel(
         val wasBackground = !appInForeground
         appInForeground = inForeground
         if (!inForeground) {
-            cancelActiveInputJobs()
-            _clutchActive.value = false
-            l2HeldForGyro = false
-            r2HeldForGyro = false
-            motionEngine.setTriggerHeld(false)
-            zeroRightStickIfActive()
-            resetGyroAccumulators()
-            releaseAllRemapKeys()
-            if (mouseButtons != 0) {
-                mouseButtons = 0
-                hub.sendMouse(MouseState())
-            }
-            synchronized(controlBtnLock) { heldControlButtons.clear() }
-            synchronized(gamepadStateLock) {
-                if (faceButtonsMask != 0 || paddleButtonsMask != 0 || latestGamepadState != GamepadState.NEUTRAL) {
-                    faceButtonsMask = 0
-                    paddleButtonsMask = 0
-                    latestGamepadState = GamepadState.NEUTRAL
-                    hub.sendGamepad(GamepadState.NEUTRAL)
-                }
-            }
+            releaseAllActiveInputs(cancelJobs = true, sendNeutrals = true)
         }
         val started = syncMotionEngineState()
         if (wasBackground && inForeground && started && _tiltSteeringActive.value) {
@@ -1019,23 +1061,28 @@ class FlipPadViewModel(
 
     fun sendMouseDelta(dx: Int, dy: Int, wheel: Int, pan: Int, buttonsOverride: Int?) {
         if (isOledDimBlocked()) return
-        val mask = buttonsOverride ?: mouseButtons
+        val mask = buttonsOverride ?: mouseButtons.get()
+        val cDx = dx.coerceIn(-10_000, 10_000)
+        val cDy = dy.coerceIn(-10_000, 10_000)
+        val cWheel = wheel.coerceIn(-200, 200)
+        val cPan = pan.coerceIn(-200, 200)
         val isBt = activeMode.value == TransportMode.BLUETOOTH_HID
         val moveLimit = if (isBt) PointerMath.MAX_AXIS_DELTA else MAX_NET_MOUSE_DELTA
         val scrollLimit = if (isBt) PointerMath.MAX_AXIS_DELTA else MAX_NET_SCROLL_DELTA
-        if (!isBt && dx in -moveLimit..moveLimit && dy in -moveLimit..moveLimit &&
-            wheel in -scrollLimit..scrollLimit && pan in -scrollLimit..scrollLimit
+        if (cDx == 0 && cDy == 0 && cWheel == 0 && cPan == 0 && buttonsOverride == null) return
+        if (!isBt && cDx in -moveLimit..moveLimit && cDy in -moveLimit..moveLimit &&
+            cWheel in -scrollLimit..scrollLimit && cPan in -scrollLimit..scrollLimit
         ) {
-            hub.sendMouse(MouseState(dx = dx, dy = dy, wheel = wheel, pan = pan, buttons = mask))
+            hub.sendMouse(MouseState(dx = cDx, dy = cDy, wheel = cWheel, pan = cPan, buttons = mask))
             return
         }
-        val dxList = PointerMath.chunks(dx, moveLimit)
-        val dyList = PointerMath.chunks(dy, moveLimit)
-        val wList = PointerMath.scrollChunks(wheel, scrollLimit)
-        val pList = PointerMath.panChunks(pan, scrollLimit)
+        val dxList = PointerMath.chunks(cDx, moveLimit)
+        val dyList = PointerMath.chunks(cDy, moveLimit)
+        val wList = PointerMath.scrollChunks(cWheel, scrollLimit)
+        val pList = PointerMath.panChunks(cPan, scrollLimit)
         val steps = maxOf(dxList.size, dyList.size, wList.size, pList.size)
         if (steps == 0) {
-            hub.sendMouse(MouseState(buttons = mask))
+            if (buttonsOverride != null) hub.sendMouse(MouseState(buttons = mask))
             return
         }
         for (i in 0 until steps) {
@@ -1053,41 +1100,51 @@ class FlipPadViewModel(
 
     fun setMouseButton(mask: Int, pressed: Boolean) {
         if (pressed && isOledDimBlocked()) return
-        if (pressed && (mouseButtons and mask) == 0) {
+        val wasDown = (mouseButtons.get() and mask) != 0
+        if (pressed && !wasDown) {
             emitClickStartRollback()
         }
-        mouseButtons = if (pressed) mouseButtons or mask else mouseButtons and mask.inv()
-        hub.sendMouse(MouseState(buttons = mouseButtons))
+        val next = mouseButtons.updateAndGet { cur ->
+            if (pressed) cur or mask else cur and mask.inv()
+        }
+        hub.sendMouse(MouseState(buttons = next))
     }
 
     fun quickClick(mask: Int) {
         if (isOledDimBlocked()) return
         emitClickStartRollback()
+        val epoch = inputEpoch.get()
         trackInputJob {
             try {
-                hub.sendMouse(MouseState(buttons = mouseButtons or mask))
+                hub.sendMouse(MouseState(buttons = mouseButtons.get() or mask))
                 delay(28L)
             } finally {
-                hub.sendMouse(MouseState(buttons = mouseButtons))
+                if (inputEpoch.get() == epoch) {
+                    hub.sendMouse(MouseState(buttons = mouseButtons.get()))
+                }
             }
         }
     }
 
     fun zoomWheel(wheelDelta: Int) {
         if (isOledDimBlocked()) return
+        val token = nextZoomToken.getAndIncrement()
         trackInputJob {
-            synchronized(remapKeyLock) {
-                zoomCtrlRefCount += 1
-                rebuildAndSendKeyboardLocked()
+            val pressPayload = synchronized(remapKeyLock) {
+                activeZoomTokens.add(token)
+                snapshotKeyboardPayloadLocked()
             }
+            hub.sendKeyboard(pressPayload)
             try {
                 delay(8L)
-                hub.sendMouse(MouseState(wheel = wheelDelta, buttons = mouseButtons))
+                hub.sendMouse(MouseState(wheel = wheelDelta.coerceIn(-200, 200), buttons = mouseButtons.get()))
                 delay(12L)
             } finally {
-                synchronized(remapKeyLock) {
-                    zoomCtrlRefCount = (zoomCtrlRefCount - 1).coerceAtLeast(0)
-                    rebuildAndSendKeyboardLocked()
+                val releasePayload = synchronized(remapKeyLock) {
+                    if (activeZoomTokens.remove(token)) snapshotKeyboardPayloadLocked() else null
+                }
+                if (releasePayload != null) {
+                    hub.sendKeyboard(releasePayload)
                 }
             }
         }
@@ -1105,19 +1162,27 @@ class FlipPadViewModel(
     }
 
     fun sendGamepad(state: GamepadState) {
-        if (state != GamepadState.NEUTRAL && isOledDimBlocked()) return
         if (state == GamepadState.NEUTRAL) {
             synchronized(controlBtnLock) { heldControlButtons.clear() }
             synchronized(gamepadStateLock) {
                 faceButtonsMask = 0
                 paddleButtonsMask = 0
                 latestGamepadState = GamepadState.NEUTRAL
-                updateTriggerGyroFlags(GamepadState.NEUTRAL)
-                hub.sendGamepad(GamepadState.NEUTRAL)
             }
+            updateTriggerGyroFlags(GamepadState.NEUTRAL)
+            hub.sendGamepad(GamepadState.NEUTRAL)
             return
         }
-        synchronized(gamepadStateLock) {
+        if (isOledDimBlocked()) {
+            // Allow strict release transitions (fewer buttons/zeroed triggers) even while dimmed.
+            val prev = synchronized(gamepadStateLock) { latestGamepadState }
+            val onlyReleasing = (state.buttons and prev.buttons.inv()) == 0 &&
+                state.lt <= prev.lt && state.rt <= prev.rt &&
+                abs(state.lx) <= abs(prev.lx) && abs(state.ly) <= abs(prev.ly) &&
+                abs(state.rx) <= abs(prev.rx) && abs(state.ry) <= abs(prev.ry)
+            if (!onlyReleasing) return
+        }
+        val merged = synchronized(gamepadStateLock) {
             faceButtonsMask = state.buttons
             val cur = prefs.currentSettings()
             val mergedRaw = state.copy(buttons = faceButtonsMask or paddleButtonsMask)
@@ -1129,15 +1194,16 @@ class FlipPadViewModel(
                 GyroActivationMode.HOLD_R2 -> r2
                 GyroActivationMode.HOLD_L2_OR_R2 -> l2 || r2
             }
-            val merged = if (cur.gamepadGyroMode == GamepadGyroMode.TILT_STEER && !gateOpen) {
+            val next = if (cur.gamepadGyroMode == GamepadGyroMode.TILT_STEER && !gateOpen) {
                 mergedRaw.copy(lx = 0f)
             } else {
                 mergedRaw
             }
-            latestGamepadState = merged
-            updateTriggerGyroFlags(merged)
-            hub.sendGamepad(merged)
+            latestGamepadState = next
+            next
         }
+        updateTriggerGyroFlags(merged)
+        hub.sendGamepad(merged)
     }
 
     private fun updateHeldControlButton(id: GamepadControlId, mask: Int, pressed: Boolean) {
@@ -1151,13 +1217,14 @@ class FlipPadViewModel(
             for (m in heldControlButtons.values) combined = combined or m
             combined
         }
-        synchronized(gamepadStateLock) {
+        val merged = synchronized(gamepadStateLock) {
             paddleButtonsMask = nextMask
-            val merged = latestGamepadState.copy(buttons = faceButtonsMask or paddleButtonsMask)
-            latestGamepadState = merged
-            updateTriggerGyroFlags(merged)
-            hub.sendGamepad(merged)
+            val next = latestGamepadState.copy(buttons = faceButtonsMask or paddleButtonsMask)
+            latestGamepadState = next
+            next
         }
+        updateTriggerGyroFlags(merged)
+        hub.sendGamepad(merged)
     }
 
     /**
@@ -1190,19 +1257,20 @@ class FlipPadViewModel(
             ControlRemapKind.KEY_COMBO -> {
                 val raw = remap.value.trim()
                 if (raw.isEmpty()) return
-                val wrapped = if (raw.startsWith("{") && raw.endsWith("}")) raw else "{$raw}"
+                val wrapped = if (!raw.contains("{") && !raw.contains("}")) "{$raw}" else raw
                 val steps = ActionSequenceParser.parse(wrapped, settings.value.targetOs)
                 val firstCombo = steps.firstOrNull() as? MacroStep.KeyCombo
                 if (firstCombo != null && steps.size == 1) {
                     // Hold-safe keyboard state merging so multiple paddles & zoom work together!
-                    synchronized(remapKeyLock) {
+                    val payload = synchronized(remapKeyLock) {
                         if (pressed) {
                             heldRemapKeys[cfg.id] = firstCombo.modifiers to firstCombo.usages
                         } else {
                             heldRemapKeys.remove(cfg.id)
                         }
-                        rebuildAndSendKeyboardLocked()
+                        snapshotKeyboardPayloadLocked()
                     }
+                    hub.sendKeyboard(payload)
                 } else if (pressed && steps.isNotEmpty()) {
                     trackInputJob {
                         hub.sendMacro(steps, prefs.currentSettings().chordIntervalMs)
@@ -1274,14 +1342,18 @@ class FlipPadViewModel(
                 nextGyroMode = GamepadGyroMode.TILT_STEER
             } else if (prevPreset == GamepadLayoutPreset.RACING) {
                 _tiltSteeringActive.value = false
-                synchronized(gamepadStateLock) {
-                    val cleared = latestGamepadState.copy(
+                l2HeldForGyro = false
+                r2HeldForGyro = false
+                motionEngine.setTriggerHeld(false)
+                val cleared = synchronized(gamepadStateLock) {
+                    val c = latestGamepadState.copy(
                         lx = 0f,
                         buttons = faceButtonsMask or paddleButtonsMask,
                     )
-                    latestGamepadState = cleared
-                    hub.sendGamepad(cleared)
+                    latestGamepadState = c
+                    c
                 }
+                hub.sendGamepad(cleared)
                 if (prevGyroMode == GamepadGyroMode.TILT_STEER) {
                     nextGyroMode = nextPriorMode
                 }
@@ -1323,13 +1395,19 @@ class FlipPadViewModel(
      * on a single coroutine queue so replacements never interleave out of order.
      */
     fun replaceImeText(backspaceCount: Int, insertText: String) {
-        if (isOledDimBlocked() || (backspaceCount <= 0 && insertText.isEmpty())) return
+        val clampedBs = backspaceCount.coerceIn(0, MAX_IME_BACKSPACES)
+        if (isOledDimBlocked() || (clampedBs <= 0 && insertText.isEmpty())) return
         keySound.playKeyPress()
         synchronized(imeQueueLock) {
-            if (imePendingQueue.size >= 64) {
-                imePendingQueue.removeFirst()
+            if (imePendingQueue.size >= MAX_IME_QUEUE_SIZE) {
+                // Coalesce with the latest item instead of silently dropping mid-word edits
+                val prev = imePendingQueue.removeLast()
+                imePendingQueue.addLast(
+                    (prev.first + clampedBs).coerceAtMost(MAX_IME_BACKSPACES) to (prev.second + insertText).take(512),
+                )
+            } else {
+                imePendingQueue.addLast(clampedBs to insertText.take(512))
             }
-            imePendingQueue.addLast(backspaceCount.coerceAtLeast(0) to insertText)
             if (imeQueueJob?.isActive == true) return
             imeQueueJob = viewModelScope.launch {
                 try {
@@ -1343,26 +1421,29 @@ class FlipPadViewModel(
                             }
                         } ?: break
                         val (bs, insert) = next
-                        executeImeReplaceSteps(
-                            backspaceCount = bs,
-                            insertText = insert,
-                            sendBackspaces = { count ->
-                                val bsSteps = ActionSequenceParser.parse(
-                                    (1..count).joinToString("") { "{Backspace}" },
-                                    settings.value.targetOs,
-                                )
-                                if (bsSteps.isNotEmpty()) {
-                                    hub.sendMacro(bsSteps, prefs.currentSettings().chordIntervalMs)
-                                }
-                            },
-                            sendInsert = { text -> hub.sendText(text) },
-                        )
+                        try {
+                            executeImeReplaceSteps(
+                                backspaceCount = bs,
+                                insertText = insert,
+                                sendBackspaces = { count ->
+                                    val bsSteps = List(count) {
+                                        MacroStep.KeyCombo(modifiers = 0, usages = listOf(HID_USAGE_BACKSPACE))
+                                    }
+                                    if (bsSteps.isNotEmpty()) {
+                                        hub.sendMacro(bsSteps, prefs.currentSettings().chordIntervalMs)
+                                    }
+                                },
+                                sendInsert = { text -> hub.sendText(text) },
+                            )
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            hub.appendLog("IME", "Replace failed: ${t.message ?: t.javaClass.simpleName}")
+                        }
                     }
                 } finally {
                     synchronized(imeQueueLock) {
-                        if (imePendingQueue.isEmpty()) {
-                            imeQueueJob = null
-                        }
+                        imeQueueJob = null
                     }
                 }
             }
@@ -1372,7 +1453,7 @@ class FlipPadViewModel(
     fun sendQuickChip(token: String) {
         if (isOledDimBlocked()) return
         keySound.playKeyPress()
-        val wrapped = if (token.startsWith("{") && token.endsWith("}")) token else "{$token}"
+        val wrapped = if (!token.contains("{") && !token.contains("}")) "{$token}" else token
         val steps = ActionSequenceParser.parse(wrapped, settings.value.targetOs)
         if (steps.isNotEmpty()) {
             trackInputJob {
@@ -1384,6 +1465,10 @@ class FlipPadViewModel(
     fun sendSystemCommand(cmd: String) {
         if (isOledDimBlocked()) return
         keySound.playKeyPress()
+        if (status.value.state != LinkState.CONNECTED) {
+            showMessage("Not connected")
+            return
+        }
         hub.sendSystemCommand(cmd)
         showMessage("CMD: ${cmd.uppercase()}")
     }
@@ -1391,14 +1476,24 @@ class FlipPadViewModel(
     fun runMacro(preset: MacroPreset) {
         if (isOledDimBlocked()) return
         keySound.playKeyPress()
+        if (status.value.state != LinkState.CONNECTED) {
+            showMessage("Not connected")
+            return
+        }
         val steps = ActionSequenceParser.parse(preset.sequence, settings.value.targetOs)
         if (steps.isEmpty()) {
             showMessage("Macro '${preset.name}' has no executable steps")
             return
         }
         trackInputJob {
-            hub.sendMacro(steps, prefs.currentSettings().chordIntervalMs)
-            showMessage("Ran ${preset.name}")
+            try {
+                hub.sendMacro(steps, prefs.currentSettings().chordIntervalMs)
+                showMessage("Ran ${preset.name}")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                showMessage("Macro failed: ${t.message ?: "error"}")
+            }
         }
     }
 
@@ -1414,7 +1509,13 @@ class FlipPadViewModel(
 
     fun exportAllJson(): String = prefs.exportAllJson()
 
-    fun importAllJson(raw: String): Boolean = prefs.importAllJson(raw).isSuccess
+    fun importAllJson(raw: String): Boolean {
+        val result = prefs.importAllJson(raw)
+        result.onFailure { err ->
+            showMessage("Import failed: ${err.message ?: "invalid JSON"}")
+        }
+        return result.isSuccess
+    }
 
     val usbSubMode: StateFlow<dev.flippad.transport.UsbSubMode> = hub.usbSubMode
 
@@ -1425,10 +1526,13 @@ class FlipPadViewModel(
     fun handleUsbAccessoryAttached(accessory: android.hardware.usb.UsbAccessory?) {
         hub.onUsbAccessoryAttached(accessory)
         syncMotionEngineState()
-        showMessage("USB Direct (AOA) attached")
+        if (accessory != null) {
+            showMessage("USB Direct (AOA) attached")
+        }
     }
 
     fun switchMode(mode: TransportMode) {
+        releaseAllActiveInputs(cancelJobs = true, sendNeutrals = true)
         hub.switchMode(mode)
         if (mode == TransportMode.BLUETOOTH_HID) refreshBluetoothState()
         syncMotionEngineState()
@@ -1439,19 +1543,44 @@ class FlipPadViewModel(
     }
 
     fun disconnect() {
-        cancelActiveInputJobs()
-        _clutchActive.value = false
-        l2HeldForGyro = false
-        r2HeldForGyro = false
-        mouseButtons = 0
-        synchronized(remapKeyLock) {
-            heldRemapKeys.clear()
-            zoomCtrlRefCount = 0
-        }
-        synchronized(controlBtnLock) { heldControlButtons.clear() }
-        synchronized(gamepadStateLock) { latestGamepadState = GamepadState.NEUTRAL }
-        resetGyroAccumulators()
+        releaseAllActiveInputs(cancelJobs = true, sendNeutrals = true)
         hub.disconnect()
+        syncMotionEngineState()
+    }
+
+    fun requestPcClipboard() {
+        if (activeMode.value == TransportMode.BLUETOOTH_HID) {
+            showMessage("Clipboard sync requires Wi-Fi or USB")
+            return
+        }
+        if (status.value.state != LinkState.CONNECTED) {
+            showMessage("Connect PC to pull clipboard")
+            return
+        }
+        hub.requestPcClipboard()
+        showMessage("Requested PC clipboard")
+    }
+
+    fun pushPcClipboard(text: String) {
+        if (isOledDimBlocked()) return
+        if (text.isEmpty()) {
+            showMessage("Clipboard is empty")
+            return
+        }
+        if (activeMode.value == TransportMode.BLUETOOTH_HID) {
+            showMessage("Clipboard sync requires Wi-Fi or USB")
+            return
+        }
+        if (status.value.state != LinkState.CONNECTED) {
+            showMessage("Connect PC to push clipboard")
+            return
+        }
+        hub.pushPcClipboard(text.take(MAX_CLIPBOARD_CHARS))
+        showMessage("Pushed ${text.length.coerceAtMost(MAX_CLIPBOARD_CHARS)} chars to PC clipboard")
+    }
+
+    fun clearPcClipboard() {
+        hub.clearPcClipboard()
     }
 
     fun registerBt() {
@@ -1461,6 +1590,7 @@ class FlipPadViewModel(
     }
 
     fun sendBtTestWiggle() {
+        if (isOledDimBlocked()) return
         if (bluetooth.sendTestWiggle()) {
             showMessage("Sent cursor test pulse (+18px / -18px)")
         } else {
@@ -1469,15 +1599,23 @@ class FlipPadViewModel(
     }
 
     fun typeClipboardText(text: String) {
-        val trimmed = text.take(2_000)
+        if (isOledDimBlocked()) return
+        val trimmed = text.take(MAX_CLIPBOARD_CHARS)
         if (trimmed.isEmpty()) {
             showMessage("Clipboard is empty")
             return
         }
+        val wasTruncated = text.length > MAX_CLIPBOARD_CHARS
         keySound.playKeyPress()
-        viewModelScope.launch {
+        trackInputJob {
             hub.sendText(trimmed)
-            showMessage("Typed ${trimmed.length} chars from clipboard")
+            showMessage(
+                if (wasTruncated) {
+                    "Typed first ${trimmed.length} of ${text.length} chars"
+                } else {
+                    "Typed ${trimmed.length} chars from clipboard"
+                },
+            )
         }
     }
 
@@ -1487,10 +1625,14 @@ class FlipPadViewModel(
             showMessage("Enter PC MAC address (AA:BB:CC:DD:EE:FF)")
             return
         }
-        updateSettings { it.copy(savedWolMac = mac) }
+        if (WakeOnLan.buildMagicPacket(mac) == null) {
+            showMessage("Invalid MAC address (use AA:BB:CC:DD:EE:FF)")
+            return
+        }
         viewModelScope.launch {
             val result = WakeOnLan.sendMagicPacket(mac)
             result.onSuccess { count ->
+                updateSettings { it.copy(savedWolMac = mac) }
                 hub.appendLog("WOL", "Sent Magic Packet to $mac ($count broadcast targets)")
                 showMessage("WoL Magic Packet sent ($count nets)")
             }.onFailure { err ->
@@ -1547,13 +1689,18 @@ class FlipPadViewModel(
         _pendingQrConnect.value = null
     }
 
-    fun confirmQrConnect() {
+    fun confirmQrConnect(allowFingerprintOverride: Boolean = false) {
         val parsed = _pendingQrConnect.value ?: return
         _pendingQrConnect.value = null
-        connectFromQrUri(parsed, allowFingerprintOverride = true)
+        connectFromQrUri(parsed, allowFingerprintOverride = allowFingerprintOverride)
     }
 
-    fun connectFromQrUri(parsed: ParsedConnectUri, allowFingerprintOverride: Boolean = false) {
+    private fun connectFromQrUri(parsed: ParsedConnectUri, allowFingerprintOverride: Boolean = false) {
+        val target = parsed.lanIp.ifBlank { parsed.tailscaleIp }.trim()
+        if (target.isEmpty() || parsed.port !in 1..65535) {
+            showMessage("Invalid QR host address or port")
+            return
+        }
         updateSettings {
             it.copy(
                 savedWifiHost = parsed.lanIp.ifBlank { it.savedWifiHost },
@@ -1562,7 +1709,6 @@ class FlipPadViewModel(
                 savedPin = parsed.pin.ifBlank { it.savedPin },
             )
         }
-        val target = parsed.lanIp.ifBlank { parsed.tailscaleIp }
         val profileId = parsed.fingerprint.replace(":", "").lowercase().ifBlank { target }
         prefs.upsertHostProfile(
             profile = HostProfile(
@@ -1589,8 +1735,9 @@ class FlipPadViewModel(
     }
 
     fun showMessage(message: String) {
+        toastJob?.cancel()
         _toastMessage.value = message
-        viewModelScope.launch {
+        toastJob = viewModelScope.launch {
             delay(2200L)
             if (_toastMessage.value == message) {
                 _toastMessage.value = null
@@ -1599,14 +1746,10 @@ class FlipPadViewModel(
     }
 
     override fun onCleared() {
-        cancelActiveInputJobs()
-        releaseAllRemapKeys()
-        if (mouseButtons != 0) {
-            mouseButtons = 0
-            hub.sendMouse(MouseState())
-        }
-        rightStickResetJob?.cancel()
-        rightStickResetJob = null
+        toastJob?.cancel()
+        toastJob = null
+        releaseAllActiveInputs(cancelJobs = true, sendNeutrals = true)
+        rightStickResetJob.getAndSet(null)?.cancel()
         persistGyroBiasIfChanged()
         updaterCollectJob?.cancel()
         updaterCollectJob = null
@@ -1626,6 +1769,10 @@ class FlipPadViewModel(
     companion object {
         private const val MAX_NET_MOUSE_DELTA = 2_000
         private const val MAX_NET_SCROLL_DELTA = 24
+        private const val MAX_CLIPBOARD_CHARS = 2_000
+        private const val MAX_IME_BACKSPACES = 256
+        private const val MAX_IME_QUEUE_SIZE = 64
+        private const val HID_USAGE_BACKSPACE = 0x2A
     }
 
     class Factory(
@@ -1637,6 +1784,9 @@ class FlipPadViewModel(
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            require(modelClass.isAssignableFrom(FlipPadViewModel::class.java)) {
+                "Unknown ViewModel class: ${modelClass.name}"
+            }
             return FlipPadViewModel(hub, bluetooth, prefs, motionEngine, keySound) as T
         }
     }

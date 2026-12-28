@@ -146,6 +146,8 @@ class WifiUdpTransport(
 
     @Volatile
     private var cryptoSession: FlipPadCryptoSession? = null
+    @Volatile
+    private var pendingPhase2Auth: Boolean = false
     private val lastRekeyMs = AtomicLong(0L)
     private val lastHelloSentMs = AtomicLong(0L)
     private val rateLimitedUntilMs = AtomicLong(0L)
@@ -223,7 +225,17 @@ class WifiUdpTransport(
         wantConnected = true
         stopLoopsOnly()
 
-        cryptoSession = runCatching { FlipPadCryptoSession() }.getOrNull()
+        cryptoSession = runCatching { FlipPadCryptoSession() }.getOrElse { err ->
+            log("Wi-Fi crypto init failed: ${err.message ?: err.javaClass.simpleName}")
+            _status.value = TransportStatus(
+                mode = mode,
+                state = LinkState.ERROR,
+                label = "Crypto error",
+                detail = "Could not initialize P-256 session key",
+            )
+            return
+        }
+        pendingPhase2Auth = false
         targetHostRaw = host
 
         _status.value = TransportStatus(
@@ -237,9 +249,11 @@ class WifiUdpTransport(
         connectJob = scope.launch {
             try {
                 val resolved = InetAddress.getByName(host)
+                if (resolved.isMulticastAddress || resolved.isAnyLocalAddress || resolved.hostAddress == "255.255.255.255") {
+                    throw IllegalArgumentException("Broadcast or multicast IP is not allowed")
+                }
                 val sock = DatagramSocket().apply {
                     soTimeout = SOCKET_TIMEOUT_MS
-                    broadcast = true
                     runCatching { sendBufferSize = 16384 }
                 }
                 socket = sock
@@ -281,6 +295,7 @@ class WifiUdpTransport(
         targetHostId = null
         lastSentAuthToken = false
         lastSentPin = false
+        pendingPhase2Auth = false
         if (needsRelease && !sendExecutor.isShutdown) {
             // Detach loops first while closing socket after release flush completes on executor
             connectJob?.cancel()
@@ -304,18 +319,18 @@ class WifiUdpTransport(
             val submitted = runCatching {
                 sendExecutor.execute {
                     try {
-                        if (releaseSession == null || releaseSession.isEstablished()) {
-                            sendPacketWithSession(sock!!, addr!!, port, WireMessage.Mouse(), releaseSession)
+                        if (releaseSession != null && releaseSession.isEstablished()) {
+                            sendPacketWithSession(sock, addr, port, WireMessage.Mouse(), releaseSession)
                             sendPacketWithSession(sock, addr, port, WireMessage.Key(), releaseSession)
                             sendPacketWithSession(sock, addr, port, WireMessage.Gamepad(seq = gamepadSeq.incrementAndGet()), releaseSession)
                         }
                     } finally {
-                        runCatching { sock?.close() }
+                        runCatching { sock.close() }
                     }
                 }
             }.isSuccess
             if (!submitted) {
-                runCatching { sock?.close() }
+                runCatching { sock.close() }
             }
         } else {
             stopLoopsOnly()
@@ -570,6 +585,8 @@ class WifiUdpTransport(
         disconnect()
         stopPassiveDiscovery()
         unregisterNetworkCallback()
+        sendExecutor.shutdown()
+        runCatching { sendExecutor.awaitTermination(200, TimeUnit.MILLISECONDS) }
         sendExecutor.shutdownNow()
         scope.cancel()
     }
@@ -594,7 +611,7 @@ class WifiUdpTransport(
 
     private fun startRxLoop(sock: DatagramSocket) {
         rxJob = scope.launch {
-            val buf = ByteArray(8192)
+            val buf = ByteArray(65_507)
             while (isActive && wantConnected && socket === sock && !sock.isClosed) {
                 val pkt = DatagramPacket(buf, buf.size)
                 try {
@@ -640,16 +657,17 @@ class WifiUdpTransport(
                 null
             }
         }
-        // Reject plaintext post-handshake frames once encrypted session is established
+        // Reject ALL plaintext frames once an encrypted session is established!
         if (session != null && session.isEstablished()) {
-            val allowedPlain = msgType == WireMessage.TYPE_WELCOME ||
-                msgType == WireMessage.TYPE_PAIR_PENDING ||
-                msgType == WireMessage.TYPE_PAIR_REJECTED ||
-                msgType == WireMessage.TYPE_ERROR
-            if (!allowedPlain) {
-                log("Wi-Fi dropped plaintext '$msgType' frame on encrypted session")
-                return null
-            }
+            log("Wi-Fi dropped plaintext '$msgType' frame on established encrypted session")
+            return null
+        }
+        val allowedPreSession = msgType == WireMessage.TYPE_ECDH_READY ||
+            msgType == WireMessage.TYPE_ERROR ||
+            msgType == WireMessage.TYPE_PAIR_REJECTED
+        if (!allowedPreSession) {
+            log("Wi-Fi dropped unexpected plaintext '$msgType' frame before ECDH completion")
+            return null
         }
         return WireCodec.decodeJson(rawObj)
     }
@@ -668,7 +686,7 @@ class WifiUdpTransport(
                 }
 
                 val activeApproval = _pendingApproval.value
-                val timeoutLimit = if (activeApproval != null) activeApproval.timeoutSec * 1_000L else STALE_TIMEOUT_MS
+                val timeoutLimit = if (activeApproval != null) activeApproval.timeoutSec.coerceIn(5, 300) * 1_000L else STALE_TIMEOUT_MS
                 val sinceRx = now - lastRxMs.get()
                 if (sinceRx > timeoutLimit) {
                     if (activeApproval != null) _pendingApproval.value = null
@@ -681,12 +699,11 @@ class WifiUdpTransport(
                         label = "Reconnecting $host",
                         detail = "No reply for ${sinceRx / 1000}s",
                     )
-                    // Reuse an already-pending unestablished ECDH keypair across retries so a
-                    // delayed Welcome from an earlier Hello still verifies its transcript signature.
                     val currentSession = cryptoSession
                     if (currentSession == null || currentSession.isEstablished()) {
                         cryptoSession = runCatching { FlipPadCryptoSession() }.getOrNull()
                     }
+                    pendingPhase2Auth = false
                     sendHello()
                     delay(retryDelayMs)
                     retryDelayMs = (retryDelayMs * 2L).coerceAtMost(4_000L)
@@ -714,19 +731,67 @@ class WifiUdpTransport(
 
     private fun handleIncoming(msg: WireMessage) {
         when (msg) {
+            is WireMessage.EcdhReady -> {
+                val session = cryptoSession
+                if (session == null || session.isEstablished()) {
+                    log("Wi-Fi ignored unexpected ecdh_ready")
+                    return
+                }
+                val serverPub = msg.pubKey?.trim().orEmpty()
+                val serverFp = msg.fp?.trim().orEmpty()
+                val idPub = msg.idPubKey?.trim().orEmpty()
+                val ecdhSig = msg.ecdhSig?.trim().orEmpty()
+                if (serverPub.isEmpty() || serverFp.isEmpty() || idPub.isEmpty() || ecdhSig.isEmpty()) {
+                    failClosed("Encryption failed", "Host omitted ECDH key/signature")
+                    return
+                }
+                // Never trust attacker-supplied msg.hostId for TOFU lookup!
+                val expectedFp = expectedFingerprintProvider(targetHostId, targetHostRaw)?.trim().orEmpty()
+                if (expectedFp.isNotEmpty() && !expectedFp.equals(serverFp, ignoreCase = true)) {
+                    log("Wi-Fi TOFU fingerprint mismatch during ECDH setup")
+                    failClosed("Fingerprint mismatch", "Host identity key changed — re-pair required")
+                    return
+                }
+                val fpToCheck = expectedFp.ifEmpty { serverFp }
+                val sigValid = FlipPadCryptoSession.verifyEcdhTranscript(
+                    identityPubKeySpkiB64 = idPub,
+                    expectedFingerprint = fpToCheck,
+                    hostId = msg.hostId.orEmpty(),
+                    clientPubKey = session.publicKeySpkiB64,
+                    serverPubKey = serverPub,
+                    sigB64 = ecdhSig,
+                )
+                if (!sigValid) {
+                    log("Wi-Fi ECDH transcript signature invalid")
+                    failClosed("Signature invalid", "Host ECDH key signature could not be verified")
+                    return
+                }
+                val ecdhOk = runCatching {
+                    session.establishFromPeerSpkiB64(serverPub)
+                    session.isEstablished()
+                }.getOrDefault(false)
+                if (!ecdhOk) {
+                    failClosed("Encryption failed", "Could not establish P-256 session key")
+                    return
+                }
+                pendingPhase2Auth = true
+                sendPhase2Auth(session)
+            }
             is WireMessage.PairPending -> {
-                // Compute verification code locally from host fp + our own pubKey fp rather than blindly trusting server text
+                // Compute verification code locally; NEVER trust server verifyCode fallback.
                 val localFp = cryptoSession?.fingerprint.orEmpty()
                 val hostFp = msg.fp?.trim().orEmpty()
-                val localCode = if (hostFp.isNotEmpty() && localFp.isNotEmpty()) {
-                    FlipPadCryptoSession.computeVerifyCode(hostFp, localFp)
-                } else {
-                    msg.verifyCode
+                if (hostFp.isEmpty() || localFp.isEmpty()) {
+                    log("Wi-Fi rejected pair_pending missing fingerprint")
+                    failClosed("Verification failed", "Host omitted fingerprint during pairing")
+                    return
                 }
+                val localCode = FlipPadCryptoSession.computeVerifyCode(hostFp, localFp)
+                val safeTimeout = msg.timeoutSec.coerceIn(5, 300)
                 _pendingApproval.value = PendingPairApproval(
                     hostName = msg.hostName,
                     verifyCode = localCode,
-                    timeoutSec = msg.timeoutSec,
+                    timeoutSec = safeTimeout,
                 )
                 _status.value = TransportStatus(
                     mode = mode,
@@ -734,16 +799,19 @@ class WifiUdpTransport(
                     label = "Approve on ${msg.hostName}",
                     detail = "Code $localCode • Click Allow on PC",
                 )
-                log("Wi-Fi awaiting PC approval on ${msg.hostName} (code=$localCode)")
+                log("Wi-Fi awaiting PC approval on ${msg.hostName}")
             }
             is WireMessage.PairRejected -> {
+                val sessionEstablished = cryptoSession?.isEstablished() == true
                 _pendingApproval.value = null
                 wantConnected = false
                 val blocked = msg.reason.equals("blocked", ignoreCase = true)
                 val revoked = msg.reason.equals("revoked", ignoreCase = true)
-                if ((blocked || revoked) && lastSentAuthToken) {
+                if ((blocked || revoked) && lastSentAuthToken && sessionEstablished) {
                     onAuthTokenInvalidated(targetHostId, targetHostRaw)
                 }
+                lastSentAuthToken = false
+                lastSentPin = false
                 _status.value = TransportStatus(
                     mode = mode,
                     state = LinkState.ERROR,
@@ -763,105 +831,40 @@ class WifiUdpTransport(
             }
             is WireMessage.Welcome -> {
                 _pendingApproval.value = null
+                val session = cryptoSession
+                if (session == null || !session.isEstablished()) {
+                    log("Wi-Fi rejected Welcome before ECDH session established")
+                    failClosed("Encryption required", "${msg.hostName} skipped ECDH key exchange")
+                    return
+                }
                 if (!msg.pinOk) {
                     if (lastSentAuthToken && !lastSentPin) {
-                        onAuthTokenInvalidated(msg.hostId ?: targetHostId, targetHostRaw)
+                        onAuthTokenInvalidated(targetHostId, targetHostRaw)
                     }
+                    lastSentAuthToken = false
+                    lastSentPin = false
                     log("Wi-Fi welcome rejected: invalid PIN/token")
-                    wantConnected = false
-                    _status.value = TransportStatus(
-                        mode = mode,
-                        state = LinkState.ERROR,
-                        label = "Wrong PIN",
-                        detail = "${msg.hostName} rejected the pairing PIN.",
-                    )
-                    stopLoopsOnly()
+                    failClosed("Wrong PIN", "${msg.hostName} rejected the pairing PIN.")
                     return
                 }
 
-                // TOFU / QR fingerprint pinning check (fail-closed if host omits fp when pinned)
-                val expectedFp = expectedFingerprintProvider(msg.hostId, targetHostRaw)?.trim().orEmpty()
+                // TOFU check using ONLY caller-expected hostId or target IP (never attacker msg.hostId!).
+                val expectedFp = expectedFingerprintProvider(targetHostId, targetHostRaw)?.trim().orEmpty()
                 val serverFp = msg.fp?.trim().orEmpty()
                 if (expectedFp.isNotEmpty() && (serverFp.isEmpty() || !expectedFp.equals(serverFp, ignoreCase = true))) {
-                    log("Wi-Fi TOFU fingerprint mismatch! expected=$expectedFp got=${serverFp.ifEmpty { "<missing>" }}")
-                    wantConnected = false
-                    _status.value = TransportStatus(
-                        mode = mode,
-                        state = LinkState.ERROR,
-                        label = "Fingerprint mismatch",
-                        detail = "Expected $expectedFp, host sent ${serverFp.ifEmpty { "none" }}",
-                    )
-                    stopLoopsOnly()
+                    log("Wi-Fi TOFU fingerprint mismatch in Welcome")
+                    failClosed("Fingerprint mismatch", "Host fingerprint changed — re-pair required")
                     return
                 }
-
-                var encrypted = false
-                val session = cryptoSession
-                if (!msg.pubKey.isNullOrBlank()) {
-                    if (session != null) {
-                        val fpToCheck = expectedFp.ifEmpty { serverFp }
-                        val sigValid = !msg.idPubKey.isNullOrBlank() &&
-                            !msg.ecdhSig.isNullOrBlank() &&
-                            FlipPadCryptoSession.verifyEcdhTranscript(
-                                identityPubKeySpkiB64 = msg.idPubKey,
-                                expectedFingerprint = fpToCheck,
-                                hostId = msg.hostId.orEmpty(),
-                                clientPubKey = session.publicKeySpkiB64,
-                                serverPubKey = msg.pubKey,
-                                sigB64 = msg.ecdhSig,
-                            )
-                        if (!sigValid) {
-                            log("Wi-Fi ECDH transcript signature missing or INVALID (possible MITM)!")
-                            wantConnected = false
-                            cryptoSession = null
-                            _status.value = TransportStatus(
-                                mode = mode,
-                                state = LinkState.ERROR,
-                                label = "Signature invalid",
-                                detail = "Host ECDH key signature could not be verified.",
-                            )
-                            stopLoopsOnly()
-                            return
-                        }
-                        val ecdhOk = runCatching {
-                            session.establishFromPeerSpkiB64(msg.pubKey)
-                            session.isEstablished()
-                        }.onFailure { err ->
-                            log("Wi-Fi ECDH setup failed: ${err.message ?: err.javaClass.simpleName}")
-                        }.getOrDefault(false)
-                        if (!ecdhOk) {
-                            wantConnected = false
-                            cryptoSession = null
-                            _status.value = TransportStatus(
-                                mode = mode,
-                                state = LinkState.ERROR,
-                                label = "Encryption failed",
-                                detail = "Could not establish P-256 session key.",
-                            )
-                            stopLoopsOnly()
-                            return
-                        }
-                        encrypted = true
-                    }
-                } else if (session != null) {
-                    // Fail closed when client requested ECDH (or peer is pinned) and host omitted pubKey
-                    log("Wi-Fi Welcome missing ECDH pubKey — failing closed (refusing unencrypted session)")
-                    wantConnected = false
-                    cryptoSession = null
-                    _status.value = TransportStatus(
-                        mode = mode,
-                        state = LinkState.ERROR,
-                        label = "Encryption required",
-                        detail = "${msg.hostName} did not complete ECDH key exchange.",
-                    )
-                    stopLoopsOnly()
-                    return
-                }
+                lastSentAuthToken = false
+                lastSentPin = false
+                pendingPhase2Auth = false
+                val encrypted = true
 
                 connectedHostName = msg.hostName
                 val detail = buildString {
                     append(msg.os.uppercase())
-                    if (encrypted) append(" • E2E")
+                    append(" • E2E")
                     if (!msg.vigem) append(" • KB-gamepad")
                     if (!msg.tailscaleIp.isNullOrBlank()) append(" • TS ${msg.tailscaleIp}")
                 }
@@ -937,12 +940,43 @@ class WifiUdpTransport(
         }
     }
 
+    private fun failClosed(label: String, detail: String) {
+        wantConnected = false
+        pendingPhase2Auth = false
+        cryptoSession = null
+        _status.value = TransportStatus(
+            mode = mode,
+            state = LinkState.ERROR,
+            label = label,
+            detail = detail,
+        )
+        stopLoopsOnly()
+    }
+
     private fun sendHello() {
+        // Phase 1 (plaintext): send ONLY proto, name, and ephemeral pubKey — NO pin, authToken, deviceId, or rotateToken!
         lastHelloSentMs.set(nowMs())
-        val pin = pinProvider().trim().ifEmpty { null }
+        val session = cryptoSession ?: run {
+            failClosed("Crypto error", "Cannot send handshake without session key")
+            return
+        }
+        lastSentAuthToken = false
+        lastSentPin = false
         val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "FlipPad-Android"
-        val session = cryptoSession
+        sendMessageAsync(
+            WireMessage.Hello(
+                name = deviceName,
+                proto = WireMessage.PROTOCOL_VERSION,
+                pubKey = session.publicKeySpkiB64,
+            )
+        )
+    }
+
+    private fun sendPhase2Auth(session: FlipPadCryptoSession) {
+        // Phase 2 (strictly encrypted inside {t:"enc"}): send deviceId, pin, authToken, rotateToken.
+        val pin = pinProvider().trim().ifEmpty { null }
         val savedToken = authTokenProvider(targetHostId, targetHostRaw)?.takeIf { it.isNotBlank() }
+        val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "FlipPad-Android"
         lastSentAuthToken = savedToken != null
         lastSentPin = pin != null
         sendMessageAsync(
@@ -952,8 +986,7 @@ class WifiUdpTransport(
                 pin = pin,
                 deviceId = deviceIdProvider().takeIf { it.isNotBlank() },
                 authToken = savedToken,
-                pubKey = session?.publicKeySpkiB64,
-                fp = session?.fingerprint,
+                fp = session.fingerprint,
                 rotateToken = savedToken != null,
             )
         )
@@ -993,10 +1026,12 @@ class WifiUdpTransport(
         if (sock.isClosed) return
         synchronized(txLock) {
             try {
-                val isHandshake = msg is WireMessage.Hello || msg is WireMessage.Discover
-                val bytes = if (!isHandshake && session != null) {
-                    if (!session.isEstablished()) {
-                        // Never leak plaintext input frames while ECDH rekey is in progress
+                val isPhase1Hello = msg is WireMessage.Hello &&
+                    msg.pin == null && msg.authToken == null && msg.deviceId == null && !msg.rotateToken && !msg.pubKey.isNullOrBlank()
+                val isDiscover = msg is WireMessage.Discover
+                val bytes = if (!isPhase1Hello && !isDiscover) {
+                    // Fail CLOSED: never emit plaintext outside Phase-1 hello/discover!
+                    if (session == null || !session.isEstablished()) {
                         return
                     }
                     val encEnvelope = session.encryptJson(WireCodec.encodeJson(msg))
@@ -1226,6 +1261,7 @@ class WifiUdpTransport(
                 override fun onAvailable(network: Network) {
                     if (!wantConnected) return
                     val now = nowMs()
+                    if (rateLimitedUntilMs.get() > now) return
                     val curState = _status.value.state
                     val isStale = now - lastRxMs.get() > STALE_TIMEOUT_MS
                     val handshakeInFlight = curState == LinkState.CONNECTING &&
@@ -1236,7 +1272,9 @@ class WifiUdpTransport(
                         val savedHostId = targetHostId
                         scope.launch {
                             delay(500L)
-                            if (wantConnected) connect(savedTarget, expectedHostId = savedHostId)
+                            if (wantConnected && lastRequestedTarget == savedTarget && targetHostId == savedHostId && rateLimitedUntilMs.get() <= nowMs()) {
+                                connect(savedTarget, expectedHostId = savedHostId)
+                            }
                         }
                     }
                 }

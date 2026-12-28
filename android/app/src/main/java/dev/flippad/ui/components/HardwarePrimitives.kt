@@ -57,12 +57,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -88,9 +92,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import kotlin.math.hypot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -710,14 +718,25 @@ fun CeramicRotaryDial(
     val reducedMotion = LocalReducedMotion.current
     val sweepPx = remember(density) { with(density) { 180.dp.toPx() } }
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(1e-5f)
-    val rawNorm = ((value - valueRange.start) / span).coerceIn(0f, 1f)
-    val latestValue by rememberUpdatedState(value)
+    val safeValue = if (value.isFinite()) {
+        value.coerceIn(valueRange.start, valueRange.endInclusive)
+    } else {
+        (defaultValue ?: valueRange.start).coerceIn(valueRange.start, valueRange.endInclusive)
+    }
+    val rawNorm = ((safeValue - valueRange.start) / span).coerceIn(0f, 1f)
+    val latestValue by rememberUpdatedState(safeValue)
     val latestOnChange by rememberUpdatedState(onValueChange)
     val latestDefault by rememberUpdatedState(defaultValue)
     val latestHaptics by rememberUpdatedState(hapticsEnabled)
 
-    var lastDetent by remember { mutableStateOf((rawNorm * (detents - 1)).roundToInt()) }
+    var lastDetent by remember { mutableIntStateOf((rawNorm * (detents - 1)).roundToInt()) }
     var isDragging by remember { mutableStateOf(false) }
+
+    LaunchedEffect(rawNorm, isDragging, detents) {
+        if (!isDragging) {
+            lastDetent = (rawNorm * (detents - 1)).roundToInt()
+        }
+    }
 
     val targetDeg = -135f + rawNorm * 270f
     val animDeg by animateFloatAsState(
@@ -732,10 +751,21 @@ fun CeramicRotaryDial(
             .semantics {
                 contentDescription = label
                 stateDescription = valueText
+                progressBarRangeInfo = ProgressBarRangeInfo(safeValue, valueRange, (detents - 2).coerceAtLeast(0))
                 setProgress { target ->
+                    if (!target.isFinite()) return@setProgress false
                     val clamped = target.coerceIn(valueRange.start, valueRange.endInclusive)
                     latestOnChange(clamped)
                     true
+                }
+                if (defaultValue != null) {
+                    customActions = listOf(
+                        CustomAccessibilityAction("Reset to default") {
+                            val def = defaultValue.coerceIn(valueRange.start, valueRange.endInclusive)
+                            latestOnChange(def)
+                            true
+                        },
+                    )
                 }
             },
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1019,6 +1049,7 @@ fun SteelFootswitch(
     showLed: Boolean = true,
 ) {
     val view = LocalView.current
+    val scope = rememberCoroutineScope()
     val reducedMotion = LocalReducedMotion.current
     val interactionSource = remember { MutableInteractionSource() }
     val clickedPressed by interactionSource.collectIsPressedAsState()
@@ -1044,6 +1075,15 @@ fun SteelFootswitch(
             .semantics {
                 role = Role.Button
                 contentDescription = label
+                if (holdMode) {
+                    onClick(label = "Press $label") {
+                        scope.launch {
+                            latestOnPress(true)
+                            try { delay(60L) } finally { latestOnPress(false) }
+                        }
+                        true
+                    }
+                }
             },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -1068,6 +1108,12 @@ fun SteelFootswitch(
                     try {
                         while (true) {
                             val event = awaitPointerEvent()
+                            if (event.type == androidx.compose.ui.input.pointer.PointerEventType.Exit ||
+                                event.changes.any { it.id == pid && it.isConsumed }
+                            ) {
+                                event.changes.forEach { it.consume() }
+                                break
+                            }
                             val change = event.changes.firstOrNull { it.id == pid } ?: break
                             if (change.changedToUpIgnoreConsumed() || !change.pressed) {
                                 change.consume()
@@ -1311,13 +1357,11 @@ fun TactileButton(
 
     Box(
         modifier = modifier
-            .then(if (useExplicitHeight) Modifier.height(height) else Modifier)
+            .then(if (useExplicitHeight) Modifier.heightIn(min = height) else Modifier)
             .semantics {
                 role = Role.Button
                 if (contentDescriptionOverride != null) {
                     contentDescription = contentDescriptionOverride
-                } else if (label.isNotEmpty()) {
-                    contentDescription = label
                 }
             }
             .graphicsLayer {
@@ -1430,7 +1474,7 @@ fun SegmentedHardwareTabs(
     val view = LocalView.current
     Row(
         modifier = modifier
-            .height(height)
+            .heightIn(min = height)
             .clip(RoundedCornerShape(8.dp))
             .background(FlipPadColors.CeramicWell)
             .border(1.dp, FlipPadColors.HairlineRule, RoundedCornerShape(8.dp))
@@ -1502,6 +1546,7 @@ fun TopHardwareBar(
         FlipPadColors.StatusOkCeramic -> FlipPadColors.StatusOkOled
         FlipPadColors.StatusErrCeramic -> FlipPadColors.StatusErrOled
         FlipPadColors.StatusWarnCeramic, FlipPadColors.AmberInkCeramic -> FlipPadColors.OledAmber
+        FlipPadColors.InkMuted -> FlipPadColors.OledMicro
         else -> statusColor
     }
 
@@ -1567,8 +1612,12 @@ fun TopHardwareBar(
             ) {
                 Row(
                     modifier = Modifier
-                        .heightIn(min = 38.dp)
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(5.dp))
+                        .semantics {
+                            role = Role.Button
+                            contentDescription = "Connection: $transportShort${rttMs?.let { ", $it ms" }.orEmpty()}. Open Link settings."
+                        }
                         .clickable(role = Role.Button, onClick = onTransportClick)
                         .padding(horizontal = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1577,19 +1626,19 @@ fun TopHardwareBar(
                     OledBracketBox(
                         text = if (rttMs != null) "$transportShort ${rttMs}ms" else transportShort,
                         textColor = if (rttMs != null) FlipPadColors.OledInk else FlipPadColors.OledInkSecondary,
-                        strokeColor = oledStatusTint.copy(alpha = 0.72f),
+                        strokeColor = oledStatusTint.copy(alpha = 0.85f),
                     )
                 }
 
                 if (onSettingsClick != null) {
                     Box(
                         modifier = Modifier
-                            .size(38.dp)
+                            .size(44.dp)
                             .clip(RoundedCornerShape(6.dp))
                             .background(if (settingsOpen) FlipPadColors.LedAmberCore.copy(alpha = 0.22f) else Color.Transparent)
                             .border(
                                 1.dp,
-                                if (settingsOpen) FlipPadColors.OledAmber else FlipPadColors.OledStroke.copy(alpha = 0.45f),
+                                if (settingsOpen) FlipPadColors.OledAmber else FlipPadColors.OledStroke,
                                 RoundedCornerShape(6.dp),
                             )
                             .semantics {
@@ -1602,7 +1651,7 @@ fun TopHardwareBar(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Settings,
-                            contentDescription = "Settings",
+                            contentDescription = null,
                             tint = if (settingsOpen) FlipPadColors.OledAmber else FlipPadColors.OledInkSecondary,
                             modifier = Modifier.size(18.dp),
                         )
@@ -1611,20 +1660,26 @@ fun TopHardwareBar(
 
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(44.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .background(if (oledDimActive) FlipPadColors.LedAmberCore.copy(alpha = 0.22f) else Color.Transparent)
                         .border(
                             1.dp,
-                            if (oledDimActive) FlipPadColors.OledAmber else FlipPadColors.OledStroke.copy(alpha = 0.45f),
+                            if (oledDimActive) FlipPadColors.OledAmber else FlipPadColors.OledStroke,
                             RoundedCornerShape(6.dp),
                         )
+                        .semantics {
+                            role = Role.Button
+                            contentDescription = "OLED dim mode"
+                            selected = oledDimActive
+                            stateDescription = if (oledDimActive) "On" else "Off"
+                        }
                         .clickable(role = Role.Button, onClick = onOledToggle),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.DarkMode,
-                        contentDescription = "OLED dim toggle",
+                        contentDescription = null,
                         tint = if (oledDimActive) FlipPadColors.OledAmber else FlipPadColors.OledInkSecondary,
                         modifier = Modifier.size(18.dp),
                     )
@@ -1684,7 +1739,7 @@ fun BottomHardwareNav(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(54.dp),
+                .heightIn(min = 54.dp),
         ) {
             // Subtle silkscreen routing line linking the 5 switches
             Box(
@@ -1697,7 +1752,7 @@ fun BottomHardwareNav(
             )
 
             Row(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 FlipPadTab.entries.forEach { tab ->
@@ -1706,7 +1761,7 @@ fun BottomHardwareNav(
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxHeight()
+                            .heightIn(min = 54.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .semantics {
                                 role = Role.Tab
@@ -1735,7 +1790,7 @@ fun BottomHardwareNav(
                         ) {
                             Icon(
                                 imageVector = tab.icon,
-                                contentDescription = tab.label,
+                                contentDescription = null,
                                 tint = tint,
                                 modifier = Modifier.size(16.dp),
                             )
@@ -1802,7 +1857,7 @@ fun OledDimOverlay(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
-    val doubleTapSlopPx = remember(density) { with(density) { 24.dp.toPx() } }
+    val doubleTapSlopPx = remember(density) { with(density) { 48.dp.toPx() } }
     val latestOnWake by rememberUpdatedState(onWake)
 
     Box(
@@ -1810,7 +1865,7 @@ fun OledDimOverlay(
             .fillMaxSize()
             .background(FlipPadColors.OledDimScrim)
             .semantics {
-                contentDescription = "OLED dim mode active. Double tap to wake."
+                contentDescription = "OLED dim mode active. Double tap anywhere, hold, or press Back to wake."
                 onClick(label = "Wake screen") {
                     latestOnWake()
                     true
@@ -1842,9 +1897,12 @@ fun OledDimOverlay(
                         if (pressed.isEmpty()) {
                             val upMs = event.changes.firstOrNull()?.uptimeMillis ?: downMs
                             val dur = upMs - downMs
-                            if (!multiTouch && dur < 260L && maxTravel < doubleTapSlopPx) {
+                            if (!multiTouch && maxTravel < doubleTapSlopPx && dur >= 900L) {
+                                lastTapUpMs = 0L
+                                latestOnWake()
+                            } else if (!multiTouch && dur < 350L && maxTravel < doubleTapSlopPx) {
                                 if (lastTapUpMs > 0L &&
-                                    upMs - lastTapUpMs <= 320L &&
+                                    upMs - lastTapUpMs <= 450L &&
                                     hypot(downPos.x - lastTapPos.x, downPos.y - lastTapPos.y) < doubleTapSlopPx
                                 ) {
                                     lastTapUpMs = 0L
@@ -1874,8 +1932,8 @@ fun OledDimOverlay(
                 letterSpacing = 0.6.sp,
             )
             Text(
-                text = "oled dim  •  double-tap to wake",
-                color = FlipPadColors.OledMicro.copy(alpha = 0.5f),
+                text = "oled dim  •  double-tap, hold, or Back to wake",
+                color = FlipPadColors.OledMicro.copy(alpha = 0.85f),
                 fontFamily = HankenGroteskFamily,
                 fontSize = 11.sp,
                 letterSpacing = 0.3.sp,
@@ -1899,6 +1957,13 @@ fun OledDotProgressBar(
         modifier = modifier
             .fillMaxWidth()
             .height(14.dp)
+            .semantics {
+                if (clamped != null) {
+                    progressBarRangeInfo = ProgressBarRangeInfo(clamped, 0f..1f)
+                } else {
+                    progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
+                }
+            }
             .clip(RoundedCornerShape(4.dp))
             .background(FlipPadColors.OledVoid)
             .border(1.dp, FlipPadColors.ChassisChannel, RoundedCornerShape(4.dp))

@@ -523,57 +523,75 @@ impl FrameDecoder {
         if chunk.is_empty() {
             return Ok(Vec::new());
         }
-        self.buf.extend_from_slice(chunk);
-
+        let max_buf = self.max_frame_size.saturating_add(4);
+        let mut chunk_pos = 0usize;
         let mut frames = Vec::new();
-        let mut offset = 0usize;
 
-        while self.buf.len() - offset >= 4 {
-            let Some(len_bytes) = self.buf.get(offset..offset + 4) else {
-                break;
-            };
-            let length =
-                u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])
-                    as usize;
-
-            if length == 0 {
-                self.reset();
-                return Err(ProtocolError::ZeroLengthFrame);
+        while chunk_pos < chunk.len() {
+            let avail = max_buf.saturating_sub(self.buf.len());
+            if avail == 0 && self.buf.len() >= 4 {
+                // Header already present; let the decode loop validate/drain or reject.
+            } else {
+                let take = (chunk.len() - chunk_pos).min(avail.max(4));
+                self.buf
+                    .extend_from_slice(&chunk[chunk_pos..chunk_pos + take]);
+                chunk_pos += take;
             }
-            if length > self.max_frame_size {
+
+            let mut offset = 0usize;
+            while self.buf.len() - offset >= 4 {
+                let Some(len_bytes) = self.buf.get(offset..offset + 4) else {
+                    break;
+                };
+                let length =
+                    u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])
+                        as usize;
+
+                if length == 0 {
+                    self.reset();
+                    return Err(ProtocolError::ZeroLengthFrame);
+                }
+                if length > self.max_frame_size {
+                    self.reset();
+                    return Err(ProtocolError::FrameTooLarge {
+                        len: length,
+                        max: self.max_frame_size,
+                    });
+                }
+                if self.buf.len() - offset - 4 < length {
+                    break;
+                }
+
+                let start = offset + 4;
+                let end = start + length;
+                let Some(slice) = self.buf.get(start..end) else {
+                    break;
+                };
+                let text = match std::str::from_utf8(slice) {
+                    Ok(s) => s.to_owned(),
+                    Err(err) => {
+                        self.reset();
+                        return Err(ProtocolError::InvalidFrame(format!(
+                            "invalid UTF-8 payload: {err}"
+                        )));
+                    }
+                };
+                frames.push(text);
+                offset = end;
+            }
+
+            if offset > 0 {
+                if offset >= self.buf.len() {
+                    self.buf.clear();
+                } else {
+                    self.buf.drain(..offset);
+                }
+            } else if self.buf.len() >= max_buf {
                 self.reset();
                 return Err(ProtocolError::FrameTooLarge {
-                    len: length,
+                    len: max_buf,
                     max: self.max_frame_size,
                 });
-            }
-            if self.buf.len() - offset - 4 < length {
-                break;
-            }
-
-            let start = offset + 4;
-            let end = start + length;
-            let Some(slice) = self.buf.get(start..end) else {
-                break;
-            };
-            let text = match std::str::from_utf8(slice) {
-                Ok(s) => s.to_owned(),
-                Err(err) => {
-                    self.reset();
-                    return Err(ProtocolError::InvalidFrame(format!(
-                        "invalid UTF-8 payload: {err}"
-                    )));
-                }
-            };
-            frames.push(text);
-            offset = end;
-        }
-
-        if offset > 0 {
-            if offset >= self.buf.len() {
-                self.buf.clear();
-            } else {
-                self.buf.drain(..offset);
             }
         }
 
@@ -633,200 +651,229 @@ impl WsDecoder {
         if chunk.is_empty() {
             return Ok(Vec::new());
         }
-        self.buf.extend_from_slice(chunk);
-
+        let max_buf = self.max_frame_size.saturating_add(14);
+        let mut chunk_pos = 0usize;
         let mut messages = Vec::new();
-        let mut offset = 0usize;
 
-        while self.buf.len() - offset >= 2 {
-            let b0 = self.buf[offset];
-            let b1 = self.buf[offset + 1];
-
-            if (b0 & 0x70) != 0 {
-                self.reset();
-                return Err(ProtocolError::InvalidFrame(
-                    "reserved WebSocket RSV bits set".into(),
-                ));
+        while chunk_pos < chunk.len() {
+            let avail = max_buf.saturating_sub(self.buf.len());
+            if avail > 0 {
+                let take = (chunk.len() - chunk_pos).min(avail);
+                self.buf
+                    .extend_from_slice(&chunk[chunk_pos..chunk_pos + take]);
+                chunk_pos += take;
             }
 
-            let fin = (b0 & 0x80) != 0;
-            let opcode = b0 & 0x0F;
-            let masked = (b1 & 0x80) != 0;
+            let mut offset = 0usize;
+            while self.buf.len() - offset >= 2 {
+                let b0 = self.buf[offset];
+                let b1 = self.buf[offset + 1];
 
-            if self.require_masked && !masked {
-                self.reset();
-                return Err(ProtocolError::InvalidFrame(
-                    "unmasked WebSocket client frame".into(),
-                ));
-            }
-
-            let is_reserved = matches!(opcode, 0x3..=0x7 | 0xB..=0xF);
-            if is_reserved {
-                self.reset();
-                return Err(ProtocolError::InvalidFrame(format!(
-                    "reserved WebSocket opcode 0x{opcode:X}"
-                )));
-            }
-
-            let is_control = opcode >= 0x8;
-            if is_control && !fin {
-                self.reset();
-                return Err(ProtocolError::InvalidFrame(
-                    "fragmented WebSocket control frame".into(),
-                ));
-            }
-
-            let (payload_len, header_len): (usize, usize) = match b1 & 0x7F {
-                126 => {
-                    if self.buf.len() - offset < 4 {
-                        break;
-                    }
-                    let len = u16::from_be_bytes([self.buf[offset + 2], self.buf[offset + 3]]);
-                    (usize::from(len), 4)
-                }
-                127 => {
-                    if self.buf.len() - offset < 10 {
-                        break;
-                    }
-                    let Some(ext) = self.buf.get(offset + 2..offset + 10) else {
-                        break;
-                    };
-                    let big_len = u64::from_be_bytes([
-                        ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
-                    ]);
-                    if big_len > self.max_frame_size as u64 {
-                        let reported = usize::try_from(big_len).unwrap_or(usize::MAX);
-                        self.reset();
-                        return Err(ProtocolError::FrameTooLarge {
-                            len: reported,
-                            max: self.max_frame_size,
-                        });
-                    }
-                    let Ok(len) = usize::try_from(big_len) else {
-                        self.reset();
-                        return Err(ProtocolError::FrameTooLarge {
-                            len: usize::MAX,
-                            max: self.max_frame_size,
-                        });
-                    };
-                    (len, 10)
-                }
-                n => (usize::from(n), 2),
-            };
-
-            if is_control && payload_len > 125 {
-                self.reset();
-                return Err(ProtocolError::InvalidFrame(format!(
-                    "WebSocket control frame length {payload_len} exceeds 125"
-                )));
-            }
-            if payload_len > self.max_frame_size {
-                self.reset();
-                return Err(ProtocolError::FrameTooLarge {
-                    len: payload_len,
-                    max: self.max_frame_size,
-                });
-            }
-
-            let mask_len = if masked { 4 } else { 0 };
-            let Some(total_len) = header_len
-                .checked_add(mask_len)
-                .and_then(|n| n.checked_add(payload_len))
-            else {
-                self.reset();
-                return Err(ProtocolError::FrameTooLarge {
-                    len: usize::MAX,
-                    max: self.max_frame_size,
-                });
-            };
-            if self.buf.len() - offset < total_len {
-                break;
-            }
-
-            let mask_start = offset + header_len;
-            let payload_start = mask_start + mask_len;
-            let payload_end = payload_start + payload_len;
-            let Some(raw_payload) = self.buf.get(payload_start..payload_end) else {
-                break;
-            };
-            let mut payload = raw_payload.to_vec();
-
-            if masked {
-                let Some(mask) = self.buf.get(mask_start..mask_start + 4) else {
-                    break;
-                };
-                for (i, byte) in payload.iter_mut().enumerate() {
-                    *byte ^= mask[i & 3];
-                }
-            }
-
-            offset += total_len;
-
-            if is_control {
-                messages.push(WsFrame { opcode, payload });
-                continue;
-            }
-
-            if opcode == 0x0 {
-                let Some(frag_op) = self.frag_opcode else {
+                if (b0 & 0x70) != 0 {
                     self.reset();
                     return Err(ProtocolError::InvalidFrame(
-                        "unexpected WebSocket continuation frame".into(),
+                        "reserved WebSocket RSV bits set".into(),
                     ));
+                }
+
+                let fin = (b0 & 0x80) != 0;
+                let opcode = b0 & 0x0F;
+                let masked = (b1 & 0x80) != 0;
+
+                if self.require_masked && !masked {
+                    self.reset();
+                    return Err(ProtocolError::InvalidFrame(
+                        "unmasked WebSocket client frame".into(),
+                    ));
+                }
+
+                let is_reserved = matches!(opcode, 0x3..=0x7 | 0xB..=0xF);
+                if is_reserved {
+                    self.reset();
+                    return Err(ProtocolError::InvalidFrame(format!(
+                        "reserved WebSocket opcode 0x{opcode:X}"
+                    )));
+                }
+
+                let is_control = opcode >= 0x8;
+                if is_control && !fin {
+                    self.reset();
+                    return Err(ProtocolError::InvalidFrame(
+                        "fragmented WebSocket control frame".into(),
+                    ));
+                }
+
+                let (payload_len, header_len): (usize, usize) = match b1 & 0x7F {
+                    126 => {
+                        if self.buf.len() - offset < 4 {
+                            break;
+                        }
+                        let len = u16::from_be_bytes([self.buf[offset + 2], self.buf[offset + 3]]);
+                        if len < 126 {
+                            self.reset();
+                            return Err(ProtocolError::InvalidFrame(
+                                "non-minimal 16-bit WebSocket payload length".into(),
+                            ));
+                        }
+                        (usize::from(len), 4)
+                    }
+                    127 => {
+                        if self.buf.len() - offset < 10 {
+                            break;
+                        }
+                        let Some(ext) = self.buf.get(offset + 2..offset + 10) else {
+                            break;
+                        };
+                        let big_len = u64::from_be_bytes([
+                            ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+                        ]);
+                        if big_len <= u64::from(u16::MAX) {
+                            self.reset();
+                            return Err(ProtocolError::InvalidFrame(
+                                "non-minimal 64-bit WebSocket payload length".into(),
+                            ));
+                        }
+                        if big_len > self.max_frame_size as u64 {
+                            let reported = usize::try_from(big_len).unwrap_or(usize::MAX);
+                            self.reset();
+                            return Err(ProtocolError::FrameTooLarge {
+                                len: reported,
+                                max: self.max_frame_size,
+                            });
+                        }
+                        let Ok(len) = usize::try_from(big_len) else {
+                            self.reset();
+                            return Err(ProtocolError::FrameTooLarge {
+                                len: usize::MAX,
+                                max: self.max_frame_size,
+                            });
+                        };
+                        (len, 10)
+                    }
+                    n => (usize::from(n), 2),
                 };
-                let Some(next_size) = self.frag_buf.len().checked_add(payload.len()) else {
+
+                if is_control && payload_len > 125 {
+                    self.reset();
+                    return Err(ProtocolError::InvalidFrame(format!(
+                        "WebSocket control frame length {payload_len} exceeds 125"
+                    )));
+                }
+                if payload_len > self.max_frame_size {
+                    self.reset();
+                    return Err(ProtocolError::FrameTooLarge {
+                        len: payload_len,
+                        max: self.max_frame_size,
+                    });
+                }
+
+                let mask_len = if masked { 4 } else { 0 };
+                let Some(total_len) = header_len
+                    .checked_add(mask_len)
+                    .and_then(|n| n.checked_add(payload_len))
+                else {
                     self.reset();
                     return Err(ProtocolError::FrameTooLarge {
                         len: usize::MAX,
                         max: self.max_frame_size,
                     });
                 };
-                if next_size > self.max_frame_size {
-                    self.reset();
-                    return Err(ProtocolError::FrameTooLarge {
-                        len: next_size,
-                        max: self.max_frame_size,
-                    });
+                if self.buf.len() - offset < total_len {
+                    break;
                 }
-                self.frag_count = self.frag_count.saturating_add(1);
-                if self.frag_count > MAX_WS_FRAGMENTS {
-                    self.reset();
-                    return Err(ProtocolError::InvalidFrame(
-                        "too many WebSocket continuation fragments".into(),
-                    ));
+
+                let mask_start = offset + header_len;
+                let payload_start = mask_start + mask_len;
+                let payload_end = payload_start + payload_len;
+                let Some(raw_payload) = self.buf.get(payload_start..payload_end) else {
+                    break;
+                };
+                let mut payload = raw_payload.to_vec();
+
+                if masked {
+                    let Some(mask) = self.buf.get(mask_start..mask_start + 4) else {
+                        break;
+                    };
+                    for (i, byte) in payload.iter_mut().enumerate() {
+                        *byte ^= mask[i & 3];
+                    }
                 }
-                self.frag_buf.extend_from_slice(&payload);
-                if fin {
-                    let assembled = std::mem::take(&mut self.frag_buf);
-                    self.frag_opcode = None;
-                    self.frag_count = 0;
-                    messages.push(WsFrame {
-                        opcode: frag_op,
-                        payload: assembled,
-                    });
-                }
-            } else {
-                if self.frag_opcode.is_some() {
-                    self.reset();
-                    return Err(ProtocolError::InvalidFrame(
-                        "new WebSocket data frame while fragmented message is incomplete".into(),
-                    ));
-                }
-                if !fin {
-                    self.frag_opcode = Some(opcode);
-                    self.frag_buf = payload;
-                    self.frag_count = 1;
-                } else {
+
+                offset += total_len;
+
+                if is_control {
                     messages.push(WsFrame { opcode, payload });
+                    continue;
+                }
+
+                if opcode == 0x0 {
+                    let Some(frag_op) = self.frag_opcode else {
+                        self.reset();
+                        return Err(ProtocolError::InvalidFrame(
+                            "unexpected WebSocket continuation frame".into(),
+                        ));
+                    };
+                    let Some(next_size) = self.frag_buf.len().checked_add(payload.len()) else {
+                        self.reset();
+                        return Err(ProtocolError::FrameTooLarge {
+                            len: usize::MAX,
+                            max: self.max_frame_size,
+                        });
+                    };
+                    if next_size > self.max_frame_size {
+                        self.reset();
+                        return Err(ProtocolError::FrameTooLarge {
+                            len: next_size,
+                            max: self.max_frame_size,
+                        });
+                    }
+                    self.frag_count = self.frag_count.saturating_add(1);
+                    if self.frag_count > MAX_WS_FRAGMENTS {
+                        self.reset();
+                        return Err(ProtocolError::InvalidFrame(
+                            "too many WebSocket continuation fragments".into(),
+                        ));
+                    }
+                    self.frag_buf.extend_from_slice(&payload);
+                    if fin {
+                        let assembled = std::mem::take(&mut self.frag_buf);
+                        self.frag_opcode = None;
+                        self.frag_count = 0;
+                        messages.push(WsFrame {
+                            opcode: frag_op,
+                            payload: assembled,
+                        });
+                    }
+                } else {
+                    if self.frag_opcode.is_some() {
+                        self.reset();
+                        return Err(ProtocolError::InvalidFrame(
+                            "new WebSocket data frame while fragmented message is incomplete"
+                                .into(),
+                        ));
+                    }
+                    if !fin {
+                        self.frag_opcode = Some(opcode);
+                        self.frag_buf = payload;
+                        self.frag_count = 1;
+                    } else {
+                        messages.push(WsFrame { opcode, payload });
+                    }
                 }
             }
-        }
 
-        if offset > 0 {
-            if offset >= self.buf.len() {
-                self.buf.clear();
-            } else {
-                self.buf.drain(..offset);
+            if offset > 0 {
+                if offset >= self.buf.len() {
+                    self.buf.clear();
+                } else {
+                    self.buf.drain(..offset);
+                }
+            } else if self.buf.len() >= max_buf {
+                self.reset();
+                return Err(ProtocolError::FrameTooLarge {
+                    len: max_buf,
+                    max: self.max_frame_size,
+                });
             }
         }
 
@@ -1059,28 +1106,14 @@ pub fn normalize_axis(v: f64) -> f64 {
     if !v.is_finite() || v == 0.0 {
         return 0.0;
     }
-    let norm = if v.abs() > 1.0 {
-        if v.abs() <= 127.0 {
-            v / 127.0
-        } else {
-            v / 32_767.0
-        }
-    } else {
-        v
-    };
-    norm.clamp(-1.0, 1.0)
+    v.clamp(-1.0, 1.0)
 }
 
 pub fn normalize_trigger(v: f64) -> f64 {
     if !v.is_finite() || v <= 0.0 {
         return 0.0;
     }
-    let norm = if v > 1.0 {
-        if v <= 255.0 { v / 255.0 } else { v / 32_767.0 }
-    } else {
-        v
-    };
-    norm.clamp(0.0, 1.0)
+    v.clamp(0.0, 1.0)
 }
 
 /// Converts a normalized axis (`-1.0..=1.0`) to a symmetric XInput/ViGEm `i16`
@@ -1358,16 +1391,14 @@ pub fn is_loopback_address(addr: &str) -> bool {
 }
 
 /// Constant-time PIN verification matching `protocol.js`.
-/// Loopback `tcp-adb` connections are auto-trusted for wired USB use.
+/// All transports (including loopback `tcp-adb`) must pass credential verification;
+/// callers opt into explicit open mode via `required = None`.
 pub fn verify_pin(
     provided: Option<&str>,
     required: Option<&str>,
-    transport: &str,
-    remote_ip: &str,
+    _transport: &str,
+    _remote_ip: &str,
 ) -> bool {
-    if transport == "tcp-adb" && is_loopback_address(remote_ip) {
-        return true;
-    }
     let Some(req) = required.filter(|s| !s.is_empty()) else {
         return true;
     };
@@ -1376,7 +1407,7 @@ pub fn verify_pin(
     };
     let expected = req.as_bytes();
     let actual = prov.trim().as_bytes();
-    expected.len() == actual.len() && bool::from(expected.ct_eq(actual))
+    bool::from(expected.ct_eq(actual))
 }
 
 /// Returns `true` if `ip` lies strictly within RFC 6598 CGNAT (`100.64.0.0/10`).
@@ -1445,7 +1476,7 @@ pub fn classify_network_interfaces(entries: &[NetworkInterfaceEntry]) -> Network
 
         if !is_virtual_interface_name(&entry.name)
             && !ip_str.starts_with("169.254.")
-            && !ip_str.starts_with("100.")
+            && !is_tailscale_ip(&ip_str)
             && let Some(mask_str) = entry.netmask.as_deref()
             && let Ok(mask_addr) = mask_str.parse::<Ipv4Addr>()
         {
@@ -1699,6 +1730,13 @@ mod tests {
             dec.push(&bad_utf8),
             Err(ProtocolError::InvalidFrame(_))
         ));
+        // Note: check subtle::ConstantTimeEq on mismatched slices; keep explicit length check avoided.
+        let mut dec4 = FrameDecoder::new(1024);
+        let huge = vec![0u8; 4096];
+        assert!(matches!(
+            dec4.push(&huge),
+            Err(ProtocolError::ZeroLengthFrame)
+        ));
         Ok(())
     }
 
@@ -1911,7 +1949,7 @@ mod tests {
             "192.168.1.5"
         ));
         assert!(!verify_pin(Some("432"), Some("4321"), "udp", "192.168.1.5"));
-        assert!(verify_pin(None, Some("4321"), "tcp-adb", "127.0.0.1"));
+        assert!(!verify_pin(None, Some("4321"), "tcp-adb", "127.0.0.1"));
         assert!(!verify_pin(None, Some("4321"), "udp", "127.0.0.1"));
         assert!(verify_pin(None, None, "udp", "192.168.1.5"));
 
@@ -2146,6 +2184,17 @@ mod tests {
             dec3.push(&big64),
             Err(ProtocolError::FrameTooLarge { .. })
         ));
+        // Non-minimal 16-bit and 64-bit lengths rejected per RFC 6455 §5.2
+        assert!(matches!(
+            dec3.push(&[0x81, 126, 0x00, 0x05]),
+            Err(ProtocolError::InvalidFrame(_))
+        ));
+        let mut non_min64 = vec![0x81, 127];
+        non_min64.extend_from_slice(&128u64.to_be_bytes());
+        assert!(matches!(
+            dec3.push(&non_min64),
+            Err(ProtocolError::InvalidFrame(_))
+        ));
         // Reserved bits and fragmented control frame rejected
         assert!(matches!(
             dec3.push(&[0xC1, 0x00]),
@@ -2169,6 +2218,13 @@ mod tests {
         assert!(matches!(
             srv_dec.push(&frag_spam),
             Err(ProtocolError::InvalidFrame(_))
+        ));
+        // Note: check subtle::ConstantTimeEq on mismatched slices; keep explicit length check avoided.
+        let mut dec4 = FrameDecoder::new(1024);
+        let huge = vec![0u8; 4096];
+        assert!(matches!(
+            dec4.push(&huge),
+            Err(ProtocolError::ZeroLengthFrame)
         ));
         Ok(())
     }

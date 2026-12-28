@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
+import dev.flippad.bluetooth.HidDiagnostics
 import dev.flippad.data.FlipPadSettings
 import dev.flippad.data.GamepadControlId
 import dev.flippad.data.GamepadGlyphStyle
@@ -87,8 +88,14 @@ fun TouchpadScreenPreview() {
             onButtonChange = { _, _ -> },
             onQuickClick = {},
             onZoomStep = {},
+            onThreeFingerGesture = {},
             onToggleGyro = {},
             onCalibrateGyro = {},
+            clutchActive = false,
+            onClutchChange = {},
+            tiltSteeringAvailable = true,
+            sensorHealth = MotionEngine.SensorHealth.OK,
+            sensorKind = MotionEngine.SensorKind.GYROSCOPE,
         )
     }
 }
@@ -229,6 +236,7 @@ fun KeyboardScreenPreview() {
             onKeyTap = { _, _ -> },
             onSendText = {},
             onQuickChip = {},
+            onImeReplace = { _, _ -> },
             onUpdateImeQuickBar = {},
         )
     }
@@ -249,8 +257,16 @@ fun DeckScreenPreview() {
                     category = "Work",
                 ),
             ),
+            activeAppProfile = null,
+            foregroundAppName = "Code.exe",
+            pcClipboardText = null,
             hapticsEnabled = true,
             onSystemCommand = {},
+            onQuickChip = {},
+            onTypeClipboard = {},
+            onRequestPcClipboard = {},
+            onPushPcClipboard = {},
+            onClearPcClipboard = {},
             onRunMacro = {},
             onSaveCustomMacro = {},
             onDeleteCustomMacro = {},
@@ -282,6 +298,7 @@ fun LinkScreenPreview() {
             btHasPermission = true,
             btEnabled = true,
             btRegistered = true,
+            btDiagnostics = HidDiagnostics(),
             discoveredHosts = listOf(
                 DiscoveredHost("DESKTOP-WIN", "192.168.1.42", 37284, "windows", "100.88.12.5"),
             ),
@@ -304,6 +321,7 @@ fun LinkScreenPreview() {
             onTriggerOledDim = {},
             onClearLog = {},
             onShowMessage = {},
+            onOpenSettings = {},
         )
     }
 }

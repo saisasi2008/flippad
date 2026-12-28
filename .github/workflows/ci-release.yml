@@ -11,12 +11,21 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
 jobs:
   android-build-test:
     name: Android Unit Tests, Lint & APK
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
+      # NOTE: Pin all third-party actions to verified 40-char commit SHAs (managed via Dependabot)
+      # rather than mutable tags/@stable before granting production release secrets.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
@@ -41,10 +50,13 @@ jobs:
           FLIPPAD_KEYSTORE_BASE64: ${{ secrets.FLIPPAD_KEYSTORE_BASE64 }}
         run: |
           if [ -n "${FLIPPAD_KEYSTORE_BASE64:-}" ]; then
-            printf '%s' "$FLIPPAD_KEYSTORE_BASE64" | base64 -d > "${RUNNER_TEMP}/flippad-release.jks"
-            echo "FLIPPAD_KEYSTORE_PATH=${RUNNER_TEMP}/flippad-release.jks" >> "$GITHUB_ENV"
+            umask 077
+            KEYSTORE_FILE="${RUNNER_TEMP}/flippad-release.jks"
+            printf '%s' "$FLIPPAD_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+            chmod 600 "$KEYSTORE_FILE"
+            echo "FLIPPAD_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
           fi
-      - name: Run unit tests & build APKs
+      - name: Run unit tests, lint & build APKs
         working-directory: android
         env:
           FLIPPAD_KEYSTORE_PASSWORD: ${{ secrets.FLIPPAD_KEYSTORE_PASSWORD }}
@@ -52,22 +64,30 @@ jobs:
           FLIPPAD_KEY_PASSWORD: ${{ secrets.FLIPPAD_KEY_PASSWORD }}
         run: |
           if [ -n "${FLIPPAD_KEYSTORE_PATH:-}" ]; then
-            ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon --console=plain
+            ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease --no-daemon --console=plain
           else
-            ./gradlew testDebugUnitTest assembleDebug --no-daemon --console=plain
+            ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon --console=plain
           fi
+      - name: Clean up decoded release keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/flippad-release.jks"
       - uses: actions/upload-artifact@v4
         with:
           name: flippad-android-apks
           path: |
             android/app/build/outputs/apk/debug/*.apk
             android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 14
 
   build-windows-rust-installer:
     name: Build Rust Windows Setup.exe
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -81,42 +101,84 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test --locked
+      - name: Check web JS syntax (best-effort if node present)
+        working-directory: windows-companion-rs
+        shell: pwsh
+        run: |
+          if (Get-Command node -ErrorAction SilentlyContinue) {
+            node --check web/app.js
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            node --check web/sw.js
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path web/desktop.js) {
+              node --check web/desktop.js
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
       - name: Ensure Inno Setup 6 is installed
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
+            # Pin Chocolatey package version via repo variable INNOSETUP_VERSION when verified.
             choco install innosetup -y --no-progress
           }
           if (-not (Test-Path $iscc)) { throw "ISCC.exe not found" }
-      - name: Build FlipPad.exe (Rust) and FlipPad-Rust-Setup-x64.exe
+      - name: Validate tag matches repository versions
         shell: pwsh
         env:
+          GITHUB_REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          if ($env:REF_NAME -match '^v(\d+\.\d+\.\d+)$') {
-            $ver = $Matches[1]
-          } else {
-            $cargo = Get-Content 'windows-companion-rs\Cargo.toml' -Raw
-            if ($cargo -match '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { $ver = $Matches[1] } else { throw "Could not determine version from Cargo.toml" }
+          $cargo = Get-Content 'windows-companion-rs\Cargo.toml' -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { throw "Could not determine version from Cargo.toml" }
+          $cargoVer = $Matches[1]
+          $proto = Get-Content 'windows-companion-rs\src\protocol.rs' -Raw
+          if ($proto -notmatch 'SERVER_VERSION:\s*&str\s*=\s*"(\d+\.\d+\.\d+)"') { throw "Could not determine SERVER_VERSION" }
+          $protoVer = $Matches[1]
+          $gradle = Get-Content 'android\app\build.gradle.kts' -Raw
+          if ($gradle -notmatch 'versionName\s*=\s*"(\d+\.\d+\.\d+)"') { throw "Could not determine Android versionName" }
+          $androidVer = $Matches[1]
+          $iss = Get-Content 'installer\flippad-setup.iss' -Raw
+          if ($iss -notmatch '#define AppVersion "(\d+\.\d+\.\d+)"') { throw "Could not determine ISS AppVersion" }
+          $issVer = $Matches[1]
+          if ($cargoVer -ne $protoVer -or $cargoVer -ne $androidVer -or $cargoVer -ne $issVer) {
+            throw "Version mismatch: Cargo=$cargoVer, SERVER_VERSION=$protoVer, Android=$androidVer, ISS=$issVer"
           }
-          & pwsh -NoProfile -ExecutionPolicy Bypass -File installer\build-windows-rust.ps1 -Version $ver -Target x86_64-pc-windows-msvc -OutputBaseFilename FlipPad-Rust-Setup-x64
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            if ($env:REF_NAME -notmatch '^v(\d+\.\d+\.\d+)$') { throw "Invalid release tag format: $env:REF_NAME" }
+            $tagVer = $Matches[1]
+            if ($tagVer -ne $cargoVer) {
+              throw "Tag v$tagVer does not match repository version $cargoVer"
+            }
+          }
+          "FLIPPAD_BUILD_VERSION=$cargoVer" | Out-File -Append -FilePath $env:GITHUB_ENV
+      - name: Build FlipPad.exe (Rust) and FlipPad-Rust-Setup-x64.exe
+        shell: pwsh
+        run: |
+          $ver = $env:FLIPPAD_BUILD_VERSION
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File installer\build-windows-rust.ps1 -Version $ver -Target x86_64-pc-windows-msvc -OutputBaseFilename FlipPad-Rust-Setup-x64 -Locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: flippad-windows-rust-installer
           path: dist/FlipPad-Rust-Setup-x64.exe
           if-no-files-found: error
+          retention-days: 14
 
   release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [android-build-test, build-windows-rust-installer]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: flippad-android-apks
@@ -125,7 +187,21 @@ jobs:
         with:
           name: flippad-windows-rust-installer
           path: dist/win-rust
-      - name: Collect release binaries, verify APK signature & SHA-256 checksums
+      - name: Verify release tag matches repository versions
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG_VER="${REF_NAME#v}"
+          CARGO_VER="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' windows-companion-rs/Cargo.toml | head -n 1)"
+          GRADLE_VER="$(sed -nE 's/.*versionName[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' android/app/build.gradle.kts | head -n 1)"
+          if [ -z "$TAG_VER" ] || [ "$TAG_VER" != "$CARGO_VER" ] || [ "$TAG_VER" != "$GRADLE_VER" ]; then
+            echo "ERROR: Version mismatch (tag=$TAG_VER cargo=$CARGO_VER gradle=$GRADLE_VER)" >&2
+            exit 1
+          fi
+          echo "RELEASE_VER=$TAG_VER" >> "$GITHUB_ENV"
+      - name: Collect release binaries, verify APK signature (fail-closed) & generate SHA256SUMS.txt
+        env:
+          FLIPPAD_ANDROID_CERT_SHA256: ${{ secrets.FLIPPAD_ANDROID_CERT_SHA256 || vars.FLIPPAD_ANDROID_CERT_SHA256 }}
         run: |
           mkdir -p dist/release
           REL_APK="$(find dist/apk -type f -name 'app-release.apk' | head -n 1)"
@@ -133,14 +209,35 @@ jobs:
             echo "ERROR: Signed app-release.apk not found (refusing to publish unsigned/debug APK)" >&2
             exit 1
           fi
-          APKSIGNER="$(find "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --print-certs "$REL_APK"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "ERROR: apksigner not found under $SDK_ROOT/build-tools (refusing to skip signature check)" >&2
+            exit 1
+          fi
+          CERT_OUT="$("$APKSIGNER" verify --print-certs "$REL_APK")"
+          echo "$CERT_OUT"
+          if [ -n "${FLIPPAD_ANDROID_CERT_SHA256:-}" ]; then
+            EXPECTED="$(printf '%s' "$FLIPPAD_ANDROID_CERT_SHA256" | tr -d ': ' | tr '[:upper:]' '[:lower:]')"
+            ACTUAL="$(printf '%s\n' "$CERT_OUT" | sed -nE 's/.*SHA-256 digest:[[:space:]]*([0-9a-fA-F:]+).*/\1/p' | head -n 1 | tr -d ': ' | tr '[:upper:]' '[:lower:]')"
+            if [ -z "$ACTUAL" ] || [ "$ACTUAL" != "$EXPECTED" ]; then
+              echo "ERROR: APK signer cert SHA-256 mismatch (actual=$ACTUAL expected=$EXPECTED)" >&2
+              exit 1
+            fi
           fi
           cp "$REL_APK" dist/release/app-release.apk
           cp dist/win-rust/FlipPad-Rust-Setup-x64.exe dist/release/
-          cd dist/release && sha256sum * > SHA256SUMS.txt
-      - name: Sign SHA256SUMS.txt (detached ECDSA P-256)
+          CREATED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          EXPIRES_UTC="$(date -u -d '+90 days' +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            echo "# flippad-product: flippad"
+            echo "# flippad-version: ${RELEASE_VER}"
+            echo "# flippad-created: ${CREATED_UTC}"
+            echo "# flippad-expires: ${EXPIRES_UTC}"
+            (cd dist/release && LC_ALL=C sha256sum --binary app-release.apk FlipPad-Rust-Setup-x64.exe)
+          } > dist/release/SHA256SUMS.txt
+          (cd dist/release && sha256sum -c SHA256SUMS.txt)
+      - name: Sign SHA256SUMS.txt & verify against pinned updater.rs public key
         env:
           FLIPPAD_RELEASE_SIGNING_KEY_PEM: ${{ secrets.FLIPPAD_RELEASE_SIGNING_KEY_PEM }}
         run: |
@@ -148,14 +245,23 @@ jobs:
             echo "ERROR: FLIPPAD_RELEASE_SIGNING_KEY_PEM secret is not set" >&2
             exit 1
           fi
+          umask 077
           KEY_FILE="$(mktemp)"
-          PUB_FILE="$(mktemp)"
-          trap 'rm -f "$KEY_FILE" "$PUB_FILE"' EXIT
+          PINNED_DER="$(mktemp)"
+          PINNED_PEM="$(mktemp)"
+          trap 'rm -f "$KEY_FILE" "$PINNED_DER" "$PINNED_PEM"' EXIT
           chmod 600 "$KEY_FILE"
           printf '%s\n' "$FLIPPAD_RELEASE_SIGNING_KEY_PEM" > "$KEY_FILE"
-          openssl pkey -in "$KEY_FILE" -pubout -out "$PUB_FILE"
+          PINNED_B64="$(sed -nE 's/.*RELEASE_SIGNING_PUBKEY_SPKI_B64[^"]*"([^"]+)".*/\1/p' windows-companion-rs/src/updater.rs | head -n 1)"
+          if [ -z "$PINNED_B64" ]; then
+            echo "ERROR: Could not extract RELEASE_SIGNING_PUBKEY_SPKI_B64 from windows-companion-rs/src/updater.rs" >&2
+            exit 1
+          fi
+          printf '%s' "$PINNED_B64" | base64 -d > "$PINNED_DER"
+          openssl pkey -pubin -inform DER -in "$PINNED_DER" -outform PEM -out "$PINNED_PEM"
           openssl dgst -sha256 -sign "$KEY_FILE" -out dist/release/SHA256SUMS.txt.sig dist/release/SHA256SUMS.txt
-          openssl dgst -sha256 -verify "$PUB_FILE" -signature dist/release/SHA256SUMS.txt.sig dist/release/SHA256SUMS.txt
+          # Verify against the REAL pinned public key from updater.rs (not self-derived from the secret!)
+          openssl dgst -sha256 -verify "$PINNED_PEM" -signature dist/release/SHA256SUMS.txt.sig dist/release/SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/release/*

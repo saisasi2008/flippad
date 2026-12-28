@@ -214,7 +214,14 @@ fn pin_generation_config_resolution_and_verification() {
         "udp",
         "192.168.1.50"
     ));
-    assert!(verify_pin(None, Some("4321"), "tcp-adb", "127.0.0.1"));
+    // Contract #3: blind tcp-adb loopback auto-trust is removed!
+    assert!(!verify_pin(None, Some("4321"), "tcp-adb", "127.0.0.1"));
+    assert!(verify_pin(
+        Some("4321"),
+        Some("4321"),
+        "tcp-adb",
+        "127.0.0.1"
+    ));
     assert!(!verify_pin(None, Some("4321"), "udp", "127.0.0.1"));
     assert!(verify_pin(None, None, "udp", "192.168.1.50"));
 }

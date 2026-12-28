@@ -30,14 +30,19 @@ class FlipPadCryptoSession {
     private val random = SecureRandom()
     private val txSeq = AtomicInteger(0)
     private val rxWindowLock = Any()
-    private var rxHighWater = 0
-    private var rxWindowMask = 0L // 64-bit sliding anti-replay window
+    // 128-bit sliding anti-replay window matching windows-companion-rs/src/crypto.rs (u128)
+    private var rxHighWater = 0L
+    private var rxWindowLo = 0L
+    private var rxWindowHi = 0L
 
     @Volatile
     private var sessionKeySpec: SecretKeySpec? = null
+    @Volatile
+    private var established = false
 
     private val txCipherLock = Any()
     private val rxCipherLock = Any()
+    private val establishLock = Any()
     private var txCipher: Cipher? = null
     private var rxCipher: Cipher? = null
 
@@ -47,30 +52,51 @@ class FlipPadCryptoSession {
     val fingerprint: String
         get() = formatFingerprint(keyPair.public.encoded)
 
-    fun isEstablished(): Boolean = sessionKeySpec != null
+    fun isEstablished(): Boolean = established
+
+    fun clearSession() {
+        synchronized(establishLock) {
+            if (!established) return
+            established = false
+            sessionKeySpec = null
+            synchronized(rxWindowLock) {
+                rxHighWater = 0L
+                rxWindowLo = 0L
+                rxWindowHi = 0L
+            }
+        }
+    }
 
     fun establishFromPeerSpkiB64(peerSpkiB64: String) {
-        val peerDer = Base64.getDecoder().decode(peerSpkiB64.trim())
-        val peerPub = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(peerDer))
-        val ka = KeyAgreement.getInstance("ECDH")
-        ka.init(keyPair.private)
-        ka.doPhase(peerPub, true)
-        val sharedSecret = ka.generateSecret()
-        val derivedKey = try {
-            hkdfSha256(sharedSecret, HKDF_SALT, HKDF_INFO, 32)
-        } finally {
-            sharedSecret.fill(0)
-        }
-        synchronized(rxWindowLock) {
-            rxHighWater = 0
-            rxWindowMask = 0L
-        }
-        synchronized(txCipherLock) {
-            txSeq.set(0)
-            sessionKeySpec = try {
-                SecretKeySpec(derivedKey, "AES")
+        synchronized(establishLock) {
+            // Reject re-establishment on the same session instance so txSeq and replay window can never reset under the same key.
+            if (established) {
+                throw IllegalStateException("FlipPadCryptoSession already established; create a new session to rekey")
+            }
+            val peerDer = Base64.getDecoder().decode(peerSpkiB64.trim())
+            val peerPub = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(peerDer))
+            val ka = KeyAgreement.getInstance("ECDH")
+            ka.init(keyPair.private)
+            ka.doPhase(peerPub, true)
+            val sharedSecret = ka.generateSecret()
+            val derivedKey = try {
+                hkdfSha256(sharedSecret, HKDF_SALT, HKDF_INFO, 32)
             } finally {
-                derivedKey.fill(0)
+                sharedSecret.fill(0)
+            }
+            synchronized(rxWindowLock) {
+                rxHighWater = 0L
+                rxWindowLo = 0L
+                rxWindowHi = 0L
+            }
+            synchronized(txCipherLock) {
+                txSeq.set(0)
+                sessionKeySpec = try {
+                    SecretKeySpec(derivedKey, "AES")
+                } finally {
+                    derivedKey.fill(0)
+                }
+                established = true
             }
         }
     }
@@ -104,12 +130,11 @@ class FlipPadCryptoSession {
     fun decryptEnvelope(env: JSONObject): JSONObject {
         val keySpec = sessionKeySpec ?: error("FlipPadCryptoSession not established")
         require(env.optString("t") == "enc") { "Not an encrypted envelope" }
-        val seq = env.optInt("seq", -1)
-        require(seq > 0) { "Invalid seq=$seq" }
+        val seq = parseStrictUint32Seq(env)
         synchronized(rxWindowLock) {
             if (seq <= rxHighWater) {
-                val delta = rxHighWater - seq
-                require(delta < 64 && (rxWindowMask and (1L shl delta)) == 0L) {
+                val delta = (rxHighWater - seq).toInt()
+                require(delta in 0..127 && !isWindowBitSet(delta)) {
                     "Replay or too-old seq=$seq (high=$rxHighWater)"
                 }
             }
@@ -124,7 +149,7 @@ class FlipPadCryptoSession {
         ct.copyInto(combined, 0)
         tag.copyInto(combined, ct.size)
 
-        val aad = ByteBuffer.allocate(4).putInt(seq).array()
+        val aad = ByteBuffer.allocate(4).putInt(seq.toInt()).array()
         val plain = synchronized(rxCipherLock) {
             val cipher = rxCipher ?: Cipher.getInstance("AES/GCM/NoPadding").also { rxCipher = it }
             cipher.init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(TAG_BITS, iv))
@@ -134,17 +159,65 @@ class FlipPadCryptoSession {
         synchronized(rxWindowLock) {
             if (seq > rxHighWater) {
                 val shift = seq - rxHighWater
-                rxWindowMask = if (shift >= 64) 1L else ((rxWindowMask shl shift) or 1L)
+                shiftWindowLeft(shift)
                 rxHighWater = seq
             } else {
-                val delta = rxHighWater - seq
-                require(delta in 0..63 && (rxWindowMask and (1L shl delta)) == 0L) {
+                val delta = (rxHighWater - seq).toInt()
+                require(delta in 0..127 && !isWindowBitSet(delta)) {
                     "Concurrent replay rejected seq=$seq (high=$rxHighWater)"
                 }
-                rxWindowMask = rxWindowMask or (1L shl delta)
+                setWindowBit(delta)
             }
         }
         return JSONObject(String(plain, Charsets.UTF_8))
+    }
+
+    private fun isWindowBitSet(delta: Int): Boolean =
+        if (delta < 64) {
+            (rxWindowLo and (1L shl delta)) != 0L
+        } else {
+            (rxWindowHi and (1L shl (delta - 64))) != 0L
+        }
+
+    private fun setWindowBit(delta: Int) {
+        if (delta < 64) {
+            rxWindowLo = rxWindowLo or (1L shl delta)
+        } else {
+            rxWindowHi = rxWindowHi or (1L shl (delta - 64))
+        }
+    }
+
+    private fun shiftWindowLeft(shift: Long) {
+        when {
+            shift <= 0L -> Unit
+            shift >= 128L -> {
+                rxWindowLo = 1L
+                rxWindowHi = 0L
+            }
+            shift >= 64L -> {
+                val s = (shift - 64L).toInt()
+                rxWindowHi = rxWindowLo shl s
+                rxWindowLo = 1L
+            }
+            else -> {
+                val s = shift.toInt()
+                rxWindowHi = (rxWindowHi shl s) or (rxWindowLo ushr (64 - s))
+                rxWindowLo = (rxWindowLo shl s) or 1L
+            }
+        }
+    }
+
+    private fun parseStrictUint32Seq(env: JSONObject): Long {
+        val raw = env.opt("seq")
+        val seq = when (raw) {
+            is Int -> raw.toLong()
+            is Long -> raw
+            is Short -> raw.toLong()
+            is Byte -> raw.toLong()
+            else -> throw IllegalArgumentException("Invalid non-integer seq")
+        }
+        require(seq in 1L..0xFFFF_FFFFL) { "Invalid seq=$seq" }
+        return seq
     }
 
     companion object {
@@ -248,23 +321,46 @@ data class ParsedConnectUri(
 object ConnectUriParser {
     fun parse(raw: String): ParsedConnectUri? {
         val trimmed = raw.trim()
-        if (!trimmed.startsWith("flippad://connect", ignoreCase = true)) return null
         val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("flippad", ignoreCase = true) ||
+            !uri.host.equals("connect", ignoreCase = true)
+        ) {
+            return null
+        }
         val lan = uri.getQueryParameter("lan").orEmpty().trim()
         val ts = uri.getQueryParameter("ts").orEmpty().trim()
         if (lan.isEmpty() && ts.isEmpty()) return null
-        val fp = uri.getQueryParameter("fp").orEmpty().trim()
-        val fpHexLen = fp.count { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
-        val fpValidChars = fp.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' }
-        if (fpHexLen < 16 || !fpValidChars) return null
+        if (lan.isNotEmpty() && !isValidIpLiteral(lan)) return null
+        if (ts.isNotEmpty() && !isValidIpLiteral(ts)) return null
+        val fp = uri.getQueryParameter("fp").orEmpty().trim().uppercase()
+        if (!FP_REGEX.matches(fp)) return null
+        val rawPort = uri.getQueryParameter("port")?.toIntOrNull()
+        val rawWeb = uri.getQueryParameter("web")?.toIntOrNull()
+        if (rawPort != null && rawPort !in 1..65535) return null
+        if (rawWeb != null && rawWeb !in 1..65535) return null
+        val hostName = uri.getQueryParameter("host").orEmpty()
+            .filter { it >= ' ' && it != '\u007F' }
+            .trim()
+            .take(64)
+            .ifBlank { "FlipPad PC" }
+        val pin = uri.getQueryParameter("pin").orEmpty().trim().take(16)
         return ParsedConnectUri(
-            hostName = uri.getQueryParameter("host").orEmpty().ifBlank { "FlipPad PC" },
+            hostName = hostName,
             lanIp = lan,
             tailscaleIp = ts,
-            port = uri.getQueryParameter("port")?.toIntOrNull()?.coerceIn(1, 65535) ?: 37284,
-            webPort = uri.getQueryParameter("web")?.toIntOrNull()?.coerceIn(1, 65535) ?: 37285,
-            pin = uri.getQueryParameter("pin").orEmpty().trim(),
+            port = rawPort ?: 37284,
+            webPort = rawWeb ?: 37285,
+            pin = pin,
             fingerprint = fp,
         )
+    }
+
+    private val FP_REGEX = Regex("^([0-9A-F]{2}:){7}[0-9A-F]{2}$")
+    private val IPV4_REGEX = Regex("^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$")
+
+    private fun isValidIpLiteral(raw: String): Boolean {
+        if (IPV4_REGEX.matches(raw)) return true
+        // Basic IPv6 literal validation (hex digits + colons, optional zone omitted)
+        return raw.contains(':') && raw.length in 2..45 && raw.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
     }
 }

@@ -22,6 +22,7 @@ class BatteryMonitor(context: Context) {
     private val _level = MutableStateFlow(readInitialLevel())
     val level: StateFlow<Int> = _level.asStateFlow()
 
+    @Volatile
     private var registered = false
 
     private val receiver = object : BroadcastReceiver() {
@@ -34,6 +35,7 @@ class BatteryMonitor(context: Context) {
         }
     }
 
+    @Synchronized
     fun start() {
         if (registered) return
         val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
@@ -50,6 +52,7 @@ class BatteryMonitor(context: Context) {
         registered = true
     }
 
+    @Synchronized
     fun stop() {
         if (!registered) return
         try {

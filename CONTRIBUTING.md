@@ -17,6 +17,7 @@ Thank you for helping make FlipPad a fast, zero-bloat, open-source wireless cont
 
 ## Engineering Guidelines
 - **Pure-Rust companion:** Keep `windows-companion-rs/` free of C/external runtime dependencies and add `// SAFETY:` comments on every `unsafe` block.
-- **HID descriptor size guard:** Keep `COMBO_ALL` ≤ 240 bytes so Android 11 / MediaTek SDP records never overflow `uint8_t`.
-- **Tests required:** Every protocol, crypto, HID descriptor, or companion handler change must include unit tests (`cargo test` and/or JUnit).
+- **HID descriptor size guard:** Keep `COMBO_ALL` ≤ 240 bytes (currently 235 bytes, IDs `1..4`) so Android 11 / MediaTek SDP records never overflow `uint8_t`.
+- **Tests & lint required:** Every protocol, crypto, HID descriptor, or companion handler change must include unit tests (`cargo test` and/or JUnit) plus `:app:lintDebug`, `cargo clippy --all-targets -- -D warnings`, and `node --check windows-companion-rs/web/app.js` (plus `sw.js`/`desktop.js`).
+- **Version-bump checklist:** Keep `windows-companion-rs/Cargo.toml`, `src/protocol.rs::SERVER_VERSION`, `android/app/build.gradle.kts` (`versionName`/`versionCode`), `installer/flippad-setup.iss`, `installer/build-windows-rust.ps1`, `installer/winget/FlipPad.Companion.yaml`, and `web/{index.html,desktop.html}` aligned (enforced by `ci-release.yml`).
 - **Pull Requests:** Keep PRs focused, reference any related issue, and confirm CI passes.

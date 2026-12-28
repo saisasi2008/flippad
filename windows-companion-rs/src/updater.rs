@@ -530,7 +530,10 @@ impl UpdateManager {
                     let token = CancelToken::new();
                     let status = {
                         let mut inner = lock_unpoisoned(&self.state);
-                        if inner.countdown_sec.is_some() || inner.state.is_busy() {
+                        if inner.mode != UpdateMode::Auto
+                            || inner.countdown_sec.is_some()
+                            || inner.state.is_busy()
+                        {
                             return CheckTriggerResult {
                                 started: false,
                                 status: self.build_status_locked(&inner),
@@ -559,7 +562,10 @@ impl UpdateManager {
                     let token = CancelToken::new();
                     let status = {
                         let mut inner = lock_unpoisoned(&self.state);
-                        if inner.state.is_busy() || inner.countdown_sec.is_some() {
+                        if inner.mode != UpdateMode::Auto
+                            || inner.state.is_busy()
+                            || inner.countdown_sec.is_some()
+                        {
                             return CheckTriggerResult {
                                 started: false,
                                 status: self.build_status_locked(&inner),
@@ -1153,7 +1159,9 @@ async fn run_download_task(
     } else if install_now || force_immediate {
         {
             let mut inner = lock_unpoisoned(&mgr.state);
-            if token.is_cancelled() {
+            if token.is_cancelled()
+                || (is_auto && !force_immediate && inner.mode != UpdateMode::Auto)
+            {
                 return;
             }
             inner.countdown_sec = None;
@@ -1203,7 +1211,14 @@ async fn run_countdown_and_launch(
     for sec in (1..=AUTO_COUNTDOWN_SECS).rev() {
         {
             let mut inner = lock_unpoisoned(&mgr.state);
-            if token.is_cancelled() || mgr.closed.load(Ordering::Acquire) {
+            if token.is_cancelled()
+                || mgr.closed.load(Ordering::Acquire)
+                || (is_auto && inner.mode != UpdateMode::Auto)
+            {
+                inner.countdown_sec = None;
+                if inner.state != UpdateState::Installing {
+                    inner.state = UpdateState::Ready;
+                }
                 return;
             }
             inner.state = UpdateState::Ready;
@@ -1229,7 +1244,13 @@ async fn run_countdown_and_launch(
 
     {
         let mut inner = lock_unpoisoned(&mgr.state);
-        if token.is_cancelled() || mgr.closed.load(Ordering::Acquire) {
+        if token.is_cancelled()
+            || mgr.closed.load(Ordering::Acquire)
+            || (is_auto && inner.mode != UpdateMode::Auto)
+        {
+            inner.countdown_sec = None;
+            inner.state = UpdateState::Ready;
+            inner.active_cancel = None;
             return;
         }
         inner.countdown_sec = None;
@@ -1345,6 +1366,7 @@ fn download_and_verify_release(
     verify_checksums_signature(&sums_bytes, &sig_bytes, RELEASE_SIGNING_PUBKEY_SPKI_B64)?;
     let sums_text = std::str::from_utf8(&sums_bytes)
         .map_err(|_| String::from("SHA256SUMS.txt is not valid UTF-8."))?;
+    verify_sha256sums_manifest(sums_text, &rel.version, current_version, current_epoch_ms())?;
     let expected_sha256 = parse_sha256sums(sums_text, INSTALLER_ASSET_NAME)?;
 
     // Stage installer in a freshly created unique temp dir.
@@ -1488,9 +1510,20 @@ fn verify_staged_file_safety(dir: &Path, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_file_sha256_constant_time(path: &Path, expected: &[u8; 32]) -> Result<(), String> {
-    let file = File::open(path).map_err(|e| format!("Failed to reopen staged installer: {e}"))?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+fn verify_file_sha256_constant_time(path: &Path, expected: &[u8; 32]) -> Result<File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // Deny FILE_SHARE_WRITE while verifying and spawning so another process cannot swap the
+        // installer between hash completion and elevated execution.
+        opts.share_mode(0x0000_0001 | 0x0000_0004); // FILE_SHARE_READ | FILE_SHARE_DELETE
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("Failed to reopen staged installer: {e}"))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, &file);
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     let mut buf = [0u8; 16 * 1024];
@@ -1513,7 +1546,7 @@ fn verify_file_sha256_constant_time(path: &Path, expected: &[u8; 32]) -> Result<
             "Staged installer failed pre-launch SHA-256 verification.",
         ));
     }
-    Ok(())
+    Ok(file)
 }
 
 fn launch_verified_installer_blocking(staged: &StagedInstaller) -> Result<(), LaunchError> {
@@ -1521,10 +1554,11 @@ fn launch_verified_installer_blocking(staged: &StagedInstaller) -> Result<(), La
         message: msg,
         integrity_failure: true,
     })?;
-    verify_file_sha256_constant_time(&staged.path, &staged.sha256).map_err(|msg| LaunchError {
-        message: msg,
-        integrity_failure: true,
-    })?;
+    let _write_lock_guard = verify_file_sha256_constant_time(&staged.path, &staged.sha256)
+        .map_err(|msg| LaunchError {
+            message: msg,
+            integrity_failure: true,
+        })?;
 
     match Command::new(&staged.path).args(INSTALLER_ARGS).spawn() {
         Ok(_child) => Ok(()),
@@ -1818,6 +1852,14 @@ fn validate_https_url(raw: &str, allowed_hosts: &[&str]) -> Result<ValidatedUrl,
         without_fragment.to_string()
     };
 
+    if canonical_host == "github.com"
+        && !target.starts_with("/saisasi2008/flippad/releases/download/")
+    {
+        return Err(String::from(
+            "github.com download URL must point to saisasi2008/flippad release assets.",
+        ));
+    }
+
     Ok(ValidatedUrl {
         host: canonical_host.to_string(),
         port: 443,
@@ -1876,6 +1918,87 @@ pub fn verify_checksums_signature(
     verifier.verify(sums_bytes, &sig).map_err(|_| {
         String::from("Release checksum signature verification failed (tampered or untrusted key).")
     })
+}
+
+/// Verifies the signed manifest comment headers at the top of `SHA256SUMS.txt`
+/// (Contract #6) to block signed-asset rollback and expired releases:
+/// - `# flippad-product: flippad`
+/// - `# flippad-version: <X.Y.Z>` (must match `expected_version` and be strictly newer than `current_version`)
+/// - `# flippad-created: <RFC3339 UTC>` (must be valid timestamp)
+/// - `# flippad-expires: <RFC3339 UTC>` (must be >= `now_epoch_ms`)
+pub fn verify_sha256sums_manifest(
+    contents: &str,
+    expected_version: &str,
+    current_version: &str,
+    now_epoch_ms: i64,
+) -> Result<(), String> {
+    let mut product: Option<&str> = None;
+    let mut version: Option<&str> = None;
+    let mut created: Option<&str> = None;
+    let mut expires: Option<&str> = None;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim_end_matches('\r').trim();
+        let Some(comment) = line.strip_prefix('#') else {
+            continue;
+        };
+        let Some((k, v)) = comment.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "flippad-product" => product = Some(val),
+            "flippad-version" => version = Some(val),
+            "flippad-created" => created = Some(val),
+            "flippad-expires" => expires = Some(val),
+            _ => {}
+        }
+    }
+
+    if product != Some("flippad") {
+        return Err(String::from(
+            "Signed SHA256SUMS.txt missing valid '# flippad-product: flippad' header.",
+        ));
+    }
+    let Some(manifest_ver) = version else {
+        return Err(String::from(
+            "Signed SHA256SUMS.txt missing '# flippad-version' header.",
+        ));
+    };
+    let manifest_sv = parse_semver(manifest_ver)
+        .ok_or_else(|| String::from("Signed SHA256SUMS.txt version header is invalid semver."))?;
+    let expected_sv = parse_semver(expected_version)
+        .ok_or_else(|| String::from("Expected release version is invalid semver."))?;
+    if manifest_sv != expected_sv {
+        return Err(format!(
+            "Signed SHA256SUMS.txt version ({}) does not match release version ({}).",
+            manifest_sv.to_version_string(),
+            expected_sv.to_version_string()
+        ));
+    }
+    if !is_newer(&manifest_sv.to_version_string(), current_version) {
+        return Err(String::from(
+            "Signed SHA256SUMS.txt version is not newer than installed version (rollback blocked).",
+        ));
+    }
+    let created_str = created
+        .ok_or_else(|| String::from("Signed SHA256SUMS.txt missing '# flippad-created' header."))?;
+    let created_ms = parse_iso8601_utc_ms(created_str)
+        .ok_or_else(|| String::from("Signed SHA256SUMS.txt '# flippad-created' is invalid."))?;
+    let expires_str = expires
+        .ok_or_else(|| String::from("Signed SHA256SUMS.txt missing '# flippad-expires' header."))?;
+    let expires_ms = parse_iso8601_utc_ms(expires_str)
+        .ok_or_else(|| String::from("Signed SHA256SUMS.txt '# flippad-expires' is invalid."))?;
+    if expires_ms <= created_ms {
+        return Err(String::from(
+            "Signed SHA256SUMS.txt expiry must be after creation time.",
+        ));
+    }
+    if now_epoch_ms > expires_ms {
+        return Err(String::from("Signed SHA256SUMS.txt manifest has expired."));
+    }
+    Ok(())
 }
 
 /// Parses a GNU `SHA256SUMS.txt` file and returns the exact 32-byte digest for `target_filename`.
@@ -2235,7 +2358,11 @@ where
 
 fn read_response_headers<R: io::BufRead>(
     reader: &mut R,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<(u16, HashMap<String, String>), String> {
+    if cancel() {
+        return Err(String::from("Update request cancelled or timed out."));
+    }
     let status_line =
         read_line_crlf_capped(reader, 4096)?.ok_or_else(|| String::from("Empty HTTP response."))?;
     let mut parts = status_line.split_whitespace();
@@ -2255,6 +2382,9 @@ fn read_response_headers<R: io::BufRead>(
     let mut total_bytes = status_line.len() + 2;
     let mut headers = HashMap::new();
     loop {
+        if cancel() {
+            return Err(String::from("Update request cancelled or timed out."));
+        }
         let line = read_line_crlf_capped(reader, 8192)?
             .ok_or_else(|| String::from("Unexpected EOF in HTTP headers."))?;
         total_bytes = total_bytes.saturating_add(line.len() + 2);
@@ -2481,7 +2611,7 @@ fn https_get_with_redirects<W: io::Write>(
     on_progress: &mut dyn FnMut(u64, Option<u64>),
     cancel: &dyn Fn() -> bool,
 ) -> Result<u64, String> {
-    use schannel::schannel_cred::{Direction, SchannelCred};
+    use schannel::schannel_cred::{Direction, Protocol, SchannelCred};
     use schannel::tls_stream::Builder as TlsBuilder;
 
     let deadline = Instant::now() + overall_timeout;
@@ -2500,8 +2630,10 @@ fn https_get_with_redirects<W: io::Write>(
             .min(HTTP_CONNECT_TIMEOUT);
         let tcp = connect_tcp_with_timeout(&current.host, current.port, remaining_connect, cancel)?;
 
-        // Strict Windows SChannel TLS: verifies OS root trust chain and exact hostname via SNI.
-        let cred = SchannelCred::builder()
+        // Strict Windows SChannel TLS 1.2/1.3: verifies OS root trust chain and exact hostname via SNI.
+        let mut cred_builder = SchannelCred::builder();
+        cred_builder.enabled_protocols(&[Protocol::Tls12, Protocol::Tls13]);
+        let cred = cred_builder
             .acquire(Direction::Outbound)
             .map_err(|e| format!("Failed to initialize Windows TLS credentials: {e}"))?;
         let mut tls_stream = TlsBuilder::new()
@@ -2510,6 +2642,11 @@ fn https_get_with_redirects<W: io::Write>(
             .connect(cred, tcp)
             .map_err(|e| format!("TLS handshake failed for {}: {e}", current.host))?;
 
+        let safe_ua_ver: String = current_version
+            .chars()
+            .filter(|c| c.is_ascii_graphic() || *c == '.')
+            .take(32)
+            .collect();
         let req = format!(
             "GET {} HTTP/1.1\r\n\
              Host: {}\r\n\
@@ -2517,7 +2654,7 @@ fn https_get_with_redirects<W: io::Write>(
              Accept: {}\r\n\
              Accept-Encoding: identity\r\n\
              Connection: close\r\n\r\n",
-            current.target, current.host, current_version, accept
+            current.target, current.host, safe_ua_ver, accept
         );
         tls_stream
             .write_all(req.as_bytes())
@@ -2526,8 +2663,9 @@ fn https_get_with_redirects<W: io::Write>(
             .flush()
             .map_err(|e| format!("Failed flushing HTTPS request: {e}"))?;
 
+        let deadline_cancel = || cancel() || Instant::now() >= deadline;
         let mut reader = BufReader::with_capacity(16 * 1024, tls_stream);
-        let (status, headers) = read_response_headers(&mut reader)?;
+        let (status, headers) = read_response_headers(&mut reader, &deadline_cancel)?;
 
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_REDIRECTS {
@@ -2551,8 +2689,6 @@ fn https_get_with_redirects<W: io::Write>(
                 "Ambiguous HTTP response framing (both Transfer-Encoding and Content-Length).",
             ));
         }
-
-        let deadline_cancel = || cancel() || Instant::now() >= deadline;
 
         if let Some(te) = has_te {
             if !te.eq_ignore_ascii_case("chunked") {
@@ -2757,7 +2893,7 @@ mod tests {
     fn validate_download_url_enforces_strict_allowlist() {
         let ok_hosts = [
             "https://github.com/saisasi2008/flippad/releases/download/v1.0.4/FlipPad-Rust-Setup-x64.exe",
-            "https://GITHUB.COM:443/saisasi2008/flippad/releases/latest",
+            "https://GITHUB.COM:443/saisasi2008/flippad/releases/download/v1.0.4/SHA256SUMS.txt",
             "https://objects.githubusercontent.com/github-production-release-asset/abc?X=1#frag",
             "https://release-assets.githubusercontent.com/a/b",
             "https://github-releases.githubusercontent.com/a/b",
@@ -2770,6 +2906,7 @@ mod tests {
         }
 
         let bad_urls = [
+            "https://github.com/evil/repo/releases/download/v1.0.4/FlipPad-Rust-Setup-x64.exe",
             "http://github.com/saisasi2008/flippad/releases/download/v1.0.4/FlipPad-Rust-Setup-x64.exe",
             "https://api.github.com/repos/saisasi2008/flippad/releases/latest",
             "https://github.com.evil.com/file.exe",
@@ -2916,6 +3053,43 @@ mod tests {
         }))
         .unwrap_or_default();
         assert!(parse_release_json(&missing_sig, "1.0.3").is_err());
+    }
+
+    #[test]
+    fn sha256sums_manifest_blocks_rollback_expired_and_wrong_product() {
+        let now_ms = parse_iso8601_utc_ms("2026-12-28T00:00:00.000Z").unwrap_or(0);
+        let valid = "\
+# flippad-product: flippad\n\
+# flippad-version: 1.0.14\n\
+# flippad-created: 2026-12-20T00:00:00.000Z\n\
+# flippad-expires: 2027-03-20T00:00:00.000Z\n\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  FlipPad-Rust-Setup-x64.exe\n";
+        assert!(verify_sha256sums_manifest(valid, "1.0.14", "1.0.13", now_ms).is_ok());
+        // Rollback / version mismatch rejected.
+        assert!(verify_sha256sums_manifest(valid, "99.0.0", "1.0.13", now_ms).is_err());
+        assert!(verify_sha256sums_manifest(valid, "1.0.14", "1.0.14", now_ms).is_err());
+        // Expired rejected.
+        let future_ms = parse_iso8601_utc_ms("2027-03-21T00:00:00.000Z").unwrap_or(0);
+        assert!(verify_sha256sums_manifest(valid, "1.0.14", "1.0.13", future_ms).is_err());
+        // Missing headers / wrong product rejected.
+        assert!(
+            verify_sha256sums_manifest(
+                "aaa  FlipPad-Rust-Setup-x64.exe\n",
+                "1.0.14",
+                "1.0.13",
+                now_ms
+            )
+            .is_err()
+        );
+        assert!(
+            verify_sha256sums_manifest(
+                &valid.replace("flippad-product: flippad", "flippad-product: other"),
+                "1.0.14",
+                "1.0.13",
+                now_ms
+            )
+            .is_err()
+        );
     }
 
     #[test]

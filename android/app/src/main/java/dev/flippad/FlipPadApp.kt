@@ -34,6 +34,8 @@ class FlipPadApp : Application() {
         keySound = KeySoundSynth(prefs.currentSettings().soundProfile)
     }
 
+    // Note: Application.onTerminate() is only invoked on emulators, never on production devices.
+    // Active component cleanup occurs in Activity/ViewModel/Service lifecycle callbacks.
     override fun onTerminate() {
         motionEngine.release()
         keySound.release()

@@ -53,6 +53,7 @@ class ConnectionHub(
     private val prefs: FlipPadPrefs,
 ) : FlipPadTransport {
 
+    private val modeLock = Any()
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val logLock = Any()
@@ -90,7 +91,10 @@ class ConnectionHub(
             prefs.findHostProfile(hostId = hostId, ip = ip)?.authToken
         },
         expectedFingerprintProvider = { hostId, ip ->
-            prefs.findHostProfile(hostId = hostId, ip = ip)?.tofuFingerprint
+            // Do not allow an attacker-supplied hostId referencing an unpinned profile to bypass an IP pin.
+            val byHost = if (!hostId.isNullOrBlank()) prefs.findHostProfile(hostId = hostId, ip = null)?.tofuFingerprint?.trim().orEmpty() else ""
+            val byIp = if (ip.isNotBlank()) prefs.findHostProfile(hostId = null, ip = ip)?.tofuFingerprint?.trim().orEmpty() else ""
+            byHost.ifBlank { byIp }
         },
         onHostAuthenticated = { info ->
             val existing = prefs.findHostProfile(hostId = info.hostId, ip = info.ip)
@@ -105,36 +109,24 @@ class ConnectionHub(
                     lanIp = if (isTailscalePeer) existing?.lanIp.orEmpty() else info.ip,
                     tailscaleIp = info.tailscaleIp ?: existing?.tailscaleIp.orEmpty(),
                     port = info.port,
-                    wolMac = existing?.wolMac ?: prefs.currentSettings().savedWolMac,
+                    wolMac = existing?.wolMac.orEmpty(),
                     tofuFingerprint = info.fingerprint ?: existing?.tofuFingerprint.orEmpty(),
                     authToken = info.authToken ?: existing?.authToken.orEmpty(),
                 )
             )
             appendLog(
                 "HOST",
-                "Saved profile '${info.hostName}' (${info.ip}${if (info.encrypted) ", E2E" else ""}${if (!info.authToken.isNullOrBlank()) ", token saved" else ""})",
+                "Saved profile '${info.hostName}' (${if (info.encrypted) "E2E" else "plain"}${if (!info.authToken.isNullOrBlank()) ", token saved" else ""})",
             )
         },
         onAuthTokenInvalidated = { hostId, ip ->
             prefs.clearHostAuthToken(hostId = hostId, ip = ip)
-            appendLog("HOST", "Cleared stale auth token for ${hostId ?: ip}")
+            appendLog("HOST", "Cleared stale auth token")
         },
         onPassiveHostDiscovered = { host ->
             mergeDiscoveredHost(host)
         },
-        onTelemetryReceived = { telemetry ->
-            val app = telemetry.app?.trim().orEmpty()
-            if (app.isNotEmpty()) {
-                _foregroundAppName.value = app
-                val matched = PerAppMacroProfiles.matchForProcess(app)
-                if (_activeAppProfile.value?.id != matched?.id) {
-                    _activeAppProfile.value = matched
-                    if (matched != null) {
-                        appendLog("DECK", "Auto-switched macro profile -> ${matched.label} ($app)")
-                    }
-                }
-            }
-        },
+        onTelemetryReceived = ::handleTelemetry,
         onClipboardReceived = { text ->
             _pcClipboardText.value = text
         },
@@ -143,19 +135,40 @@ class ConnectionHub(
 
     val usb: UsbAdbTransport = UsbAdbTransport(
         portProvider = { prefs.currentSettings().usbPort },
-        onTelemetryReceived = { telemetry ->
-            val app = telemetry.app?.trim().orEmpty()
-            if (app.isNotEmpty()) {
-                _foregroundAppName.value = app
-                val matched = PerAppMacroProfiles.matchForProcess(app)
-                if (_activeAppProfile.value?.id != matched?.id) {
-                    _activeAppProfile.value = matched
-                    if (matched != null) {
-                        appendLog("DECK", "Auto-switched macro profile -> ${matched.label} ($app)")
-                    }
-                }
-            }
+        pinProvider = { prefs.currentSettings().savedPin },
+        deviceIdProvider = { prefs.deviceId },
+        authTokenProvider = { hostId, ip ->
+            prefs.findHostProfile(hostId = hostId, ip = ip)?.authToken
         },
+        expectedFingerprintProvider = { hostId, ip ->
+            val byHost = if (!hostId.isNullOrBlank()) prefs.findHostProfile(hostId = hostId, ip = null)?.tofuFingerprint?.trim().orEmpty() else ""
+            val byIp = if (ip.isNotBlank()) prefs.findHostProfile(hostId = null, ip = ip)?.tofuFingerprint?.trim().orEmpty() else ""
+            byHost.ifBlank { byIp }
+        },
+        onHostAuthenticated = { info ->
+            val existing = prefs.findHostProfile(hostId = info.hostId, ip = info.ip)
+            prefs.upsertHostProfile(
+                HostProfile(
+                    id = info.hostId,
+                    name = info.hostName,
+                    targetOs = existing?.targetOs ?: TargetOs.WINDOWS,
+                    btAddress = existing?.btAddress.orEmpty(),
+                    btDescriptorProfile = existing?.btDescriptorProfile ?: prefs.currentSettings().descriptorProfile,
+                    lanIp = existing?.lanIp.orEmpty(),
+                    tailscaleIp = info.tailscaleIp ?: existing?.tailscaleIp.orEmpty(),
+                    port = existing?.port ?: prefs.currentSettings().wifiPort,
+                    wolMac = existing?.wolMac.orEmpty(),
+                    tofuFingerprint = info.fingerprint ?: existing?.tofuFingerprint.orEmpty(),
+                    authToken = info.authToken ?: existing?.authToken.orEmpty(),
+                )
+            )
+            appendLog("HOST", "Saved USB host '${info.hostName}' (E2E)")
+        },
+        onAuthTokenInvalidated = { hostId, ip ->
+            prefs.clearHostAuthToken(hostId = hostId, ip = ip)
+            appendLog("HOST", "Cleared stale USB auth token")
+        },
+        onTelemetryReceived = ::handleTelemetry,
         onClipboardReceived = { text ->
             _pcClipboardText.value = text
         },
@@ -164,19 +177,7 @@ class ConnectionHub(
 
     val usbAoa: UsbAoaTransport = UsbAoaTransport(
         context = appContext,
-        onTelemetryReceived = { telemetry ->
-            val app = telemetry.app?.trim().orEmpty()
-            if (app.isNotEmpty()) {
-                _foregroundAppName.value = app
-                val matched = PerAppMacroProfiles.matchForProcess(app)
-                if (_activeAppProfile.value?.id != matched?.id) {
-                    _activeAppProfile.value = matched
-                    if (matched != null) {
-                        appendLog("DECK", "Auto-switched macro profile -> ${matched.label} ($app)")
-                    }
-                }
-            }
-        },
+        onTelemetryReceived = ::handleTelemetry,
         onClipboardReceived = { text ->
             _pcClipboardText.value = text
         },
@@ -222,24 +223,39 @@ class ConnectionHub(
         }
     }
 
+    private fun handleTelemetry(telemetry: WireMessage.Telemetry) {
+        val app = telemetry.app?.trim().orEmpty()
+        if (app.isNotEmpty()) {
+            _foregroundAppName.value = app
+            val matched = PerAppMacroProfiles.matchForProcess(app)
+            if (_activeAppProfile.value?.id != matched?.id) {
+                _activeAppProfile.value = matched
+                if (matched != null) {
+                    appendLog("DECK", "Auto-switched macro profile -> ${matched.label} ($app)")
+                }
+            }
+        }
+    }
+
     private fun mergeDiscoveredHost(host: DiscoveredHost) {
         var isNew = false
         _discoveredHosts.update { existing ->
             val current = existing.toMutableList()
-            val idx = current.indexOfFirst {
-                (host.hostId != null && it.hostId == host.hostId) ||
-                    (it.ip == host.ip && it.port == host.port)
-            }
+            // Key by (ip, port) so a spoofed announce carrying another PC's hostId cannot evict it.
+            val idx = current.indexOfFirst { it.ip == host.ip && it.port == host.port }
             if (idx >= 0) {
                 current[idx] = host
             } else {
                 current.add(0, host)
+                if (current.size > MAX_DISCOVERED_HOSTS) {
+                    current.removeAt(current.lastIndex)
+                }
                 isNew = true
             }
             current
         }
         if (isNew) {
-            appendLog("WIFI", "Discovered nearby PC: ${host.name} (${host.ip}:${host.port})")
+            appendLog("WIFI", "Discovered nearby PC: ${host.name}")
         }
     }
 
@@ -253,12 +269,8 @@ class ConnectionHub(
             if (next.state == LinkState.CONNECTED) {
                 // Pause passive LAN beacon/mDNS/MulticastLock while actively connected to reduce Wi-Fi contention.
                 wifi.stopPassiveDiscovery()
-                BluetoothHidService.start(appContext, "Wi-Fi connected to ${next.label}")
             } else if (wasConnected && next.state != LinkState.CONNECTING) {
                 wifi.startPassiveDiscovery(prefs.currentSettings().wifiPort)
-                if (!bluetooth.isRegistered.value) {
-                    BluetoothHidService.stop(appContext)
-                }
             }
         }
     }
@@ -310,39 +322,42 @@ class ConnectionHub(
     }
 
     fun switchMode(newMode: TransportMode) {
-        val prevMode = _activeMode.value
-        if (prevMode == newMode) return
-        // Cleanly disconnect outgoing network transport so stale sessions never linger
-        when (prevMode) {
-            TransportMode.WIFI_UDP -> {
-                wifi.disconnect()
-                if (!bluetooth.isRegistered.value) {
-                    BluetoothHidService.stop(appContext)
+        synchronized(modeLock) {
+            val prevMode = _activeMode.value
+            if (prevMode == newMode) return
+            // Cleanly release/disconnect outgoing transport so no held keys or stale sessions linger
+            when (prevMode) {
+                TransportMode.WIFI_UDP -> {
+                    wifi.disconnect()
+                    if (!bluetooth.isRegistered.value) {
+                        BluetoothHidService.stop(appContext)
+                    }
+                }
+                TransportMode.USB_ADB -> {
+                    usb.disconnect()
+                    usbAoa.disconnect()
+                }
+                TransportMode.BLUETOOTH_HID -> {
+                    bluetooth.releaseAllInputs()
                 }
             }
-            TransportMode.USB_ADB -> {
-                usb.disconnect()
-                usbAoa.disconnect()
+            _activeMode.value = newMode
+            _status.value = when (newMode) {
+                TransportMode.BLUETOOTH_HID -> bluetooth.status.value
+                TransportMode.WIFI_UDP -> wifi.status.value
+                TransportMode.USB_ADB -> activeUsbTransport().status.value
             }
-            TransportMode.BLUETOOTH_HID -> Unit
+            if (newMode == TransportMode.WIFI_UDP) {
+                wifi.startPassiveDiscovery(prefs.currentSettings().wifiPort)
+            } else {
+                wifi.stopPassiveDiscovery()
+            }
+            appendLog("HUB", "Switched transport -> $newMode")
         }
-        _activeMode.value = newMode
-        _status.value = when (newMode) {
-            TransportMode.BLUETOOTH_HID -> bluetooth.status.value
-            TransportMode.WIFI_UDP -> wifi.status.value
-            TransportMode.USB_ADB -> activeUsbTransport().status.value
-        }
-        if (newMode == TransportMode.WIFI_UDP) {
-            wifi.startPassiveDiscovery(prefs.currentSettings().wifiPort)
-        } else {
-            wifi.stopPassiveDiscovery()
-        }
-        appendLog("HUB", "Switched transport -> $newMode")
     }
 
     fun scanLan() {
-        if (_isScanning.value) return
-        _isScanning.value = true
+        if (!_isScanning.compareAndSet(expect = false, update = true)) return
         scope.launch {
             try {
                 val hosts = wifi.scanLan(port = prefs.currentSettings().wifiPort)
@@ -361,26 +376,11 @@ class ConnectionHub(
                 wifiPort = host.port,
             )
         }
-        // Preserve existing pinned TOFU fingerprint and authToken so spoofed LAN announcements cannot poison trust.
+        // Do NOT persist/pre-pin unauthenticated LAN announce fingerprints here!
+        // Trust is established and persisted only in onHostAuthenticated after ECDSA verification.
         val existing = prefs.findHostProfile(hostId = host.hostId, ip = host.ip)
-        val id = existing?.id ?: host.hostId?.takeIf { it.isNotBlank() } ?: host.ip
-        if (!host.fingerprint.isNullOrBlank()) {
-            val pinnedFp = existing?.tofuFingerprint?.takeIf { it.isNotBlank() } ?: host.fingerprint
-            prefs.upsertHostProfile(
-                HostProfile(
-                    id = id,
-                    name = host.name,
-                    lanIp = host.ip,
-                    tailscaleIp = host.tailscaleIp ?: existing?.tailscaleIp.orEmpty(),
-                    port = host.port,
-                    wolMac = existing?.wolMac.orEmpty(),
-                    tofuFingerprint = pinnedFp,
-                    authToken = existing?.authToken.orEmpty(),
-                )
-            )
-        }
         switchMode(TransportMode.WIFI_UDP)
-        wifi.connect("${host.ip}:${host.port}", expectedHostId = id)
+        wifi.connect("${host.ip}:${host.port}", expectedHostId = existing?.id)
     }
 
     fun connectProfile(profile: HostProfile) {
@@ -425,6 +425,10 @@ class ConnectionHub(
 
     override fun sendBattery(percent: Int) {
         activeTransport().sendBattery(percent)
+    }
+
+    fun clearPcClipboard() {
+        _pcClipboardText.value = null
     }
 
     fun requestPcClipboard() {
@@ -549,5 +553,6 @@ class ConnectionHub(
 
     companion object {
         const val MAX_LOG_LINES: Int = 200
+        private const val MAX_DISCOVERED_HOSTS: Int = 64
     }
 }

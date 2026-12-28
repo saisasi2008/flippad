@@ -19,6 +19,19 @@ struct HttpResp {
     body: String,
 }
 
+async fn fetch_admin_token(port: u16) -> TestResult<String> {
+    let resp = http_raw(port, "GET", "/desktop", &[], None).await?;
+    assert_eq!(resp.status, 200);
+    let marker = "name=\"flippad-admin-token\" content=\"";
+    let start = resp
+        .body
+        .find(marker)
+        .ok_or("missing flippad-admin-token meta tag")?
+        + marker.len();
+    let end = resp.body[start..].find('"').ok_or("unterminated meta")? + start;
+    Ok(resp.body[start..end].to_string())
+}
+
 async fn http_raw(
     port: u16,
     method: &str,
@@ -97,6 +110,7 @@ async fn pairing_admin_api_rejects_csrf_text_plain_and_cross_site() -> TestResul
     let web_port = srv.ports().web;
 
     let result: TestResult = async {
+        let admin_tok = fetch_admin_token(web_port).await?;
         // 1. Cross-origin Origin: http://evil.com MUST be 403
         let r1 = http_raw(
             web_port,
@@ -104,6 +118,7 @@ async fn pairing_admin_api_rejects_csrf_text_plain_and_cross_site() -> TestResul
             "/api/pair/approve",
             &[
                 ("Origin", "http://evil.com"),
+                ("X-FlipPad-Admin-Token", &admin_tok),
                 ("Content-Type", "application/json"),
             ],
             Some(r#"{"deviceId":"dev-1"}"#),
@@ -111,12 +126,19 @@ async fn pairing_admin_api_rejects_csrf_text_plain_and_cross_site() -> TestResul
         .await?;
         assert_eq!(r1.status, 403);
 
+        // 1b. Missing admin token on loopback admin route MUST be 403
+        let r_notok = http_raw(web_port, "GET", "/api/pair/pending", &[], None).await?;
+        assert_eq!(r_notok.status, 403);
+
         // 2. Simple-request Content-Type: text/plain MUST be 415
         let r2 = http_raw(
             web_port,
             "POST",
             "/api/pair/approve",
-            &[("Content-Type", "text/plain")],
+            &[
+                ("X-FlipPad-Admin-Token", &admin_tok),
+                ("Content-Type", "text/plain"),
+            ],
             Some(r#"{"deviceId":"dev-1"}"#),
         )
         .await?;
@@ -127,11 +149,28 @@ async fn pairing_admin_api_rejects_csrf_text_plain_and_cross_site() -> TestResul
             web_port,
             "GET",
             "/api/pair/pending",
-            &[("Sec-Fetch-Site", "cross-site")],
+            &[
+                ("X-FlipPad-Admin-Token", &admin_tok),
+                ("Sec-Fetch-Site", "cross-site"),
+            ],
             None,
         )
         .await?;
         assert_eq!(r3.status, 403);
+
+        // 3b. Verify /desktop sends strict CSP with NO 'unsafe-inline'
+        let mut desktop_sock = TcpStream::connect(("127.0.0.1", web_port)).await?;
+        desktop_sock
+            .write_all(b"GET /desktop HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut d_raw = Vec::new();
+        timeout(Duration::from_secs(2), desktop_sock.read_to_end(&mut d_raw)).await??;
+        let d_text = String::from_utf8(d_raw)?;
+        assert!(d_text.starts_with("HTTP/1.1 200"));
+        assert!(
+            !d_text.to_ascii_lowercase().contains("'unsafe-inline'"),
+            "desktop CSP must not contain unsafe-inline"
+        );
 
         // 4. Malformed Host header MUST NOT crash the server
         let r4 = http_raw(
@@ -236,20 +275,30 @@ async fn server_enforces_fail_closed_encryption_null_payload_and_rate_limit() ->
     let r2: TestResult = async {
         let sock2 = UdpSocket::bind("127.0.0.1:0").await?;
         let mut client_sess = EncryptedSession::new();
-        let welcome = send_udp_and_recv(
+        let ready = send_udp_and_recv(
             &sock2,
             port2,
             &json!({
                 "t": "hello",
                 "name": "Phone",
-                "pin": "9999",
                 "pubKey": client_sess.public_key_spki_b64(),
             }),
         )
         .await?;
-        assert_eq!(welcome["pinOk"], true);
-        let server_pub = welcome["pubKey"].as_str().ok_or("missing welcome.pubKey")?;
+        assert_eq!(ready["t"], "ecdh_ready");
+        let server_pub = ready["pubKey"]
+            .as_str()
+            .ok_or("missing ecdh_ready.pubKey")?;
         client_sess.establish_from_peer_spki_b64(server_pub)?;
+
+        let enc_hello = serde_json::to_value(client_sess.encrypt_json(&json!({
+            "t": "hello",
+            "name": "Phone",
+            "pin": "9999",
+        }))?)?;
+        let welcome =
+            client_sess.decrypt_value(&send_udp_and_recv(&sock2, port2, &enc_hello).await?)?;
+        assert_eq!(welcome["pinOk"], true);
 
         // Plaintext mouse packet after encrypted session established -> ENC_REQUIRED
         let plain_resp = send_udp_and_recv(
@@ -261,9 +310,23 @@ async fn server_enforces_fail_closed_encryption_null_payload_and_rate_limit() ->
         assert_eq!(plain_resp["t"], "error");
         assert_eq!(plain_resp["code"], "ENC_REQUIRED");
 
+        // Spoofed plaintext hello without pubKey MUST NOT drop auth or session!
+        let spoof_hello = send_udp_and_recv(
+            &sock2,
+            port2,
+            &json!({ "t": "hello", "name": "Spoofer", "pin": "0000" }),
+        )
+        .await?;
+        assert_eq!(spoof_hello["t"], "error");
+        assert_eq!(spoof_hello["code"], "ENC_REQUIRED");
+
+        let enc_ping =
+            serde_json::to_value(client_sess.encrypt_json(&json!({ "t": "ping", "ts": 77 }))?)?;
+        let pong =
+            client_sess.decrypt_value(&send_udp_and_recv(&sock2, port2, &enc_ping).await?)?;
+        assert_eq!(pong["t"], "pong");
+
         // Decrypted JSON null -> ENC_INVALID (must NOT crash server).
-        // Note: unlike server.js:448-452 (which calls rawReply in plaintext),
-        // src/server.rs:696-711 intentionally replies encrypted via send_reply(..., true, ...).
         let null_env = serde_json::to_value(client_sess.encrypt_json(&Value::Null)?)?;
         let null_resp = send_udp_and_recv(&sock2, port2, &null_env).await?;
         assert_eq!(null_resp["t"], "enc");
@@ -341,6 +404,7 @@ async fn round_two_hardening_api_info_approval_revoke_null_path_and_vk_isolation
         .to_string();
 
     let result: TestResult = async {
+        let admin_tok = fetch_admin_token(web_port).await?;
         let sock = UdpSocket::bind("127.0.0.1:0").await?;
 
         // 3a. /api/info MUST NOT leak connectUri or live PIN
@@ -367,14 +431,19 @@ async fn round_two_hardening_api_info_approval_revoke_null_path_and_vk_isolation
         )
         .await?;
         assert_eq!(pending["t"], "pair_pending");
+        let verify_code = pending["verifyCode"].as_str().ok_or("missing verifyCode")?;
 
-        // Approve device via loopback admin API
+        // Approve device via loopback admin API with admin token + verifyCode
+        let app_body = json!({ "deviceId": "dev-r2-1", "verifyCode": verify_code }).to_string();
         let app_res = http_raw(
             web_port,
             "POST",
             "/api/pair/approve",
-            &[("Content-Type", "application/json")],
-            Some(r#"{"deviceId":"dev-r2-1"}"#),
+            &[
+                ("X-FlipPad-Admin-Token", &admin_tok),
+                ("Content-Type", "application/json"),
+            ],
+            Some(&app_body),
         )
         .await?;
         assert_eq!(app_res.status, 200);
@@ -387,7 +456,10 @@ async fn round_two_hardening_api_info_approval_revoke_null_path_and_vk_isolation
             web_port,
             "POST",
             "/api/devices/revoke",
-            &[("Content-Type", "application/json")],
+            &[
+                ("X-FlipPad-Admin-Token", &admin_tok),
+                ("Content-Type", "application/json"),
+            ],
             Some(r#"{"deviceId":"dev-r2-1"}"#),
         )
         .await?;
@@ -437,12 +509,11 @@ async fn ecdh_handshake_transcript_is_ecdsa_signed_and_rejects_mitm() -> TestRes
             &json!({
                 "t": "hello",
                 "name": "VerifiedPhone",
-                "pin": "7777",
                 "pubKey": client_sess.public_key_spki_b64(),
             }),
         )
         .await?;
-        assert_eq!(welcome["pinOk"], true);
+        assert_eq!(welcome["t"], "ecdh_ready");
         let server_pub = welcome["pubKey"].as_str().ok_or("missing pubKey")?;
         let id_pub = welcome["idPubKey"].as_str().ok_or("missing idPubKey")?;
         let sig = welcome["ecdhSig"].as_str().ok_or("missing ecdhSig")?;
@@ -507,10 +578,11 @@ async fn malformed_pubkey_fails_closed_and_remove_unblocks_devices() -> TestResu
     let udp_port = srv.ports().udp;
 
     let result: TestResult = async {
+        let admin_tok = fetch_admin_token(web_port).await?;
         let sock = UdpSocket::bind("127.0.0.1:0").await?;
 
-        // 1. Queue approval with a malformed pubKey, then approve -> MUST fail closed with ECDH_FAILED
-        let pending_bad = send_udp_and_recv(
+        // 1. Malformed pubKey in Phase-1 hello MUST fail closed immediately with ECDH_FAILED
+        let ecdh_err = send_udp_and_recv(
             &sock,
             udp_port,
             &json!({
@@ -521,18 +593,6 @@ async fn malformed_pubkey_fails_closed_and_remove_unblocks_devices() -> TestResu
             }),
         )
         .await?;
-        assert_eq!(pending_bad["t"], "pair_pending");
-
-        let app_res = http_raw(
-            web_port,
-            "POST",
-            "/api/pair/approve",
-            &[("Content-Type", "application/json")],
-            Some(r#"{"deviceId":"dev-bad-ecdh"}"#),
-        )
-        .await?;
-        assert_eq!(app_res.status, 200);
-        let ecdh_err = recv_udp_json(&sock).await?;
         assert_eq!(ecdh_err["t"], "error");
         assert_eq!(ecdh_err["code"], "ECDH_FAILED");
 
@@ -559,7 +619,10 @@ async fn malformed_pubkey_fails_closed_and_remove_unblocks_devices() -> TestResu
             web_port,
             "POST",
             "/api/pair/reject",
-            &[("Content-Type", "application/json")],
+            &[
+                ("X-FlipPad-Admin-Token", &admin_tok),
+                ("Content-Type", "application/json"),
+            ],
             Some(r#"{"deviceId":"dev-block-1","block":true}"#),
         )
         .await?;
@@ -583,7 +646,10 @@ async fn malformed_pubkey_fails_closed_and_remove_unblocks_devices() -> TestResu
             web_port,
             "POST",
             "/api/devices/remove",
-            &[("Content-Type", "application/json")],
+            &[
+                ("X-FlipPad-Admin-Token", &admin_tok),
+                ("Content-Type", "application/json"),
+            ],
             Some(r#"{"deviceId":"dev-block-1"}"#),
         )
         .await?;

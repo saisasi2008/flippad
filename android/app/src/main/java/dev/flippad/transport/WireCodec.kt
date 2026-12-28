@@ -41,8 +41,35 @@ sealed interface WireMessage {
         val authToken: String? = null,
         val idPubKey: String? = null,
         val ecdhSig: String? = null,
+        val encAuthRequired: Boolean = false,
     ) : WireMessage {
         override val type: String = TYPE_WELCOME
+    }
+
+    data class EcdhReady(
+        val hostId: String? = null,
+        val hostName: String = "Host",
+        val version: String = "1.0.0",
+        val fp: String? = null,
+        val pubKey: String? = null,
+        val idPubKey: String? = null,
+        val ecdhSig: String? = null,
+        val pinRequired: Boolean = false,
+        val pairMode: String = "approval",
+        val encRequired: Boolean = true,
+    ) : WireMessage {
+        override val type: String = TYPE_ECDH_READY
+    }
+
+    data class Auth(
+        val name: String,
+        val deviceId: String? = null,
+        val pin: String? = null,
+        val authToken: String? = null,
+        val rotateToken: Boolean = false,
+        val pairTicket: String? = null,
+    ) : WireMessage {
+        override val type: String = TYPE_AUTH
     }
 
     data object Discover : WireMessage {
@@ -204,6 +231,8 @@ sealed interface WireMessage {
         const val TYPE_PAIR_REJECTED = "pair_rejected"
         const val TYPE_MOTION = "motion"
         const val TYPE_ENC = "enc"
+        const val TYPE_AUTH = "auth"
+        const val TYPE_ECDH_READY = "ecdh_ready"
     }
 }
 
@@ -248,6 +277,27 @@ object WireCodec {
                 if (!msg.authToken.isNullOrEmpty()) obj.put("authToken", msg.authToken)
                 if (!msg.idPubKey.isNullOrEmpty()) obj.put("idPubKey", msg.idPubKey)
                 if (!msg.ecdhSig.isNullOrEmpty()) obj.put("ecdhSig", msg.ecdhSig)
+                if (msg.encAuthRequired) obj.put("encAuthRequired", true)
+            }
+            is WireMessage.EcdhReady -> {
+                if (!msg.hostId.isNullOrEmpty()) obj.put("hostId", msg.hostId)
+                obj.put("hostName", msg.hostName)
+                obj.put("version", msg.version)
+                if (!msg.fp.isNullOrEmpty()) obj.put("fp", msg.fp)
+                if (!msg.pubKey.isNullOrEmpty()) obj.put("pubKey", msg.pubKey)
+                if (!msg.idPubKey.isNullOrEmpty()) obj.put("idPubKey", msg.idPubKey)
+                if (!msg.ecdhSig.isNullOrEmpty()) obj.put("ecdhSig", msg.ecdhSig)
+                obj.put("pinRequired", msg.pinRequired)
+                obj.put("pairMode", msg.pairMode)
+                obj.put("encRequired", msg.encRequired)
+            }
+            is WireMessage.Auth -> {
+                obj.put("name", msg.name)
+                if (!msg.deviceId.isNullOrEmpty()) obj.put("deviceId", msg.deviceId)
+                if (!msg.pin.isNullOrEmpty()) obj.put("pin", msg.pin)
+                if (!msg.authToken.isNullOrEmpty()) obj.put("authToken", msg.authToken)
+                if (msg.rotateToken) obj.put("rotateToken", true)
+                if (!msg.pairTicket.isNullOrEmpty()) obj.put("pairTicket", msg.pairTicket)
             }
             is WireMessage.Discover -> {
                 obj.put("proto", WireMessage.PROTOCOL_VERSION)
@@ -302,10 +352,10 @@ object WireCodec {
             is WireMessage.Telemetry -> {
                 if (!msg.app.isNullOrEmpty()) obj.put("app", msg.app)
                 if (!msg.title.isNullOrEmpty()) obj.put("title", msg.title)
-                if (msg.cpu != null) obj.put("cpu", msg.cpu)
-                if (msg.ram != null) obj.put("ram", msg.ram)
-                if (msg.admin) obj.put("admin", true)
-                if (msg.bat != null) obj.put("bat", msg.bat)
+                if (msg.cpu != null) obj.put("cpu", msg.cpu.coerceIn(0, 100))
+                if (msg.ram != null) obj.put("ram", msg.ram.coerceIn(0, 100))
+                if (msg.admin) obj.put("elevated", true)
+                if (msg.bat != null) obj.put("bat", msg.bat.coerceIn(0, 100))
                 if (msg.ac != null) obj.put("ac", msg.ac)
             }
             is WireMessage.ClipGet -> Unit
@@ -364,6 +414,7 @@ object WireCodec {
                 authToken = obj.optNullableString("authToken"),
                 pubKey = obj.optNullableString("pubKey"),
                 fp = obj.optNullableString("fp"),
+                rotateToken = obj.optBoolean("rotateToken", false),
             )
             WireMessage.TYPE_WELCOME -> WireMessage.Welcome(
                 hostName = obj.optString("hostName", "Host"),
@@ -378,18 +429,39 @@ object WireCodec {
                 authToken = obj.optNullableString("authToken"),
                 idPubKey = obj.optNullableString("idPubKey"),
                 ecdhSig = obj.optNullableString("ecdhSig"),
+                encAuthRequired = obj.optBoolean("encAuthRequired", false),
+            )
+            WireMessage.TYPE_ECDH_READY -> WireMessage.EcdhReady(
+                hostId = obj.optNullableString("hostId")?.take(64),
+                hostName = obj.optString("hostName", "Host").take(64),
+                version = obj.optString("version", "1.0.0").take(32),
+                fp = obj.optNullableString("fp")?.take(64),
+                pubKey = obj.optNullableString("pubKey"),
+                idPubKey = obj.optNullableString("idPubKey"),
+                ecdhSig = obj.optNullableString("ecdhSig"),
+                pinRequired = obj.optBoolean("pinRequired", false),
+                pairMode = obj.optString("pairMode", "approval").take(32),
+                encRequired = obj.optBoolean("encRequired", true),
+            )
+            WireMessage.TYPE_AUTH -> WireMessage.Auth(
+                name = obj.optString("name", "Android"),
+                deviceId = obj.optNullableString("deviceId"),
+                pin = obj.optNullableString("pin"),
+                authToken = obj.optNullableString("authToken"),
+                rotateToken = obj.optBoolean("rotateToken", false),
+                pairTicket = obj.optNullableString("pairTicket"),
             )
             WireMessage.TYPE_DISCOVER -> WireMessage.Discover
             WireMessage.TYPE_ANNOUNCE -> WireMessage.Announce(
-                hostName = obj.optString("hostName", "Host"),
-                ip = obj.optString("ip", ""),
-                port = obj.optInt("port", DiscoveredHost.DEFAULT_WIRE_PORT),
-                os = obj.optString("os", "windows"),
-                tailscaleIp = obj.optNullableString("tailscaleIp"),
+                hostName = obj.optString("hostName", "Host").take(64),
+                ip = obj.optString("ip", "").take(64),
+                port = obj.optInt("port", DiscoveredHost.DEFAULT_WIRE_PORT).coerceIn(1, 65535),
+                os = obj.optString("os", "windows").take(32),
+                tailscaleIp = obj.optNullableString("tailscaleIp")?.take(64),
                 pinRequired = obj.optBoolean("pinRequired", false),
-                hostId = obj.optNullableString("hostId"),
-                webPort = if (obj.has("webPort") && !obj.isNull("webPort")) obj.optInt("webPort") else null,
-                fp = obj.optNullableString("fp"),
+                hostId = obj.optNullableString("hostId")?.take(64),
+                webPort = if (obj.has("webPort") && !obj.isNull("webPort")) obj.optInt("webPort").coerceIn(1, 65535) else null,
+                fp = obj.optNullableString("fp")?.take(64),
                 encSupported = obj.optBoolean("encSupported", false),
             )
             WireMessage.TYPE_PING -> WireMessage.Ping(
@@ -410,8 +482,9 @@ object WireCodec {
                 val keys = ArrayList<Int>(minOf(arr?.length() ?: 0, 6))
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
+                        if (keys.size >= 6) break
                         val k = arr.optInt(i, 0)
-                        if (k in 1..0xE7 && keys.size < 6) keys.add(k)
+                        if (k in 1..0xE7) keys.add(k)
                     }
                 }
                 WireMessage.Key(
@@ -420,10 +493,10 @@ object WireCodec {
                 )
             }
             WireMessage.TYPE_TEXT -> WireMessage.Text(
-                s = obj.optString("s", ""),
+                s = obj.optString("s", "").take(8_192),
             )
             WireMessage.TYPE_CONSUMER -> WireMessage.Consumer(
-                id = obj.optInt("id", 0),
+                id = obj.optInt("id", 0).coerceIn(0, 0xFFFF),
             )
             WireMessage.TYPE_GAMEPAD -> WireMessage.Gamepad(
                 lx = sanitizeFloat(obj.optDouble("lx", 0.0).toFloat()),
@@ -434,44 +507,44 @@ object WireCodec {
                 rt = sanitizeFloat(obj.optDouble("rt", 0.0).toFloat(), 0f, 1f),
                 dx = obj.optInt("dx", 0).coerceIn(-1, 1),
                 dy = obj.optInt("dy", 0).coerceIn(-1, 1),
-                btn = obj.optInt("btn", 0),
-                seq = obj.optLong("seq", 0L),
+                btn = obj.optInt("btn", 0) and 0xFFFF,
+                seq = obj.optLong("seq", 0L).coerceAtLeast(0L),
             )
             WireMessage.TYPE_BATTERY -> WireMessage.Battery(
                 lvl = obj.optInt("lvl", 0).coerceIn(0, 100),
             )
             WireMessage.TYPE_SYSTEM -> WireMessage.SystemCmd(
-                cmd = obj.optString("cmd", ""),
+                cmd = obj.optString("cmd", "").take(64),
             )
             WireMessage.TYPE_TELEMETRY -> WireMessage.Telemetry(
-                app = obj.optNullableString("app"),
-                title = obj.optNullableString("title"),
-                cpu = if (obj.has("cpu") && !obj.isNull("cpu")) obj.optInt("cpu") else null,
-                ram = if (obj.has("ram") && !obj.isNull("ram")) obj.optInt("ram") else null,
-                admin = obj.optBoolean("admin", obj.optBoolean("elevated", false)),
-                bat = if (obj.has("bat") && !obj.isNull("bat")) obj.optInt("bat") else null,
+                app = obj.optNullableString("app")?.take(128),
+                title = obj.optNullableString("title")?.take(256),
+                cpu = if (obj.has("cpu") && !obj.isNull("cpu")) obj.optInt("cpu").coerceIn(0, 100) else null,
+                ram = if (obj.has("ram") && !obj.isNull("ram")) obj.optInt("ram").coerceIn(0, 100) else null,
+                admin = obj.optBoolean("elevated", obj.optBoolean("admin", false)),
+                bat = if (obj.has("bat") && !obj.isNull("bat")) obj.optInt("bat").coerceIn(0, 100) else null,
                 ac = if (obj.has("ac") && !obj.isNull("ac")) obj.optBoolean("ac") else null,
             )
             WireMessage.TYPE_CLIP_GET -> WireMessage.ClipGet
             WireMessage.TYPE_CLIP_SET -> WireMessage.ClipSet(
-                text = obj.optString("text", ""),
+                text = obj.optString("text", "").take(8_192),
             )
             WireMessage.TYPE_CLIPBOARD -> WireMessage.Clipboard(
-                text = obj.optString("text", ""),
+                text = obj.optString("text", "").take(8_192),
             )
             WireMessage.TYPE_CLIP_ACK -> WireMessage.ClipAck(
                 ok = obj.optBoolean("ok", false),
             )
             WireMessage.TYPE_ERROR -> WireMessage.Error(
-                code = obj.optString("code", "ERROR"),
-                msg = obj.optString("msg", ""),
+                code = obj.optString("code", "ERROR").take(64),
+                msg = obj.optString("msg", "").take(256),
             )
             WireMessage.TYPE_PAIR_PENDING -> WireMessage.PairPending(
-                hostId = obj.optNullableString("hostId"),
-                hostName = obj.optString("hostName", "PC"),
-                fp = obj.optNullableString("fp"),
-                verifyCode = obj.optString("verifyCode", ""),
-                timeoutSec = obj.optInt("timeoutSec", 30),
+                hostId = obj.optNullableString("hostId")?.take(64),
+                hostName = obj.optString("hostName", "PC").take(64),
+                fp = obj.optNullableString("fp")?.take(64),
+                verifyCode = obj.optString("verifyCode", "").take(32),
+                timeoutSec = obj.optInt("timeoutSec", 30).coerceIn(5, 300),
             )
             WireMessage.TYPE_PAIR_REJECTED -> WireMessage.PairRejected(
                 reason = obj.optString("reason", "denied"),
@@ -489,8 +562,8 @@ object WireCodec {
         }
     }
 
-    fun decodeBytes(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size): WireMessage? {
-        if (length <= 0 || offset < 0 || offset + length > bytes.size) return null
+    fun decodeBytes(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset): WireMessage? {
+        if (offset < 0 || offset > bytes.size || length <= 0 || length > bytes.size - offset) return null
         return decode(String(bytes, offset, length, StandardCharsets.UTF_8))
     }
 
@@ -552,42 +625,59 @@ object WireCodec {
      * Incremental frame decoder for chunked TCP buffers where partial or concatenated frames arrive.
      */
     class FrameDecoder(private val maxBytes: Int = MAX_FRAME_BYTES) {
-        private var buffer = ByteArray(0)
+        private var buffer = ByteArray(16_384)
+        private var len = 0
 
-        fun feed(chunk: ByteArray, offset: Int = 0, length: Int = chunk.size): List<ByteArray> {
-            if (length <= 0) return emptyList()
-            val merged = ByteArray(buffer.size + length)
-            System.arraycopy(buffer, 0, merged, 0, buffer.size)
-            System.arraycopy(chunk, offset, merged, buffer.size, length)
-            buffer = merged
+        fun feed(chunk: ByteArray, offset: Int = 0, length: Int = chunk.size - offset): List<ByteArray> {
+            if (offset < 0 || offset > chunk.size || length < 0 || length > chunk.size - offset) {
+                throw IllegalArgumentException("Invalid chunk bounds: offset=$offset length=$length size=${chunk.size}")
+            }
+            if (length == 0) return emptyList()
+            val maxBuf = maxBytes + HEADER_BYTES + 16_384
+            if (length > maxBuf - len) {
+                reset()
+                throw IOException("Frame buffer overflow: $len + $length > $maxBuf")
+            }
+            if (len + length > buffer.size) {
+                var nextCap = buffer.size.coerceAtLeast(16_384)
+                while (nextCap < len + length) {
+                    nextCap = minOf(nextCap * 2, maxBuf)
+                }
+                buffer = buffer.copyOf(nextCap)
+            }
+            System.arraycopy(chunk, offset, buffer, len, length)
+            len += length
 
             val frames = ArrayList<ByteArray>()
             var pos = 0
-            while (buffer.size - pos >= HEADER_BYTES) {
-                val len = ((buffer[pos].toInt() and 0xFF) shl 24) or
+            while (len - pos >= HEADER_BYTES) {
+                val frameLen = ((buffer[pos].toInt() and 0xFF) shl 24) or
                     ((buffer[pos + 1].toInt() and 0xFF) shl 16) or
                     ((buffer[pos + 2].toInt() and 0xFF) shl 8) or
                     (buffer[pos + 3].toInt() and 0xFF)
 
-                if (len <= 0 || len > maxBytes) {
-                    buffer = ByteArray(0)
-                    throw IOException("Invalid frame length: $len (max $maxBytes)")
+                if (frameLen <= 0 || frameLen > maxBytes) {
+                    reset()
+                    throw IOException("Invalid frame length: $frameLen (max $maxBytes)")
                 }
-                if (buffer.size - pos - HEADER_BYTES < len) {
+                if (len - pos - HEADER_BYTES < frameLen) {
                     break
                 }
-                val body = buffer.copyOfRange(pos + HEADER_BYTES, pos + HEADER_BYTES + len)
-                frames.add(body)
-                pos += HEADER_BYTES + len
+                frames.add(buffer.copyOfRange(pos + HEADER_BYTES, pos + HEADER_BYTES + frameLen))
+                pos += HEADER_BYTES + frameLen
             }
             if (pos > 0) {
-                buffer = buffer.copyOfRange(pos, buffer.size)
+                val rem = len - pos
+                if (rem > 0) {
+                    System.arraycopy(buffer, pos, buffer, 0, rem)
+                }
+                len = rem
             }
             return frames
         }
 
         fun reset() {
-            buffer = ByteArray(0)
+            len = 0
         }
     }
 

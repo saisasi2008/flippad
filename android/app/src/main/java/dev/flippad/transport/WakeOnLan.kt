@@ -18,7 +18,9 @@ object WakeOnLan {
     const val MAGIC_PACKET_SIZE: Int = 102
 
     fun parseMacBytes(rawMac: String): ByteArray? {
-        val cleaned = rawMac.trim().replace(":", "").replace("-", "").replace(".", "")
+        val trimmed = rawMac.trim()
+        if (!MAC_REGEX.matches(trimmed)) return null
+        val cleaned = trimmed.replace(":", "").replace("-", "").replace(".", "")
         if (cleaned.length != 12) return null
         val bytes = ByteArray(6)
         for (i in 0 until 6) {
@@ -26,8 +28,12 @@ object WakeOnLan {
             val parsed = pair.toIntOrNull(16) ?: return null
             bytes[i] = parsed.toByte()
         }
+        if (bytes.all { it == 0.toByte() } || bytes.all { it == 0xFF.toByte() }) return null
         return bytes
     }
+
+    private val MAC_REGEX = Regex("^([0-9A-Fa-f]{2}([:-])){5}[0-9A-Fa-f]{2}$|^([0-9A-Fa-f]{4}\\.){2}[0-9A-Fa-f]{4}$|^[0-9A-Fa-f]{12}$")
+    private val IPV4_REGEX = Regex("^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$")
 
     fun buildMagicPacket(rawMac: String): ByteArray? {
         val mac = parseMacBytes(rawMac) ?: return null
@@ -46,13 +52,20 @@ object WakeOnLan {
         broadcastIp: String? = null,
         port: Int = DEFAULT_PORT,
     ): Result<Int> = withContext(Dispatchers.IO) {
+        if (port !in 1..65535) {
+            return@withContext Result.failure(IllegalArgumentException("Invalid UDP port: $port"))
+        }
         val payload = buildMagicPacket(rawMac)
             ?: return@withContext Result.failure(IllegalArgumentException("Invalid MAC address (use AA:BB:CC:DD:EE:FF)"))
 
         runCatching {
             val targets = linkedSetOf<InetAddress>()
             if (!broadcastIp.isNullOrBlank()) {
-                runCatching { targets.add(InetAddress.getByName(broadcastIp.trim())) }
+                val ipTrim = broadcastIp.trim()
+                if (!IPV4_REGEX.matches(ipTrim)) {
+                    throw IllegalArgumentException("Invalid IPv4 broadcast address")
+                }
+                targets.add(InetAddress.getByName(ipTrim))
             }
             targets.add(InetAddress.getByName("255.255.255.255"))
             runCatching {
@@ -72,7 +85,7 @@ object WakeOnLan {
                 sock.broadcast = true
                 for (addr in targets) {
                     runCatching {
-                        sock.send(DatagramPacket(payload, payload.size, addr, port.coerceIn(1, 65535)))
+                        sock.send(DatagramPacket(payload, payload.size, addr, port))
                         sent += 1
                     }
                 }

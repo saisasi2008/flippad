@@ -202,4 +202,61 @@ class WireCodecTest {
         }
         assertNotNull(WireCodec.decode(WireCodec.encode(WireMessage.Discover)))
     }
+
+    @Test
+    fun motionClampsAccelTo32GAndTelemetryPrefersElevated() {
+        val encoded = WireCodec.encode(
+            WireMessage.Motion(ax = 99.5f, ay = -99.5f, az = Float.NaN, gx = 10f, gy = -20f, gz = 30f, ts = 123456L)
+        )
+        val decoded = WireCodec.decode(encoded) as WireMessage.Motion
+        assertEquals(32f, decoded.ax, 1e-4f)
+        assertEquals(-32f, decoded.ay, 1e-4f)
+        assertEquals(0f, decoded.az, 1e-4f)
+
+        val elevated = WireCodec.decode("""{"t":"telemetry","app":"x","elevated":true,"admin":false}""") as WireMessage.Telemetry
+        assertTrue(elevated.admin)
+        val legacy = WireCodec.decode("""{"t":"telemetry","app":"x","admin":true}""") as WireMessage.Telemetry
+        assertTrue(legacy.admin)
+    }
+
+    @Test
+    fun ecdhReadyRotateTokenAndTimeoutSecClampRoundTrip() {
+        val hello = WireMessage.Hello(name = "Phone", proto = 1, rotateToken = true)
+        val decodedHello = WireCodec.decode(WireCodec.encode(hello)) as WireMessage.Hello
+        assertTrue(decodedHello.rotateToken)
+
+        val ready = WireMessage.EcdhReady(
+            hostId = "abc123",
+            hostName = "PC",
+            version = "1.0.13",
+            fp = "AA:BB:CC:DD:EE:FF:00:11",
+            pubKey = "SERVER_PUB",
+            idPubKey = "ID_PUB",
+            ecdhSig = "SIG",
+            pinRequired = true,
+            pairMode = "approval",
+            encRequired = true,
+        )
+        assertEquals(ready, WireCodec.decode(WireCodec.encode(ready)))
+
+        val pendingLow = WireCodec.decode("""{"t":"pair_pending","verifyCode":"A1B2-C3D4","timeoutSec":0}""") as WireMessage.PairPending
+        assertEquals(5, pendingLow.timeoutSec)
+        val pendingHigh = WireCodec.decode("""{"t":"pair_pending","verifyCode":"A1B2-C3D4","timeoutSec":9999}""") as WireMessage.PairPending
+        assertEquals(300, pendingHigh.timeoutSec)
+    }
+
+    @Test
+    fun frameDecoderRejectsZeroLengthAndRecoversOnReset() {
+        val decoder = WireCodec.FrameDecoder()
+        try {
+            decoder.feed(byteArrayOf(0, 0, 0, 0))
+            fail("Expected IOException for zero-length frame")
+        } catch (_: IOException) {
+            // expected
+        }
+        val good = WireCodec.encodeFrame(WireMessage.Ping(42L))
+        val out = decoder.feed(good)
+        assertEquals(1, out.size)
+        assertEquals(WireMessage.Ping(42L), WireCodec.decodeBytes(out[0]))
+    }
 }

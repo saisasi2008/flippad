@@ -33,6 +33,8 @@ data class MacroPreset(
  */
 object ActionSequenceParser {
     private const val MAX_DELAY_MS = 60_000L
+    private const val MAX_TOTAL_DELAY_MS = 120_000L
+    private const val MAX_STEPS = 256
 
     private val consumerAliases: Map<String, ConsumerControl> = mapOf(
         "MUTE" to ConsumerControl.MUTE,
@@ -104,7 +106,8 @@ object ActionSequenceParser {
         }
 
         var i = 0
-        while (i < raw.length) {
+        var totalDelayMs = 0L
+        while (i < raw.length && steps.size < MAX_STEPS) {
             val ch = raw[i]
             when (ch) {
                 '{' -> {
@@ -122,7 +125,17 @@ object ActionSequenceParser {
                     val parsed = parseToken(token, os)
                     if (parsed != null) {
                         flushText()
-                        steps.add(parsed)
+                        if (steps.size >= MAX_STEPS) break
+                        if (parsed is MacroStep.DelayMs) {
+                            val remaining = (MAX_TOTAL_DELAY_MS - totalDelayMs).coerceAtLeast(0L)
+                            val capped = parsed.millis.coerceAtMost(remaining)
+                            if (capped > 0L) {
+                                totalDelayMs += capped
+                                steps.add(MacroStep.DelayMs(capped))
+                            }
+                        } else {
+                            steps.add(parsed)
+                        }
                     } else if (token.isNotEmpty()) {
                         textBuffer.append('{').append(token).append('}')
                     }
@@ -158,7 +171,11 @@ object ActionSequenceParser {
             if (hasExplicitQualifier) {
                 val amount = match.groupValues[1].toLongOrNull() ?: return null
                 val unit = match.groupValues[2].lowercase(Locale.ROOT)
-                val millis = if (unit == "s") amount * 1000L else amount
+                val millis = if (unit == "s") {
+                    amount.coerceAtMost(MAX_DELAY_MS / 1000L) * 1000L
+                } else {
+                    amount.coerceAtMost(MAX_DELAY_MS)
+                }
                 return MacroStep.DelayMs(millis.coerceIn(0L, MAX_DELAY_MS))
             }
         }

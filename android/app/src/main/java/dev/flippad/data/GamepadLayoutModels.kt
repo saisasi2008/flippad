@@ -51,9 +51,11 @@ data class ControlRemap(
         fun fromJson(obj: JSONObject?): ControlRemap {
             if (obj == null) return ControlRemap()
             val kind = enumOrDefault(obj.optString("kind"), ControlRemapKind.DEFAULT)
-            val value = obj.optString("value", "")
+            val value = obj.optString("value", "").take(MAX_REMAP_VALUE_LEN)
             return ControlRemap(kind = kind, value = value)
         }
+
+        const val MAX_REMAP_VALUE_LEN: Int = 128
     }
 }
 
@@ -144,8 +146,8 @@ data class GamepadLayoutConfig(
             deduped[c.id] = c.sanitized()
         }
         return copy(
-            id = id.trim().ifEmpty { "custom" },
-            name = name.trim().ifEmpty { "Custom" },
+            id = id.trim().take(MAX_ID_LEN).ifEmpty { "custom" },
+            name = name.trim().take(MAX_NAME_LEN).ifEmpty { "Custom" },
             controls = deduped.values.toList(),
             gridSize = finiteOr(gridSize, 0.05f).coerceIn(MIN_GRID_SIZE, MAX_GRID_SIZE),
             globalOpacity = finiteOr(globalOpacity, 1f).coerceIn(
@@ -185,6 +187,8 @@ data class GamepadLayoutConfig(
     companion object {
         const val MIN_GRID_SIZE: Float = 0.01f
         const val MAX_GRID_SIZE: Float = 0.25f
+        const val MAX_ID_LEN: Int = 64
+        const val MAX_NAME_LEN: Int = 64
 
         fun fromJson(obj: JSONObject): GamepadLayoutConfig {
             val isLandscape = obj.optBoolean("isLandscape", false)
